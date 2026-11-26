@@ -21,9 +21,11 @@ content, in sorted order), so that two trees can be compared by one line.
 What it does not prove. Nothing here downloads an archive again, so the link
 between the FILES of a directory and the `package` checksum is the one the
 tree itself declares: someone who rewrites a file and its entry in `files`
-leaves `package` intact, and passes. That is caught by vendoring again from
-the registry and comparing the digest, which the `vendor` CI job does, and
-which is the only meaning of the digest published with a release.
+leaves `package` intact, and passes. Only vendoring again from the registry,
+on a machine that reaches it, and comparing the two digests tells. The
+`vendor` CI job compares two trees it fetched itself: that shows vendoring
+gives the same tree twice, and nothing about a tree that came from somewhere
+else. No digest is published with a release.
 
 Usage:  scripts/vendor_verify.py [--lock Cargo.lock] [--vendor vendor]
 Exit:   0 the tree matches, 1 it does not, 2 it cannot be read.

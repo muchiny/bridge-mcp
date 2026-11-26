@@ -56,7 +56,7 @@ the code and the tests behind it.
 | Audit Logging | Async JSON-lines audit trail (`AuditLogger`) |
 | Host Key Verification | Strict mode by default (MITM protection). Hosts imported from `~/.ssh/config`, which is opt-in, are set to accept-new |
 | Memory Safety | `unsafe_code = "forbid"` in `Cargo.toml` for the code of this crate; configured credentials are held in a zeroizing type that does not print (`RedactedSecret`) |
-| Path Validation | A path that contains `..` is refused, and a remote path is held to the roots a client declares, when it declares any. Nothing else restricts a local path on the machine that runs the bridge (TM-103 and TM-501 of the threat model) |
+| Path Validation | `validate_path` refuses a path that contains `..`, for the tools that call it: `ssh_file_write`, `ssh_files_write`, `ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_ls`, five `ssh_k3s_*` tools and `save_output`. Fourteen tools (`McpServer::ROOT_SCOPED_TOOLS`) hold their remote path to the roots a client declares, when it declares any, on a transport with a session, which HTTP is not. A tool outside those takes a remote path as it comes: `ssh_tail`, for one, reads any file the SSH user can read. Nothing else restricts a local path on the machine that runs the bridge (TM-103 and TM-501 of the threat model) |
 | Dependency Auditing | `cargo-deny` + `cargo-audit` in CI |
 
 ### Security Modes

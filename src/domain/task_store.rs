@@ -96,6 +96,23 @@ fn completion_summary(result: &Value) -> &'static str {
     }
 }
 
+/// Drop the tasks past their TTL, and stop the work of each.
+///
+/// A task the store no longer holds can be neither read nor cancelled, by
+/// its owner or by anyone. Its worker holds the token the store held: left
+/// alone it would wait for a slot and run, or run on, where nobody sees it,
+/// and a store that forgets tasks whose work goes on bounds no work at all.
+/// Cancelling the token of a task that had ended does nothing.
+fn sweep(tasks: &mut HashMap<String, TaskEntry>) {
+    tasks.retain(|_, entry| {
+        let held = !entry.is_expired();
+        if !held {
+            entry.cancel_token.cancel();
+        }
+        held
+    });
+}
+
 /// Terminal-status predicate usable without a `TaskEntry` in hand.
 const fn is_terminal_status(status: TaskStatus) -> bool {
     matches!(
@@ -165,7 +182,7 @@ impl TaskStore {
         let mut tasks = self.tasks.write().await;
 
         // Lazy cleanup of expired tasks
-        tasks.retain(|_, e| !e.is_expired());
+        sweep(&mut tasks);
 
         // Check capacity
         if tasks.len() >= self.max_tasks {
@@ -222,7 +239,8 @@ impl TaskStore {
     ///
     /// Its owner cancels a task for as long as the store holds it, past its
     /// TTL too: the TTL is how long the task is answered about, and the work
-    /// may still be running.
+    /// may still be running. Once the store has swept the task there is
+    /// nothing left to cancel: the sweep stopped the work itself.
     ///
     /// Cancellation is COOPERATIVE and eventually consistent in MCP
     /// 2026-07-28: "The request signals intent, and the server decides
@@ -294,10 +312,10 @@ impl TaskStore {
         entry.result.clone()
     }
 
-    /// Remove all expired tasks.
+    /// Remove all expired tasks, and stop the work of those that had not
+    /// ended.
     pub async fn cleanup(&self) {
-        let mut tasks = self.tasks.write().await;
-        tasks.retain(|_, e| !e.is_expired());
+        sweep(&mut *self.tasks.write().await);
     }
 
     /// Return the current number of tasks.
@@ -554,6 +572,37 @@ mod tests {
         // Expired tasks should be cleaned up, allowing new creation
         let result = store.create_task(&owner()).await;
         assert!(result.is_some());
+    }
+
+    /// What the store no longer holds can be neither read nor cancelled: its
+    /// worker must not wait for a slot and run, or run on, where nobody sees
+    /// it.
+    #[tokio::test]
+    async fn a_task_swept_past_its_ttl_has_its_work_stopped() {
+        let store = TaskStore::new(10, 0, 2_000);
+        let (_, swept_by_the_sweep) = store.create_task(&owner()).await.unwrap();
+        assert!(
+            !swept_by_the_sweep.is_cancelled(),
+            "a task the store holds is left to its work, past its TTL too"
+        );
+        store.cleanup().await;
+        assert!(swept_by_the_sweep.is_cancelled());
+
+        // The same when it is the next task created that sweeps it.
+        let (_, swept_on_create) = store.create_task(&owner()).await.unwrap();
+        let (_, created_after) = store.create_task(&owner()).await.unwrap();
+        assert!(swept_on_create.is_cancelled());
+        assert!(!created_after.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_leaves_the_work_of_a_task_within_its_ttl() {
+        let store = TaskStore::new(10, 60_000, 2_000);
+        let (id, work) = store.create_task(&owner()).await.unwrap();
+        store.cleanup().await;
+        store.create_task(&owner()).await.unwrap();
+        assert!(!work.is_cancelled());
+        assert!(store.get_task(&owner(), &id).await.is_some());
     }
 
     // ============== State Transition Conflicts ==============

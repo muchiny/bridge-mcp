@@ -100,6 +100,17 @@ const LOGGED_ID_CHARS: usize = 64;
 /// one caller may hold open.
 pub(crate) const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
 
+/// Resources one `subscriptions/listen` may name.
+///
+/// The SDK narrows what a listen asks to what is accepted, then to what the
+/// capabilities advertise, by looking every URI of one list up in the
+/// other: the square of the list, on the thread that serves the request and
+/// before any acknowledgement. Left to the megabyte of a request body, one
+/// listen takes seconds of a worker that nothing interrupts. Under this
+/// figure it takes about a millisecond. A client that watches more opens a
+/// second subscription.
+pub(crate) const RESOURCES_ON_A_SUBSCRIPTION: usize = 1024;
+
 /// Requests of one connection that may be in flight beyond the commands
 /// `limits.max_concurrent_commands` lets run and the subscriptions it may
 /// hold: those waiting for a slot, and `tasks/*`, which take none.
@@ -879,6 +890,36 @@ async fn forward_until(
     }
 }
 
+/// What of `requested` this server serves: every topic, and the resources
+/// whose scheme has a reader.
+///
+/// A listen that names more than [`RESOURCES_ON_A_SUBSCRIPTION`] resources
+/// watches none of them, and its acknowledgement says so by naming none.
+/// Keeping the first of them would not do: the SDK looks what is accepted
+/// up in the whole of what was asked, so its work follows the length of the
+/// request, which only giving the list up shortens.
+fn served_filter(requested: &SubscriptionFilter, schemes: &[&str]) -> SubscriptionFilter {
+    let mut served = requested.clone();
+    let Some(uris) = served.resource_subscriptions.take() else {
+        return served;
+    };
+    if uris.len() > RESOURCES_ON_A_SUBSCRIPTION {
+        warn!(
+            asked = uris.len(),
+            held = RESOURCES_ON_A_SUBSCRIPTION,
+            "A subscriptions/listen names more resources than a subscription holds; none of them is watched"
+        );
+        return served;
+    }
+    let kept = RegistryFilter {
+        resource_subscriptions: uris,
+        ..RegistryFilter::default()
+    }
+    .restricted_to_schemes(schemes);
+    served.resource_subscriptions = Some(kept.resource_subscriptions);
+    served
+}
+
 /// The filter `SubscriptionRegistry` matches publications against.
 fn registry_filter(accepted: &SubscriptionFilter) -> RegistryFilter {
     RegistryFilter {
@@ -1238,23 +1279,17 @@ impl ServerHandler for BridgeHandler {
     }
 
     /// Every topic is served; a watched resource must be of a scheme this
-    /// server has a reader for. The SDK then narrows the answer to what was
+    /// server has a reader for, and a listen names a bounded number of them
+    /// (`served_filter`). The SDK then narrows the answer to what was
     /// asked and to what the capabilities advertise, and acknowledges it.
     fn accepted_subscription_filter(
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        let mut accepted = requested.clone();
-        if let Some(uris) = accepted.resource_subscriptions.take() {
-            let schemes = self.server.resource_registry.schemes();
-            let served = RegistryFilter {
-                resource_subscriptions: uris,
-                ..RegistryFilter::default()
-            }
-            .restricted_to_schemes(&schemes);
-            accepted.resource_subscriptions = Some(served.resource_subscriptions);
-        }
-        Some(accepted)
+        Some(served_filter(
+            requested,
+            &self.server.resource_registry.schemes(),
+        ))
     }
 
     /// Hold one `subscriptions/listen` stream open: register it, forward
@@ -2859,6 +2894,58 @@ mod tests {
             .await;
         assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
         assert_eq!(server.subscriptions.len(), 3);
+    }
+
+    /// The cost of a listen is the square of the resources it names, in the
+    /// SDK and before the acknowledgement. One more than a subscription
+    /// holds and none of them is watched: the acknowledgement names none,
+    /// and the topics asked with them are still served.
+    #[tokio::test]
+    async fn a_listen_that_names_too_many_resources_watches_none_of_them() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let listen = |id: u64, resources: usize| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "subscriptions/listen",
+                "params": with_envelope(json!({ "notifications": {
+                    "toolsListChanged": true,
+                    "resourceSubscriptions": (0..resources)
+                        .map(|n| format!("history://{n}"))
+                        .collect::<Vec<_>>(),
+                } })),
+            })
+        };
+
+        wire.send(&listen(1, RESOURCES_ON_A_SUBSCRIPTION)).await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["params"]["notifications"]["resourceSubscriptions"]
+                .as_array()
+                .map(Vec::len),
+            Some(RESOURCES_ON_A_SUBSCRIPTION),
+            "as many as a subscription holds are all watched"
+        );
+
+        wire.send(&listen(2, RESOURCES_ON_A_SUBSCRIPTION + 1)).await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["method"],
+            json!("notifications/subscriptions/acknowledged"),
+            "{acknowledged}"
+        );
+        assert_eq!(
+            acknowledged["params"]["notifications"],
+            json!({ "toolsListChanged": true }),
+            "one resource too many, and none is watched"
+        );
+        assert_eq!(server.subscriptions.len(), 2);
+        assert_eq!(
+            server.subscriptions.subscribed_resource_uris().len(),
+            RESOURCES_ON_A_SUBSCRIPTION,
+            "the registry holds the resources of the first listen only"
+        );
     }
 
     /// With every slot of the concurrency bound taken (the normal busy

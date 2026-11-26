@@ -186,12 +186,15 @@ refused over HTTP. What a client sees change is listed under Changed.
     otherwise. 8.0.0 wrote `"id": null` for a POST without an id and echoed
     any other value (`1.5`, `true`).
 
-  Unchanged: the `Origin` and `Host` policy, OAuth, CORS, the body limit, the
+  Unchanged: the `Origin` and `Host` policy, OAuth, the body limit, the
   30 s timeout, `/health` and the discovery routes, `405` on `GET` and
   `DELETE`, the absence of any session. A request still gets its answer and
   nothing else: no progress or log notification and no task over HTTP, and a
   destructive tool is still refused outright while
-  `security.require_elicitation_on_destructive` is on.
+  `security.require_elicitation_on_destructive` is on. CORS is not in that
+  list: it changes for a reason of its own ("CORS answered for the last
+  entry of `http.allowed_origins` only", under Fixed), and the change
+  decides which pages of a browser can call the server.
 - **Breaking: stdio and the daemon socket are served by the official Rust
   SDK (`rmcp` 3.11.0).** A client that sends well-formed requests of revision
   2026-07-28 sees the same answers. What changes:
@@ -239,6 +242,15 @@ refused over HTTP. What a client sees change is listed under Changed.
     when its stream ends. Both figures are constants. It is a bound on how
     many are open, not on how long: nothing but its client leaving or the
     server stopping ends a subscription.
+  - A `subscriptions/listen` names at most 1024 resources, on every
+    transport. One that names more is acknowledged for its topics and
+    watches none of its resources: the acknowledgement lists none, and the
+    log says how many were asked. 8.0.0 set no limit, and the SDK narrows
+    such a list by looking each URI up in another list of the same length
+    before it acknowledges anything: a listen of the megabyte a request body
+    may hold kept a worker thread for seconds, which neither its
+    cancellation nor the 30 s timeout could interrupt. A client that watches
+    more than 1024 resources opens a second subscription.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
     as an answer under that id would read as the answer of the first. The
@@ -276,20 +288,23 @@ refused over HTTP. What a client sees change is listed under Changed.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
-- **No `as` conversion is left in production code, and the build refuses a
-  new one.** `clippy::as_conversions` and `clippy::todo` are on for the
+- **An `as` conversion in production code is refused by the build.**
+  `clippy::as_conversions` and `clippy::todo` are on for the
   crate, and are errors in `make lint` and in CI. The 51 conversions that
   were written `as` go through `kernel::convert`, `char::from` or
-  `i32::cast_unsigned`, and the two that have no other spelling (an integer
-  to a float, a float to an integer) are in `kernel::convert` with their
-  proof. Nothing a caller sees changes, except that the elapsed time of
+  `i32::cast_unsigned`. Three have no other spelling and stay `as`, each
+  under an `#[expect]` that says why: an integer to a float and a float to
+  an integer, in `kernel::convert` with their proof, and a fieldless enum
+  to its discriminant (`LogLevel::severity`). Nothing a caller sees changes, except that the elapsed time of
   `ssh_exec_multi` and `ssh_metrics_multi` now stops at `u64::MAX`
   milliseconds where it wrapped, after 584 million years.
 - **No index and no bare arithmetic is left in production code, and the
   build refuses new ones.** `clippy::indexing_slicing` and
   `clippy::arithmetic_side_effects` are on for the crate, and are errors in
-  `make lint` and in CI: an index out of range and an overflow both panic,
-  and the release binary aborts on a panic. The 211 places they named are
+  `make lint` and in CI: an index out of range or a division by zero
+  panics, and the release binary aborts on a panic; an overflow panics in a
+  debug build and wraps without a word in the release one. The 211 places
+  they named are
   rewritten. A parser takes its fields by slice pattern, `get`, `split_once`
   or `split_at_checked`; a counter or a difference saturates, or is counted
   by an iterator; the walk over a Telnet chunk and the window of a page are
@@ -442,6 +457,16 @@ refused over HTTP. What a client sees change is listed under Changed.
   request when `http.allowed_origins` admits it, by the comparison the origin
   check makes (an entry without a port admits any port), and is absent
   otherwise. In 8.0.0 and earlier.
+  **It opens the server to pages it turned away by accident.** A browser
+  sends a preflight before a `POST /mcp`, and the preflight of a page of any
+  origin but the last of the list failed like its answers: with the default
+  list, no page served from `http://localhost:<port>` or
+  `http://127.0.0.1:<port>` could send a call at all, although
+  `http.allowed_origins` admits them. It now can, as the list says: with
+  OAuth off, a page on any local port calls every tool the HTTP transport
+  serves and reads the answer (TM-209 of `docs/threat-model.md`). To admit
+  one page and no other, give its origin with its port
+  (`http://localhost:5173`): an entry with a port admits that port alone.
 - **A subscription stopped receiving its notifications when another
   connection that held a subscription under the same request id ended.** A
   dead subscription was pruned by its id, which a client chooses, so two
@@ -488,6 +513,16 @@ refused over HTTP. What a client sees change is listed under Changed.
   `sub` is empty, the caller is nobody and owns nothing. In practice this
   separates root from the owner on the daemon socket: over HTTP no call is
   turned into a task. Since tasks exist.
+- **The work of a task ends when the server forgets the task.** A task past
+  its TTL (`limits.max_task_ttl_ms`, one hour by default) is dropped by the
+  store within a minute, and its worker was left alone: one still waiting
+  for a command slot ran its tool when the slot came, one already running
+  went on. Its owner could no longer read or cancel it, `tasks/get` and
+  `tasks/cancel` answering "Task not found", and a dropped task no longer
+  counted against `limits.max_tasks`, so the workers left behind were
+  bounded by nothing. The store now stops the work of every task it drops,
+  as `tasks/cancel` stops it: a worker that waits never starts, and one
+  that runs is cancelled. Since tasks exist.
 - **A signed `requestState` is bound to the caller it was issued to.** The
   field of the state that names its principal was signed and checked, and
   empty on every transport. It now holds the caller defined above: the
