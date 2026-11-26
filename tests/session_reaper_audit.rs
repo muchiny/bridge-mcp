@@ -138,29 +138,27 @@ async fn a_reaped_session_names_its_bound(config: SessionConfig, expected_reason
         let _ = tokio::time::timeout(Duration::from_secs(5), audit.writer).await;
 
         let written = lines(&audit.path);
-        assert_eq!(
-            written.len(),
-            1,
-            "one reaped session, one line; got {written:?}"
-        );
+        let [line] = written.as_slice() else {
+            panic!("one reaped session, one line; got {written:?}");
+        };
         let event: serde_json::Value =
-            serde_json::from_str(&written[0]).expect("audit line must be JSONL");
-        assert_eq!(event["event_type"], "state_change");
-        assert_eq!(event["tool_name"], "<resource-reaper>");
-        assert_eq!(event["host"], "mock-host");
+            serde_json::from_str(line).expect("audit line must be JSONL");
+        let field = |name: &str| event.get(name).and_then(serde_json::Value::as_str);
+        assert_eq!(field("event_type"), Some("state_change"));
+        assert_eq!(field("tool_name"), Some("<resource-reaper>"));
+        assert_eq!(field("host"), Some("mock-host"));
         assert_eq!(
-            event["command"],
-            format!(
-                "<resource-reaper> reason={expected_reason} session_id={}",
-                info.id
+            field("command"),
+            Some(
+                format!(
+                    "<resource-reaper> reason={expected_reason} session_id={}",
+                    info.id
+                )
+                .as_str()
             ),
             "the line must name the bound that fired and the session the auditor saw created"
         );
-        assert!(
-            !written[0].contains("exit_code"),
-            "nothing ran: {}",
-            written[0]
-        );
+        assert!(!line.contains("exit_code"), "nothing ran: {line}");
     })
     .await
     .expect("the reaper path must TERMINATE: a hang here is a mock regression");

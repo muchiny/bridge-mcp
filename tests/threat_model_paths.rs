@@ -17,6 +17,11 @@
 //! `::name`, the file must also contain `name` as a whole word, and in the
 //! `Tests` column it must contain `fn name(`: a test, not a mention.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 

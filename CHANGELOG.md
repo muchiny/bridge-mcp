@@ -285,6 +285,20 @@ refused over HTTP. What a client sees change is listed under Changed.
   proof. Nothing a caller sees changes, except that the elapsed time of
   `ssh_exec_multi` and `ssh_metrics_multi` now stops at `u64::MAX`
   milliseconds where it wrapped, after 584 million years.
+- **No index and no bare arithmetic is left in production code, and the
+  build refuses new ones.** `clippy::indexing_slicing` and
+  `clippy::arithmetic_side_effects` are on for the crate, and are errors in
+  `make lint` and in CI: an index out of range and an overflow both panic,
+  and the release binary aborts on a panic. The 211 places they named are
+  rewritten. A parser takes its fields by slice pattern, `get`, `split_once`
+  or `split_at_checked`; a counter or a difference saturates, or is counted
+  by an iterator; the walk over a Telnet chunk and the window of a page are
+  in `kernel` with their proofs. Two deadlines keep `Instant::now() +
+  MAX_WAIT` under an `#[expect]` that names the five-minute constant, the
+  only exceptions. The lints do not see a range taken into a `str`. Nothing
+  a caller sees changes, except `ParsedTable::select_columns` (under Fixed)
+  and the counters of `metrics`, which stay at `u64::MAX` where they
+  wrapped, after 1.8e19 characters of output.
 - **A progress token that is neither a string nor a 64-bit integer gets no
   progress.** The revision makes `_meta.progressToken` a string or a number
   and the SDK's model holds a string or a signed 64-bit integer, which is

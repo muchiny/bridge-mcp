@@ -9,6 +9,11 @@
 //! We intentionally do NOT test actual SSH execution here — that's
 //! covered by `e2e_raspberry.rs` which requires a real Pi.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -664,7 +669,9 @@ async fn the_audit_lines_are_on_disk_when_serve_returns() {
     assert_eq!(first["tool_name"], "ssh_session_close");
     assert_eq!(first["host"], "<no-host>");
     assert!(
-        first["result"]["Error"]["message"].is_string(),
+        first
+            .pointer("/result/Error/message")
+            .is_some_and(serde_json::Value::is_string),
         "a close on an unknown session id is an Error event: {first}"
     );
 

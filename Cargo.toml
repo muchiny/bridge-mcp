@@ -279,4 +279,11 @@ must_use_candidate = "allow"
 # the item, never an `allow` here.
 todo = "warn"
 as_conversions = "warn"
+# An index or a range into a slice, an array or a vector, and an integer
+# operation that can overflow or divide by zero: both panic, and the release
+# binary aborts on a panic. Fields are taken by slice pattern, `get`,
+# `split_once`, `split_at_checked`; sums and differences are `saturating_*`
+# or `checked_*`.
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
 

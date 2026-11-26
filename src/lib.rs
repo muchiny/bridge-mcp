@@ -11,6 +11,16 @@
         reason = "tests build their values with `as`; production code is checked by the non-test build"
     )
 )]
+// Nor to the arithmetic rule: a test adds and subtracts in the open, and the
+// test profile checks overflow, so a test that overflows fails. Indexing in
+// a test is what `allow-indexing-slicing-in-tests` of `clippy.toml` allows.
+#![cfg_attr(
+    test,
+    expect(
+        clippy::arithmetic_side_effects,
+        reason = "tests compute in the open, and the test profile fails a test that overflows; production code is checked by the non-test build"
+    )
+)]
 
 // Alias the current crate under its own name so the `#[mcp_tool]`
 // proc macro (defined in `bridge-mcp-macros`) can emit fully-

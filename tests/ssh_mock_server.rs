@@ -52,6 +52,10 @@
 //! `tempfile::TempDir` so `upload_file` / `download_file` / `read_dir` /
 //! `mkdir_recursive` actually round-trip real bytes.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
 #![allow(dead_code)] // Helpers may be unused depending on which test binary links them.
 #![allow(
     clippy::cast_possible_truncation,

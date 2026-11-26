@@ -7,6 +7,11 @@
 //! Known exceptions are documented and allowlisted to prevent new violations
 //! while acknowledging existing intentional couplings.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

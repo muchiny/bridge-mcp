@@ -4,6 +4,11 @@
 //! invariants that must hold for all possible inputs — complementing the
 //! existing fuzz targets with shrinking and deterministic replay.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use proptest::prelude::*;
 
 use bridge_mcp::config::ShellType;
