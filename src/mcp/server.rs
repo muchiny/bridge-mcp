@@ -20,6 +20,7 @@ use crate::domain::output_truncator::truncate_chars;
 use crate::domain::{ExecuteCommandUseCase, OutputCache, Principal, TaskStore, TunnelManager};
 use crate::error::Result;
 use crate::kernel::convert::usize_to_u64;
+use crate::kernel::page::page_window;
 use crate::mcp::instructions;
 use crate::ports::ExecutorRouter;
 use crate::ports::{MrtrSlot, ToolContext};
@@ -2025,22 +2026,14 @@ impl McpServer {
                     None,
                 ));
             };
-            // Saturating: a cursor of `usize::MAX` parses cleanly, and the
-            // plain `start + page_size` overflowed before `.min()` could clamp
-            // it — panic in debug, silent wrap in release (audit D-F7,
+            // A cursor of `usize::MAX` parses cleanly: `page_window` is
+            // proved to answer a window inside the list for every start, where
+            // a plain `start + page_size` overflowed before `.min()` could
+            // clamp it — panic in debug, silent wrap in release (audit D-F7,
             // 2026-08-20).
-            let end = start.saturating_add(page_size).min(all_tools.len());
-            let page = if start < all_tools.len() {
-                all_tools[start..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            let next = if end < all_tools.len() {
-                Some(end.to_string())
-            } else {
-                None
-            };
-            (page, next)
+            let (window, next) = page_window(start, page_size, all_tools.len());
+            let page = all_tools.get(window).map_or_default(<[_]>::to_vec);
+            (page, next.map(|after| after.to_string()))
         } else {
             // No cursor: return all tools (no pagination)
             (all_tools, None)

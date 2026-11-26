@@ -55,9 +55,18 @@ refused over HTTP. What a client sees change is listed under Changed.
   carries `#[kani::proof]` harnesses that the Kani model checker decides for
   every input. `kernel::convert` is the first: `elapsed_ms`, `usize_to_u64`,
   `u64_to_usize`, `u64_to_f64` and `f64_to_u64` each say what they do with a
-  value that does not fit, and are proved to do it and not to panic. `make
-  kani` and the `Kani proofs` CI job run the proofs; a file of the kernel
-  without a harness fails both.
+  value that does not fit, and are proved to do it and not to panic.
+  `kernel::iac::split_sequence` takes the first sequence off a chunk of a
+  Telnet stream by the shape of the chunk alone, and is proved, for every
+  chunk of seven bytes or fewer, to leave less than it found and to refuse an
+  option with the option it was sent: the walk over what a telnet device
+  sends holds no index and no arithmetic any more, and answers every short
+  chunk as it did. `kernel::page::page_window` is the window of one page of
+  `tools/list`, proved to lie inside the list for every cursor, page size and
+  length. `make kani` and the `Kani proofs` CI job run the proofs; a file of
+  the kernel without a harness fails both. `make kani` caps the address space
+  of each proof (`KANI_MEMORY_KB`, 8 GB by default): a proof too heavy for
+  the kernel fails and does not exhaust the machine.
 - **`make conformance` and the `conformance-http` CI job** run the official
   suite against the real `bridge-mcp serve-http`, for revision 2026-07-28.
   Both run `scripts/conformance.sh`. The suite and its whole dependency tree

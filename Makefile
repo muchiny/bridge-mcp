@@ -497,10 +497,18 @@ careful:
 # `kani FILE` answers 0 on a file that holds no harness, so the grep is what
 # keeps a file nothing proves from passing. The flags give the file the
 # edition of the crate and tell rustc that `cfg(test)` is a known name.
+#
+# The solver takes what memory it is given: the proof of a function that
+# allocates reached 17 GB in two minutes before it was stopped. KANI_MEMORY_KB
+# caps the address space of each proof, so that one too heavy for the kernel
+# fails here and does not take the machine down. The proofs kept need under
+# 1 GB.
 KANI_RUSTFLAGS := --edition 2024 --check-cfg=cfg(test)
+KANI_MEMORY_KB ?= 8388608
 kani:
 	@$(call need,kani,cargo install --locked kani-verifier && cargo kani setup)
-	@set -e; for file in $$(ls src/kernel/*.rs | grep -v '/mod\.rs$$'); do \
+	@set -e; ulimit -v $(KANI_MEMORY_KB); \
+	for file in $$(ls src/kernel/*.rs | grep -v '/mod\.rs$$'); do \
 		grep -q '^ *#\[kani::proof\]$$' "$$file" \
 			|| { echo "$$file: no #[kani::proof] harness, nothing would be proved"; exit 1; }; \
 		echo "kani $$file"; \

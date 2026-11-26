@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
 use crate::kernel::convert::elapsed_ms;
+use crate::kernel::iac::{Sequence, split_sequence};
 use crate::ssh::CommandOutput;
 
 /// Default Telnet port.
@@ -47,15 +48,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Read buffer size for a single socket read.
 const READ_BUF_SIZE: usize = 4096;
-
-// Telnet protocol bytes (RFC 854).
-const IAC: u8 = 0xFF;
-const DONT: u8 = 0xFE;
-const DO: u8 = 0xFD;
-const WONT: u8 = 0xFC;
-const WILL: u8 = 0xFB;
-const SB: u8 = 0xFA;
-const SE: u8 = 0xF0;
 
 /// An active Telnet connection to a network device.
 pub struct TelnetConnection {
@@ -224,7 +216,14 @@ impl TelnetConnection {
                 ));
             }
 
-            process_iac(&buf[..n], &mut data, &mut iac_replies);
+            // A read reports at most what its buffer holds; one that reports
+            // more is not a count to trust.
+            let Some(received) = buf.get(..n) else {
+                return Err(std::io::Error::other(
+                    "telnet read reported more bytes than its buffer holds",
+                ));
+            };
+            process_iac(received, &mut data, &mut iac_replies);
 
             if !iac_replies.is_empty() {
                 self.stream.write_all(&iac_replies).await?;
@@ -244,71 +243,24 @@ impl TelnetConnection {
 
 /// Walk a chunk of bytes received from the wire, splitting Telnet IAC control
 /// sequences from regular data. Negotiation policy: refuse every option.
+///
+/// The sequences are told apart by `kernel::iac::split_sequence`, which takes
+/// each one off the front of the chunk and leaves less than it found (proved
+/// for every chunk of seven bytes or fewer): this loop ends, and reads
+/// nothing outside `chunk`. An `IAC` or a negotiation cut by the end of the
+/// chunk is dropped; in practice the next read starts fresh, and a partial
+/// IAC at the chunk boundary is rare on real devices. A subnegotiation that
+/// is not closed is skipped up to the last byte of the chunk, which is read
+/// as what it is.
 fn process_iac(chunk: &[u8], data: &mut Vec<u8>, replies: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < chunk.len() {
-        let b = chunk[i];
-        if b != IAC {
-            data.push(b);
-            i += 1;
-            continue;
+    let mut rest = chunk;
+    while let Some((sequence, after)) = split_sequence(rest) {
+        match sequence {
+            Sequence::Data(byte) => data.push(byte),
+            Sequence::Refusal(reply) => replies.extend_from_slice(&reply),
+            Sequence::Skipped => {}
         }
-        // IAC found — need at least one more byte for the command.
-        if i + 1 >= chunk.len() {
-            // Incomplete sequence at end of chunk. For simplicity we drop it;
-            // in practice the next read will start fresh and a partial IAC at
-            // the chunk boundary is rare on real devices.
-            return;
-        }
-        let cmd = chunk[i + 1];
-        match cmd {
-            // Escaped 0xFF in the data stream.
-            IAC => {
-                data.push(IAC);
-                i += 2;
-            }
-            // Three-byte option negotiation: refuse everything.
-            WILL => {
-                if i + 2 < chunk.len() {
-                    replies.extend_from_slice(&[IAC, DONT, chunk[i + 2]]);
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            DO => {
-                if i + 2 < chunk.len() {
-                    replies.extend_from_slice(&[IAC, WONT, chunk[i + 2]]);
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            WONT | DONT => {
-                // Acknowledge silently (peer is telling us they won't / we shouldn't).
-                if i + 2 < chunk.len() {
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            // Subnegotiation: skip until IAC SE.
-            SB => {
-                let mut j = i + 2;
-                while j + 1 < chunk.len() {
-                    if chunk[j] == IAC && chunk[j + 1] == SE {
-                        j += 2;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = j;
-            }
-            // Two-byte commands we don't care about (NOP, GA, etc.).
-            _ => {
-                i += 2;
-            }
-        }
+        rest = after;
     }
 }
 
@@ -356,6 +308,7 @@ fn strip_echo_and_prompt(raw: &str, command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::iac::{DO, DONT, IAC, SB, SE, WILL, WONT};
 
     /// `exec` refuses a command with a control character before writing a
     /// byte: the device on the other end receives nothing.
