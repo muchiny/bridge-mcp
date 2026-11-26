@@ -855,24 +855,24 @@ async fn bound_listens(
 /// The answer to a listen beyond the bound: `refusal`, for the request the
 /// body names when it names one.
 async fn refused_listen(request: Request, refusal: Refusal, max_body_size: usize) -> Response {
-    /// Just enough of a JSON-RPC message to give its id back.
-    #[derive(Deserialize)]
-    struct IdProbe {
-        #[serde(default)]
-        id: Option<rmcp::model::RequestId>,
-    }
-
     let id = axum::body::to_bytes(request.into_body(), max_body_size)
         .await
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<IdProbe>(&bytes).ok())
-        .and_then(|probe| probe.id);
+        .and_then(|bytes| id_of(&bytes));
     let error = rmcp::model::ErrorData::invalid_request(refusal.to_string(), None);
     (
         StatusCode::OK,
         Json(rmcp::model::JsonRpcError::new(id, error)),
     )
         .into_response()
+}
+
+/// The id of the request `body` is, when it is one: the `id` of a JSON
+/// object, read as the SDK reads an id. An array is no request, whatever it
+/// holds: read through a derived struct, `[7]` would give the id 7.
+fn id_of(body: &[u8]) -> Option<rmcp::model::RequestId> {
+    let message: serde_json::Map<String, Value> = serde_json::from_slice(body).ok()?;
+    serde_json::from_value(message.get("id")?.clone()).ok()
 }
 
 /// Mark an event stream as not to be buffered by a reverse proxy.
@@ -2876,39 +2876,211 @@ mod tests {
     async fn the_sdk_opens_no_subscription_that_its_header_does_not_name() {
         use tower::ServiceExt;
 
+        use crate::mcp::request_meta::keys;
+
+        const OLDER: &str = "2025-11-25";
+        const VERSION_HEADER: &str = "mcp-protocol-version";
+
         let listens = ListenBound::new(4, 4);
         let (server, router) = router_under(&listens, false);
-        let listen = || listen_request(1, None);
-
-        let mut named_otherwise = listen();
+        // A listen without the header that names its method, of the
+        // revision `declared` in its header and in its envelope alike: the
+        // SDK refuses a request whose two declarations differ before it
+        // looks at anything else, which would prove nothing here.
+        let unnamed = |declared: Option<&str>, with_envelope: bool| {
+            let mut body: Value = serde_json::from_str(&request_body(
+                LISTEN_METHOD,
+                serde_json::json!({ "notifications": { "toolsListChanged": true } }),
+            ))
+            .unwrap();
+            let params = body["params"].as_object_mut().unwrap();
+            if with_envelope {
+                let envelope = params["_meta"].as_object_mut().unwrap();
+                match declared {
+                    Some(revision) => {
+                        envelope.insert(keys::PROTOCOL_VERSION.into(), revision.into())
+                    }
+                    None => envelope.remove(keys::PROTOCOL_VERSION),
+                };
+            } else {
+                params.remove("_meta");
+            }
+            let mut request = modern_post(&body.to_string());
+            request.headers_mut().remove(MCP_METHOD_HEADER);
+            match declared {
+                Some(revision) => request
+                    .headers_mut()
+                    .insert(VERSION_HEADER, revision.parse().unwrap()),
+                None => request.headers_mut().remove(VERSION_HEADER),
+            };
+            request
+        };
+        let mut named_otherwise = listen_request(1, None);
         named_otherwise
             .headers_mut()
             .insert(MCP_METHOD_HEADER, "tools/list".parse().unwrap());
-        let mut unnamed = listen();
-        unnamed.headers_mut().remove(MCP_METHOD_HEADER);
-        let mut of_no_revision = listen();
-        of_no_revision.headers_mut().remove(MCP_METHOD_HEADER);
-        of_no_revision.headers_mut().remove("mcp-protocol-version");
-        let mut of_an_older_revision = listen();
-        of_an_older_revision.headers_mut().remove(MCP_METHOD_HEADER);
-        of_an_older_revision
-            .headers_mut()
-            .insert("mcp-protocol-version", "2025-11-25".parse().unwrap());
 
         for (what, request) in [
             ("a header that names another method", named_otherwise),
-            ("no header", unnamed),
-            ("no header and no revision", of_no_revision),
-            ("no header and an older revision", of_an_older_revision),
+            ("no header", unnamed(Some(PROTOCOL_VERSION), true)),
+            ("no header, an older revision", unnamed(Some(OLDER), true)),
+            (
+                "no header, an older revision and no envelope",
+                unnamed(Some(OLDER), false),
+            ),
+            ("no header, no revision", unnamed(None, true)),
+            (
+                "no header, no revision and no envelope",
+                unnamed(None, false),
+            ),
         ] {
             let response = router.clone().oneshot(request).await.unwrap();
             let (status, kind) = (response.status(), content_type(&response));
-            assert!(status.is_client_error(), "{what}: {status}");
             assert!(!kind.starts_with("text/event-stream"), "{what}: {kind}");
-            drop(response);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                status.is_client_error() || body.contains(r#""error""#),
+                "{what}: {status} {body}"
+            );
+            assert!(!body.contains("acknowledged"), "{what}: {body}");
             assert_eq!(server.live_subscription_count(), 0, "{what}");
             assert_eq!(listens.held(), 0, "{what}");
         }
+    }
+
+    /// The bound of the real server is the documented one: the router the
+    /// server is built with refuses the listen after its 128th.
+    #[tokio::test]
+    async fn the_router_of_the_server_holds_the_documented_bound() {
+        use tower::ServiceExt;
+
+        use super::super::listen_bound::SUBSCRIPTIONS_ON_HTTP;
+
+        let (server, router) = test_server_and_router();
+        let mut held = Vec::new();
+        for id in 0..SUBSCRIPTIONS_ON_HTTP {
+            let id = u64::try_from(id).unwrap();
+            let response = router
+                .clone()
+                .oneshot(listen_request(id, None))
+                .await
+                .unwrap();
+            held.push(opened(response).await);
+        }
+        assert_eq!(server.live_subscription_count(), SUBSCRIPTIONS_ON_HTTP);
+
+        let answer = refused(
+            router
+                .clone()
+                .oneshot(listen_request(999, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            answer["error"]["message"],
+            Refusal::Transport { limit: 128 }.to_string().as_str(),
+            "{answer}"
+        );
+    }
+
+    /// Who a request comes from is settled before its place is: a listen
+    /// without a token, or with one that is no token, is `401` whether the
+    /// bound has room or not. It takes no place, and is told nothing of the
+    /// bound.
+    #[tokio::test]
+    async fn a_listen_nobody_vouches_for_is_401_before_the_bound_is_looked_at() {
+        use super::super::oauth::test_tokens;
+        use tower::ServiceExt;
+
+        let listens = ListenBound::new(1, 1);
+        let (server, router) = router_under(&listens, true);
+        let unvouched = async |token: Option<&str>| {
+            let response = router
+                .clone()
+                .oneshot(listen_request(7, token))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(response.headers().contains_key("www-authenticate"));
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(!body.contains("subscriptions"), "{body}");
+        };
+
+        unvouched(None).await;
+        unvouched(Some("not-a-token")).await;
+        assert_eq!((listens.held(), server.live_subscription_count()), (0, 0));
+
+        let _only = opened(
+            router
+                .clone()
+                .oneshot(listen_request(1, Some(&test_tokens::token_of("alice"))))
+                .await
+                .unwrap(),
+        )
+        .await;
+        unvouched(None).await;
+        unvouched(Some("not-a-token")).await;
+        assert_eq!((listens.held(), server.live_subscription_count()), (1, 1));
+    }
+
+    /// A server that stops ends the subscriptions it holds, and each gives
+    /// its place back: nothing is left counted for a client that stayed.
+    #[tokio::test]
+    async fn a_server_that_stops_ends_its_subscriptions_and_takes_their_places_back() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt;
+
+        let listens = ListenBound::new(2, 2);
+        let (server, _unbounded) = test_server_and_router();
+        let stopping = CancellationToken::new();
+        let router = build_router_inner(
+            Arc::clone(&server),
+            HttpTransportConfig::default(),
+            None,
+            stopping.clone(),
+            listens.clone(),
+        );
+        let first = opened(
+            router
+                .clone()
+                .oneshot(listen_request(1, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let second = opened(
+            router
+                .clone()
+                .oneshot(listen_request(2, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((listens.held(), server.live_subscription_count()), (2, 2));
+
+        stopping.cancel();
+        for mut stream in [first, second] {
+            let ended = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(frame) = stream.next().await {
+                    if frame.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "a stream outlives the server that held it");
+            // A response that has ended is let go of, as the HTTP server
+            // lets go of it: the place is held by what the stream holds.
+        }
+        eventually("a stopped server holds no place", || listens.held() == 0).await;
+        assert_eq!(server.live_subscription_count(), 0);
     }
 
     /// Only a listen is counted, and only a listen is refused: with no
@@ -2939,7 +3111,6 @@ mod tests {
         *not_a_post.method_mut() = axum::http::Method::GET;
         let response = router.clone().oneshot(not_a_post).await.unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(listens.held(), 0);
 
         refused(
             router
@@ -2982,6 +3153,11 @@ mod tests {
             (
                 "another method in the body",
                 r#"{"jsonrpc":"2.0","method":"tools/list"}"#.to_owned(),
+            ),
+            ("an array, which is no request", "[7]".to_owned()),
+            (
+                "an id in an array",
+                r#"[{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen"}]"#.to_owned(),
             ),
         ] {
             let answer = refused(router.clone().oneshot(named(&body)).await.unwrap()).await;

@@ -187,8 +187,8 @@ refused over HTTP. What a client sees change is listed under Changed.
     subscriptions: end one before opening another" or "this server already
     holds 128 subscriptions over HTTP: try again later". A place comes back
     when its stream ends. Both figures are constants. It is a bound on how
-    many are open, not on how long: nothing ends a subscription whose client
-    stays.
+    many are open, not on how long: nothing but its client leaving or the
+    server stopping ends a subscription.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
     as an answer under that id would read as the answer of the first. The

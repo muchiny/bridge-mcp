@@ -1013,8 +1013,8 @@ The server holds at most 128 subscriptions open over HTTP, and 16 for one
 caller when OAuth names it. One more is answered `-32600` (status `200`, as
 JSON, nothing acknowledged), and a place comes back when its stream ends.
 Without OAuth nothing tells one caller from another: a single client can hold
-all 128, so put a server that others reach behind OAuth. Nothing ends a
-subscription whose client stays connected.
+all 128, so put a server that others reach behind OAuth. Nothing but its
+client leaving or the server stopping ends a subscription.
 
 An `Origin` header that is present must be in `http.allowed_origins`, or the
 request is refused `403`. A request with no `Origin` is served when the `Host`
