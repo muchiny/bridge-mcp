@@ -2727,9 +2727,8 @@ mod tests {
     //
     // JSON-RPC 2.0 §4.1/§5: a Notification is a Request with no `id`, and
     // "the receiver must not send a response to a notification". This path
-    // built and returned a full JsonRpcResponse regardless. Mirrors the stdio
-    // fix (`McpServer::route_incoming_message`, gated on `message.id.is_none()`,
-    // not on the method name).
+    // once built and returned a full response regardless: what makes a
+    // message a notification is the absence of `id`, not its method name.
     //
     // Status code: the Streamable HTTP transport spec MUST-requires 202
     // Accepted with no body when the POST body is solely a notification (or a

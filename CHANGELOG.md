@@ -43,7 +43,6 @@ refused over HTTP. What a client sees change is listed under Changed.
   received.
 - **Library API:** `JsonRpcError::initialize_removed`,
   `JsonRpcError::resource_not_found`,
-  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS`,
   `request_meta::keys::LOG_LEVEL`, and `mcp::BridgeHandler`, the server as an
   `rmcp::ServerHandler` (`new` for a local connection, `answer_only` for
   Streamable HTTP, `serve_stream` to serve a connection).
@@ -154,6 +153,12 @@ refused over HTTP. What a client sees change is listed under Changed.
     optional when the id cannot be read, and nothing it names is run. 8.0.0
     answered the array `-32600` and the two others `-32700`, each with
     `id: null`.
+  - The `id` of a request is a string or an integer, as the revision defines
+    it. Any other value (a decimal number, a boolean, an object, an array,
+    `null`) makes the line one of those above: `-32600`, and nothing is run.
+    8.0.0 took any JSON value for an id and echoed it, and read a `null` id
+    as the absence of one, so that the message was a notification and got no
+    answer.
   - A line longer than 16 MiB is dropped and logged, without an answer.
     8.0.0 set no limit.
   - Requests are read while every slot of `limits.max_concurrent_commands`
@@ -166,7 +171,11 @@ refused over HTTP. What a client sees change is listed under Changed.
     the process ended. Subscriptions end at once and are not answered.
   - The message of a `-32601` for an unknown method is the method's name,
     and the message of a `-32602` for a missing envelope is the SDK's
-    (`request _meta is missing or has malformed required fields: …`).
+    (`request _meta is missing or has malformed required fields: …`). A
+    request whose params do not have the shape of its method (a `tools/call`
+    without `name`, a `subscriptions/listen` without `notifications`) is
+    still `-32602`; its message no longer names the member at fault
+    (`the params of this request do not fit tools/call`).
 - **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
@@ -183,9 +192,39 @@ refused over HTTP. What a client sees change is listed under Changed.
   `Transport` written against 8.0.0 returns its streams from `accept` in
   place of its own reader and writer. `BridgeHandler::serve_stream` serves
   one such connection.
-- **Breaking (lib API):** `request_meta::missing_required_envelope_field`
-  now reports the missing field for `server/discover` too, where it returned
-  `None`: `request_meta::ENVELOPE_EXEMPT_METHODS` no longer lists that method.
+- **Breaking (lib API):** the JSON-RPC layer the SDK replaces is removed
+  from the library.
+  - Dispatch: `McpServer::handle_request`, `McpServer::parse_incoming`,
+    `ActiveRequests` with `SessionContext::active_requests` and
+    `McpServer::allocate_session_active_requests_for_test`. A program that
+    embedded the server and fed it requests serves a connection with
+    `BridgeHandler::serve_stream`, or mounts `BridgeHandler` in an `rmcp`
+    transport of its own.
+  - Envelope checks: `request_meta::missing_required_envelope_field`,
+    `ENVELOPE_EXEMPT_METHODS`, `MISSING_CLIENT_CAPABILITIES_MSG` and
+    `MISSING_PROTOCOL_VERSION_MSG`. `RequestMeta` and `request_meta::keys`
+    stay.
+  - Inbound messages and the errors of the framing: `protocol::JsonRpcRequest`
+    (and its re-export at the crate root), `JsonRpcMessage`,
+    `JsonRpcErrorData`, `SubscriptionsListenParams`, the constants
+    `HEADER_MISMATCH` and `MISSING_REQUIRED_CLIENT_CAPABILITY`,
+    `JsonRpcError::{parse_error, invalid_request, method_not_found,
+    unsupported_protocol_version, missing_required_client_capability,
+    header_mismatch}` and `JsonRpcNotification::subscriptions_acknowledged`.
+    `subscriptions::SubscriptionFilter` no longer implements `Serialize` and
+    `Deserialize`.
+  - `protocol::WriterMessage`: the channel a handler notifies its client
+    through carries `JsonRpcNotification` itself. This changes the type of
+    `ToolContext::notification_tx` and `SessionContext::notification_tx`,
+    and of the sender taken by `SessionContext::new`,
+    `SubscriptionRegistry::register` and `remove_for_tx`, `McpLogger::new`
+    and `ProgressReporter::new`: send `notification` where 8.0.0 sent
+    `WriterMessage::Notification(notification)`.
+- **The fuzz targets `fuzz_jsonrpc_parse` and `fuzz_completions_params`
+  write to a connection served like stdio**, where they called the removed
+  parser and dispatcher. The first now checks that no line makes the
+  connection stop serving, and that a line is answered with a result only
+  when it is one JSON object naming `jsonrpc`, `id` and `method` once each.
 
 ## [8.0.0] - 2026-11-07
 

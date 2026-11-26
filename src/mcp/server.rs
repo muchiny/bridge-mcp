@@ -26,13 +26,10 @@ use crate::ssh::SessionManager;
 use super::completion_provider::{DefaultCompletionProvider, MAX_COMPLETIONS};
 use super::logger::McpLogger;
 use super::progress::ProgressReporter;
-use super::protocol::{JsonRpcMessage, RootEntry, RootsListResult};
-use super::request_meta::{
-    RequestMeta, VERSION_SUPPORT_EXEMPT_METHODS, missing_required_envelope_field,
-};
+use super::protocol::{RootEntry, RootsListResult};
 use super::request_state::{RequestStateSigner, params_digest};
 use super::session_context::SessionContext;
-use super::subscriptions::{NotificationTopic, SubscriptionRegistry, SubscriptionsListenParams};
+use super::subscriptions::{NotificationTopic, SubscriptionRegistry};
 use super::transport::{Session, Transport, stdio::StdioTransport};
 
 mod sdk;
@@ -44,13 +41,13 @@ use super::protocol::{
     BUILD_META_KEY, BUILD_REV, CANCELLED_ERROR_CODE, CacheHints, CacheScope, CompletionRef,
     CompletionResult, CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult,
     DISCOVER_TTL_MS, DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon,
-    InputRequiredResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult,
-    PromptsListResult, ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult,
-    ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams,
-    TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult,
-    ToolContent, ToolsCapability, ToolsListResult, WriterMessage,
+    InputRequiredResult, JsonRpcError, JsonRpcNotification, JsonRpcResponse, LoggingCapability,
+    PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult, PromptsListResult,
+    ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult, ResourcesReadParams,
+    ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
+    ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams, TaskNotificationParams,
+    TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult, ToolContent, ToolsCapability,
+    ToolsListResult,
 };
 use super::registry::{ToolRegistry, create_filtered_registry};
 use super::resource_registry::{ResourceRegistry, create_default_resource_registry};
@@ -179,40 +176,6 @@ fn watch_once(
         .iter()
         .map(|uri| subscriptions.publish_resource_updated(uri))
         .sum()
-}
-
-/// What `subscriptions/listen` decided, for the dispatch layer to act on.
-///
-/// MCP 2026-07-28 gives `subscriptions/listen` **no immediate result**.
-/// The server acknowledges with a notification, keeps the request `id`
-/// alive for the lifetime of the subscription, and answers it only at
-/// graceful teardown ("it SHOULD respond to the original
-/// `subscriptions/listen` request with an empty result before closing the
-/// stream"). Returning a result at registration time would do two wrong
-/// things at once: close a request that must stay open, and invent a
-/// `{"subscriptionId": N}` shape the spec does not define.
-///
-/// So the handler yields an intention and each transport honours it. This
-/// lives at the shared dispatch chokepoint deliberately — stdio and HTTP
-/// both go through it, so neither has to re-derive the rule, and neither
-/// can drift from the other.
-pub(crate) enum ListenOutcome {
-    /// Registered. The request `id` stays open and unanswered; the
-    /// teardown response belongs to the stream owner, not to this handler.
-    Streaming {
-        /// Byte-for-byte the JSON-RPC `id` of the listen request.
-        subscription_id: Value,
-    },
-    /// Refused before any subscription existed. The transport writes this
-    /// response immediately, exactly as for any other rejected request.
-    Rejected(Box<JsonRpcResponse>),
-}
-
-impl ListenOutcome {
-    /// Build a [`ListenOutcome::Rejected`] carrying `error` for `id`.
-    fn rejected(id: Option<Value>, error: JsonRpcError) -> Self {
-        Self::Rejected(Box::new(JsonRpcResponse::error(id, error)))
-    }
 }
 
 /// What the destructive-confirmation gate decided about a `tools/call`.
@@ -383,98 +346,6 @@ pub struct McpServer {
     in_flight: InFlightCalls,
 }
 
-/// Per-session map of in-flight JSON-RPC request ids to their
-/// `CancellationToken`.
-///
-/// FIND-038 (audit 2026-05-09): the previous implementation kept a
-/// server-singleton map keyed on the JSON-RPC `id` alone. Because the
-/// `id` is caller-chosen and is NOT scoped to a session, a concurrent
-/// client B could send `notifications/cancelled { requestId: "<A's id>" }`
-/// and cancel an in-flight request belonging to client A.
-///
-/// Allocating a fresh `ActiveRequests` per session in
-/// `serve_session()` makes lookups session-local: a cancel notification
-/// arriving on session B can only ever drain session B's map.
-///
-/// `std::sync::Mutex` (not `tokio::sync::Mutex`) because we only hold the
-/// lock for hashmap insert/remove — no `.await` inside the critical
-/// section.
-#[derive(Clone, Default)]
-pub struct ActiveRequests(
-    Arc<std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
-);
-
-impl ActiveRequests {
-    /// Build a fresh empty active-requests map.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(HashMap::new())))
-    }
-
-    /// Register a new in-flight request and return its `CancellationToken`.
-    ///
-    /// The caller must call [`Self::unregister`] when the request completes
-    /// (success or error) to avoid the map growing unbounded.
-    #[must_use]
-    pub fn register(&self, request_id: String) -> tokio_util::sync::CancellationToken {
-        let token = tokio_util::sync::CancellationToken::new();
-        if let Ok(mut map) = self.0.lock() {
-            map.insert(request_id, token.clone());
-        }
-        token
-    }
-
-    /// Remove a request from the in-flight map.
-    ///
-    /// No-op if the request was already removed (e.g. cancelled before
-    /// completion). Tolerates a poisoned mutex silently — losing track of
-    /// one request is not worth a panic in a long-running server.
-    pub fn unregister(&self, request_id: &str) {
-        if let Ok(mut map) = self.0.lock() {
-            map.remove(request_id);
-        }
-    }
-
-    /// Cancel an in-flight request by ID.
-    ///
-    /// Returns `true` if a matching request was found and cancelled,
-    /// `false` if the ID is unknown (already completed or never existed).
-    ///
-    /// The map entry is removed atomically with the cancel signal so a
-    /// follow-up [`Self::unregister`] call from the spawned task becomes
-    /// a no-op.
-    pub fn cancel(&self, request_id: &str) -> bool {
-        let token = match self.0.lock() {
-            Ok(mut map) => map.remove(request_id),
-            Err(_) => return false,
-        };
-        if let Some(token) = token {
-            token.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Number of currently-registered in-flight requests. Test helper.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.0.lock().map_or(0, |m| m.len())
-    }
-
-    /// Whether `id` is still registered. Test helper.
-    ///
-    /// The doc above this said "snapshot of currently-registered request ids",
-    /// which describes a function that returns a collection — this one answers
-    /// a single membership question. `len()` cannot stand in for it: a count is
-    /// equally satisfied by the WRONG id being present, and the question an
-    /// accepted `subscriptions/listen` raises is whether THIS id survived.
-    #[cfg(test)]
-    fn contains(&self, id: &str) -> bool {
-        self.0.lock().is_ok_and(|m| m.contains_key(id))
-    }
-}
-
 /// Character cap on the serialized-arguments summary embedded in the
 /// destructive-confirmation prompt.
 const SUMMARY_MAX_CHARS: usize = 300;
@@ -641,31 +512,21 @@ impl McpServer {
         (server, audit_task)
     }
 
-    /// Allocate a fresh per-session `ActiveRequests` handle.
-    ///
-    /// Test helper used by `tests/cross_session_cancel.rs` to verify
-    /// that two sessions on the same `McpServer` instance get independent
-    /// `ActiveRequests` instances (FIND-038 audit 2026-05-09).
-    /// Integration tests live in their own crate so this helper cannot
-    /// be `#[cfg(test)]`; it is gated `#[doc(hidden)]` instead so it
-    /// stays out of the public docs.
-    #[doc(hidden)]
-    #[must_use]
     /// Build a `ToolContext` the way an ordinary request would, for tests that
     /// need to assert what it does and does not carry.
     ///
     /// Public because `tests/per_session_state.rs` asserts that roots never
     /// come from the session — a property with no other observable surface now
-    /// that the session slot they used to live in is gone.
+    /// that the session slot they used to live in is gone. Integration tests
+    /// live in their own crate, so this helper cannot be `#[cfg(test)]`; it
+    /// is `#[doc(hidden)]` instead.
+    #[doc(hidden)]
+    #[must_use]
     pub async fn create_tool_context_for_test(
         &self,
         session: Option<&SessionContext>,
     ) -> ToolContext {
         self.create_tool_context(None, None, session).await
-    }
-
-    pub fn allocate_session_active_requests_for_test(&self) -> ActiveRequests {
-        ActiveRequests::new()
     }
 
     /// Allocate a fresh per-session `runtime_max_output_chars` slot.
@@ -1844,288 +1705,7 @@ impl McpServer {
         self.subscriptions.len()
     }
 
-    /// Parse one line as a single JSON-RPC message.
-    ///
-    /// Returns the JSON-RPC error to answer with, rather than a
-    /// `serde_json::Error`, because the two failures here are NOT the same
-    /// failure and the caller cannot tell them apart from a parse error alone:
-    /// a syntactically valid array is well-formed JSON that this protocol has
-    /// no shape for, and answering `-32700 Parse error` to it would tell a
-    /// client its JSON was malformed when it was not.
-    ///
-    /// JSON-RPC batching was removed in revision 2025-06-18 and 2026-07-28
-    /// does not bring it back: `JSONRPCMessage` is `JSONRPCRequest |
-    /// JSONRPCNotification | JSONRPCResponse` — three object types, no array
-    /// form — and the word "batch" does not appear anywhere in the published
-    /// schema. Until 3.0.0 this function accepted an array on stdio and the
-    /// daemon socket while the HTTP transport refused one, which made the
-    /// server's own answer depend on which door the client knocked at.
-    pub fn parse_incoming(trimmed: &str) -> std::result::Result<JsonRpcMessage, JsonRpcError> {
-        let trimmed = trimmed.trim_start();
-        if trimmed.starts_with('[') {
-            return Err(JsonRpcError::invalid_request(
-                "an MCP message must be a single JSON-RPC request or notification; \
-                 JSON-RPC batching was removed in revision 2025-06-18",
-            ));
-        }
-        serde_json::from_str(trimmed)
-            .map_err(|e| JsonRpcError::parse_error(format!("Invalid JSON: {e}")))
-    }
-
-    /// Handle a single JSON-RPC request and return the response.
-    ///
-    /// This is the public stable API — it always calls the dispatch with
-    /// `cancel_token = None`, meaning cancellation is not wired for this
-    /// request. The stdio `run()` loop uses the internal
-    /// `handle_request_with_cancel` variant to honor MCP
-    /// `notifications/cancelled`.
-    ///
-    /// Server-to-client features (elicitation, sampling) are unavailable on
-    /// this code path because no per-session pending-requests map is
-    /// supplied. Use [`Self::serve`] / `Self::serve_session` (private) for full
-    /// MCP feature support.
-    /// The `tasks/*` methods a client may only use after declaring the
-    /// extension ON THE REQUEST.
-    ///
-    /// Named methods, never the `tasks/` PREFIX. `tasks/list` and
-    /// `tasks/result` were deleted in 3.0.0 and must keep answering `-32601`
-    /// to everyone: a prefix gate would tell a non-declaring client to declare
-    /// a capability that would not make those methods exist. The answer has
-    /// to distinguish "you may not" from "there is no such thing".
-    const TASK_METHODS_REQUIRING_EXTENSION: [&'static str; 3] =
-        ["tasks/get", "tasks/update", "tasks/cancel"];
-
-    pub async fn handle_request(&self, request: JsonRpcRequest) -> JsonRpcResponse {
-        let id = request.id.clone();
-        self.handle_request_with_cancel(request, None, None)
-            .await
-            .unwrap_or_else(|| {
-                // Only `subscriptions/listen` yields no response, and only
-                // once it has actually registered — which needs a session.
-                // This entry point passes `None`, so listen is refused with
-                // -32600 long before that point and this arm is dead.
-                //
-                // AN EARLIER VERSION OF THIS COMMENT PREDICTED OTHERWISE, and
-                // the prediction is worth keeping because it was wrong in an
-                // instructive way. It said the HTTP transport would be given a
-                // session and that this arm would go live "the moment it
-                // lands". It landed. The arm is still dead — because HTTP does
-                // not reach listen through THIS signature at all. It calls
-                // `handle_request_with_cancel` directly, honours
-                // `ListenOutcome::Streaming` itself, and answers with an SSE
-                // body. Giving a transport a session was never what would
-                // revive this arm; only `handle_request` itself starting to
-                // supply one would.
-                //
-                // It MUST stay an error and MUST NOT become a fabricated
-                // success. Returning a synthesized `result` here would
-                // silently reintroduce the exact defect this refactor
-                // removed — an immediate answer to a request the spec says
-                // must stay open until graceful teardown. A caller that
-                // needs a live subscription has to go through a path that
-                // can honour `ListenOutcome::Streaming`, not through here.
-                // No `unreachable!()`: panicking a third-party transport is
-                // worse than answering it honestly.
-                JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_request(
-                        "subscriptions/listen requires a session-aware transport",
-                    ),
-                )
-            })
-    }
-
-    /// Dispatch a JSON-RPC request with an optional cancellation token
-    /// and an optional per-session notification sender.
-    ///
-    /// The token is propagated to `handle_tools_call` (synchronous path),
-    /// where it reaches the `ToolContext` so long-running handlers can race
-    /// their SSH work against `token.cancelled()`.
-    ///
-    /// The `notification_tx` channel lets tool handlers send
-    /// server-initiated messages (elicitation, sampling, progress,
-    /// logging) back to *this specific client session* — which is the
-    /// critical bit for multi-session transports like the daemon Unix
-    /// socket, where a global sender would race across clients.
-    ///
-    /// Other methods ignore the token either because they are fast
-    /// (tools/list, prompts/get, resources/read) or because they have their
-    /// own cancellation mechanism (tools/call async via `tasks/cancel`).
-    ///
-    /// Returns `None` for the one method that has no immediate response:
-    /// a successful `subscriptions/listen` keeps its request `id` open for
-    /// the lifetime of the subscription (see [`ListenOutcome`]).
-    /// The dispatch itself. Wrapped by [`Self::handle_request_with_cancel`],
-    /// which stamps `serverInfo` on whatever this returns — do not call this
-    /// directly, or the result goes out unidentified.
-    async fn dispatch_request(
-        &self,
-        request: JsonRpcRequest,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session: Option<&SessionContext>,
-    ) -> Option<JsonRpcResponse> {
-        let id = request.id.clone();
-
-        // Per-request `_meta` envelope (MCP 2026-07-28). Parsed ONCE here,
-        // at the single dispatch chokepoint, and attached to a per-request
-        // clone of the session bundle. Every downstream consumer already
-        // receives `Option<&SessionContext>`, so no handler signature
-        // changes. Parsing must happen before `handle_tools_call`, which
-        // consumes `params` by value into `ToolCallParams`.
-        let request_meta = RequestMeta::from_params(request.params.as_ref());
-
-        // C3: 2026-07-28 marks TWO `_meta` keys `Required: Yes` on every
-        // client-to-server request — `protocolVersion` and
-        // `clientCapabilities` — and the absence of either makes the request
-        // MALFORMED: "A request missing any required field is malformed; the
-        // server MUST reject it with JSON-RPC error code `-32602` (Invalid
-        // params). On HTTP, the response status MUST be `400 Bad Request`."
-        // So this is a malformed-request refusal, not a capability-specific
-        // one. `clientInfo` and `logLevel` are `Required: No` and are not
-        // gated here.
-        //
-        // The predicate reads `request.params` rather than the scoped session
-        // below, and that is load-bearing rather than stylistic: the scoped
-        // session is built with `session.map(..)`, so on the HTTP transport
-        // and the stdio BATCH path — both of which reach here through
-        // `handle_request` with `session: None` — the envelope is never
-        // parsed at all. A gate hung off `SessionContext` would be inert
-        // exactly where the HTTP `400` is required.
-        //
-        // Ahead of the `-32021` tasks gate on purpose. `-32021` answers "you
-        // did not declare capability X" and presumes a well-formed envelope;
-        // when the envelope itself is absent, "add the envelope" is the
-        // actionable first step, and the message names the key.
-        if let Some(msg) =
-            missing_required_envelope_field(&request.method, id.is_some(), request.params.as_ref())
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(msg),
-            ));
-        }
-
-        // The envelope's protocol revision was PARSED AND THEN READ BY
-        // NOBODY. `RequestMeta::protocol_version` had no production consumer
-        // at all — the only `unsupported_protocol_version` call site reads
-        // `params.protocolVersion`, the LEGACY handshake field — so a Modern
-        // client declaring `"1999-01-01"` was served normally on both
-        // transports, and the release notes claiming otherwise were false on
-        // both.
-        //
-        // This arm answers DECLARED-and-unsupported only. The ABSENT case is
-        // no longer its problem: it is a malformed envelope and C3 above
-        // already refused it `-32602`, per the per-request protocol fields
-        // table that marks `protocolVersion` `Required: Yes`. An earlier
-        // revision of this comment left absence permissive on the reasoning
-        // that "nothing in this tree establishes it as mandatory" — the table
-        // does, and it was simply not read.
-        //
-        // The two errors stay distinct because they tell a client different
-        // things. `-32602` says "you sent no version"; `-32022` says "you sent
-        // one I do not speak" and carries `data.supported` so the client can
-        // pick another. Collapsing them would hand a recoverable client the
-        // unrecoverable message.
-        //
-        // Two methods are exempt from THIS check, and the list is not the one
-        // the presence gate above uses (`VERSION_SUPPORT_EXEMPT_METHODS`).
-        // `server/discover` must answer a DISCOVERY RESULT even to a client
-        // declaring a version this server does not speak, because that result
-        // is where the client reads `supportedVersions` and picks one — the
-        // probe says "if the server returns a discovery result, it is modern
-        // and the client should select a mutually supported version".
-        // Refusing it would deny the client the very list it needs to
-        // recover. Its envelope must still be present: C3 above has already
-        // refused a discover without one. `initialize` is refused from its
-        // own arm, whatever revision it names.
-        if !VERSION_SUPPORT_EXEMPT_METHODS.contains(&request.method.as_str())
-            && let Some(declared) = request_meta.protocol_version.as_deref()
-            && !SUPPORTED_PROTOCOL_VERSIONS.contains(&declared)
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::unsupported_protocol_version(declared),
-            ));
-        }
-
-        let scoped_session = session.map(|s| s.with_request_meta(request_meta));
-        let session = scoped_session.as_ref();
-
-        // The tasks extension is gated per REQUEST: "Servers MUST return this
-        // error for non-declaring clients issuing `tasks/get`,
-        // `tasks/update`, and `tasks/cancel` requests", and "Servers MUST NOT
-        // infer capabilities from prior requests" — so a declaration made on
-        // an earlier request, or at a handshake, grants nothing here.
-        //
-        // Ahead of the match, so that a `tasks/*` method cannot be added below
-        // without meeting this list.
-        if Self::TASK_METHODS_REQUIRING_EXTENSION.contains(&request.method.as_str())
-            && !Self::request_declares_tasks_extension(session)
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::missing_required_client_capability(&json!({
-                    "extensions": { super::protocol::extensions::TASKS: {} }
-                })),
-            ));
-        }
-
-        // `subscriptions/listen` is the only method with no immediate
-        // result, so it is dispatched before the response-returning match
-        // rather than inside it. Handling it here — at the shared
-        // chokepoint — fixes stdio and any future streaming transport at
-        // once, instead of leaving each transport to re-derive the rule.
-        if request.method == "subscriptions/listen" {
-            return match self
-                .handle_subscriptions_listen(id, request.params, session)
-                .await
-            {
-                ListenOutcome::Rejected(response) => Some(*response),
-                ListenOutcome::Streaming { subscription_id } => {
-                    debug!(
-                        subscription_id = %subscription_id,
-                        "subscriptions/listen registered; holding its request id open until teardown"
-                    );
-                    None
-                }
-            };
-        }
-
-        Some(match request.method.as_str() {
-            "server/discover" => self.handle_discover(id, session).await,
-            "initialize" => Self::handle_initialize(id, request.params.as_ref()),
-            "tools/list" => self.handle_tools_list(id, request.params.as_ref()).await,
-            "tools/call" => {
-                self.handle_tools_call(id, request.params, cancel_token, session)
-                    .await
-            }
-            "prompts/list" => self.handle_prompts_list(id),
-            "prompts/get" => self.handle_prompts_get(id, request.params).await,
-            "resources/list" => self.handle_resources_list(id).await,
-            "resources/read" => self.handle_resources_read(id, request.params).await,
-            // No `tasks/result` and no `tasks/list` arm: MCP 2026-07-28 has
-            // neither method. `tasks/result`'s payload is inlined into the
-            // `tasks/get` below; `tasks/list` was removed deliberately, so
-            // that a server cannot leak one caller's task ids to another
-            // (spec 5.15, cross-caller correlation). Both names now fall
-            // through to -32601 like any other unknown method.
-            "tasks/get" => self.handle_tasks_get(id, request.params).await,
-            "tasks/update" => self.handle_tasks_update(id, request.params).await,
-            "tasks/cancel" => self.handle_tasks_cancel(id, request.params).await,
-            // The 2025-06-18 schema (and Modern after it) names this
-            // method `completion/complete`, singular. The plural spelling
-            // was a 2.2.0 compatibility alias for one release; 3.0.0 is
-            // Modern-only, so it is gone.
-            "completion/complete" => self.handle_completions_complete(id, request.params),
-            "resources/templates/list" => self.handle_resource_templates_list(id),
-            _ => {
-                error!(method = %request.method, "Unknown method");
-                JsonRpcResponse::error(id, JsonRpcError::method_not_found(&request.method))
-            }
-        })
-    }
-
-    /// Dispatch a request and stamp server identity on the result.
+    /// Name this server in the `_meta` of a result.
     ///
     /// 2026-07-28: *"Servers **SHOULD** include the following
     /// `io.modelcontextprotocol/*` field in every result's `_meta`, unless
@@ -2133,31 +1713,16 @@ impl McpServer {
     /// relying on any prior connection state"* — the field being
     /// `io.modelcontextprotocol/serverInfo`.
     ///
-    /// "Every result" is the whole point, and is why this wraps the dispatch
-    /// instead of living inside it: the protocol is stateless, a client may
-    /// interleave unrelated requests on one transport, and nothing else on the
-    /// wire says which server answered. Before this, only `server/discover`
-    /// identified itself — so a client that cached discovery and then only
-    /// called tools had no per-response evidence of who it was talking to.
+    /// "Every result" is the point: the protocol is stateless, a client may
+    /// interleave unrelated requests on one transport, and nothing else on
+    /// the wire says which server answered. So this is applied at the one
+    /// place every result of an application handler goes through on its way
+    /// to the SDK (`sdk::outcome`), rather than at each of the result sites,
+    /// for the same reason `resultType` is stamped in
+    /// `JsonRpcResponse::success`: a universal rule enforced per site is a
+    /// rule one site will miss silently.
     ///
-    /// Stamped here, at the single chokepoint both transports funnel through,
-    /// rather than at the ~43 result sites, for the same reason `resultType`
-    /// is stamped in `JsonRpcResponse::success`: a universal rule enforced
-    /// per-site is a rule one site will miss silently.
-    pub(crate) async fn handle_request_with_cancel(
-        &self,
-        request: JsonRpcRequest,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session: Option<&SessionContext>,
-    ) -> Option<JsonRpcResponse> {
-        self.dispatch_request(request, cancel_token, session)
-            .await
-            .map(Self::stamp_server_info)
-    }
-
-    /// Insert `_meta["io.modelcontextprotocol/serverInfo"]` into a result that
-    /// does not already carry it.
-    ///
+    /// The key is inserted into a result that does not already carry it.
     /// Three deliberate non-actions:
     ///
     /// - An ERROR response is untouched. The rule says "every result's
@@ -2989,7 +2554,7 @@ impl McpServer {
         // A `working` task has no payload to carry.
         if let Some(tx) = task_notification_tx.as_ref() {
             let params = TaskNotificationParams::new(task_info.clone(), None);
-            let msg = WriterMessage::Notification(JsonRpcNotification::task_notification(&params));
+            let msg = JsonRpcNotification::task_notification(&params);
             let _ = tx.try_send(msg);
         }
 
@@ -3141,8 +2706,7 @@ impl McpServer {
                 && let Some(tx) = task_notification_tx.as_ref()
             {
                 let params = TaskNotificationParams::new(info, payload);
-                let msg =
-                    WriterMessage::Notification(JsonRpcNotification::task_notification(&params));
+                let msg = JsonRpcNotification::task_notification(&params);
                 let _ = tx.try_send(msg);
             }
         });
@@ -3344,105 +2908,6 @@ impl McpServer {
                 resource_templates: templates,
             },
         )
-    }
-
-    /// Handle `subscriptions/listen` (MCP 2026-07-28,
-    /// `basic/patterns/subscriptions`).
-    ///
-    /// Registers this session's opt-in filter under the JSON-RPC `id` of
-    /// the request, and emits the
-    /// `notifications/subscriptions/acknowledged` notification carrying
-    /// the subset the server actually honours.
-    ///
-    /// Returns an intention, never an immediate `JsonRpcResponse`. An
-    /// earlier revision answered right away with `{"subscriptionId": N}`,
-    /// justified by "the spec leaves this open". It does not: §Graceful
-    /// Closure resolves it explicitly — the server SHOULD answer the
-    /// original request with an empty result *before closing the stream*,
-    /// and "a conformant server must keep the request `id` alive for the
-    /// lifetime of the subscription and answer it at teardown". The
-    /// teardown result has a defined shape (`resultType: "complete"` plus
-    /// `_meta["io.modelcontextprotocol/subscriptionId"]`) which
-    /// `{"subscriptionId": N}` was not.
-    ///
-    /// The G-1 long-poll worry does not apply either: nothing parks here.
-    /// The handler returns immediately; only the request `id` stays
-    /// unanswered, held by the transport rather than by a blocked task.
-    /// SPEC: verify against
-    /// <https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions>
-    async fn handle_subscriptions_listen(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-        session: Option<&SessionContext>,
-    ) -> ListenOutcome {
-        let Some(session) = session else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_request(
-                    "subscriptions/listen requires an active MCP session",
-                ),
-            );
-        };
-        // The subscription id IS the request id, so a listen without one
-        // has nowhere to correlate its notifications and cannot be honoured.
-        let Some(subscription_id) = id.clone() else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_request(
-                    "subscriptions/listen requires a JSON-RPC id: the subscription is identified by it",
-                ),
-            );
-        };
-        let Some(params) = params else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_params("subscriptions/listen requires params.notifications"),
-            );
-        };
-        let listen: SubscriptionsListenParams = match serde_json::from_value(params) {
-            Ok(p) => p,
-            Err(e) => {
-                return ListenOutcome::rejected(
-                    id,
-                    JsonRpcError::invalid_params(format!(
-                        "Invalid subscriptions/listen params: {e}"
-                    )),
-                );
-            }
-        };
-
-        // Echo only what we can honour: a URI whose scheme no resource
-        // handler serves would never produce a single notification.
-        let schemes = self.resource_registry.schemes();
-        let filter = listen.notifications.restricted_to_schemes(&schemes);
-
-        let ack_filter = match serde_json::to_value(&filter) {
-            Ok(v) => v,
-            Err(e) => {
-                return ListenOutcome::rejected(
-                    id,
-                    JsonRpcError::internal_error(format!("Serialization error: {e}")),
-                );
-            }
-        };
-
-        self.subscriptions.register(
-            subscription_id.clone(),
-            filter.clone(),
-            session.notification_tx.clone(),
-        );
-
-        // MUST be the first message on the subscription, and MUST precede
-        // any notification delivered because of it.
-        let _ = session
-            .notification_tx
-            .send(WriterMessage::Notification(
-                JsonRpcNotification::subscriptions_acknowledged(&subscription_id, &ack_filter),
-            ))
-            .await;
-
-        ListenOutcome::Streaming { subscription_id }
     }
 
     // =========================================================================
@@ -3753,39 +3218,9 @@ mod tests {
         AuditConfig, HttpTransportConfig, LimitsConfig, SecurityConfig, SessionConfig,
         SshConfigDiscovery, ToolGroupsConfig,
     };
+    use crate::mcp::request_meta::RequestMeta;
+    use crate::mcp::subscriptions::SubscriptionFilter;
 
-    /// The textual `[` guard in `parse_incoming` is now defence in depth, and
-    /// this test is what keeps it that way.
-    ///
-    /// It used to be the ONLY thing refusing a positional array: the derived
-    /// `Deserialize` for `JsonRpcMessage` filled the struct from a JSON
-    /// sequence by position, so the array below was a complete, dispatchable
-    /// `tools/call` on `ssh_exec` to anything that reached the type without
-    /// passing through this one function. Found by `fuzz_jsonrpc_parse`, and
-    /// closed by the hand-written `Deserialize` in `src/mcp/protocol.rs`.
-    ///
-    /// Both halves are asserted because they fail independently: the type
-    /// refuses the SHAPE, the guard answers `-32600` rather than `-32700`, and
-    /// a client told its JSON was malformed when it was not goes looking in
-    /// the wrong place.
-    #[test]
-    fn a_positional_array_is_refused_by_the_type_and_by_the_guard() {
-        const ARRAY: &str =
-            r#"["2.0",1,"tools/call",{"name":"ssh_exec","arguments":{"command":"id"}}]"#;
-
-        // What the TYPE does with it, guard bypassed. This is the assertion
-        // that used to read the other way round.
-        serde_json::from_str::<JsonRpcMessage>(ARRAY)
-            .expect_err("a sequence must not fill JsonRpcMessage by position");
-
-        // What the SERVER does with it: an invalid request, not a parse error.
-        let err = McpServer::parse_incoming(ARRAY).expect_err("the guard must refuse an array");
-        assert_eq!(err.code, -32600, "got: {err:?}");
-
-        // Leading whitespace does not slip past it.
-        McpServer::parse_incoming(&format!("  \n\t{ARRAY}"))
-            .expect_err("the guard trims before it looks");
-    }
     use serde_json::json;
     use std::collections::HashMap;
     use tokio::sync::mpsc;
@@ -3823,51 +3258,13 @@ mod tests {
         }
     }
 
-    /// A session whose CURRENT request declares the tasks extension.
-    ///
-    /// Goes through `with_request_meta(RequestMeta::from_params(..))`, which
-    /// is exactly what `handle_request_with_cancel` does at the chokepoint —
-    /// so a test using this exercises the real capability seam instead of a
-    /// flag set by hand. Nothing here touches `session.caps`: the handshake
-    /// must not be able to grant this extension.
-    /// Params carrying the tasks-extension declaration the way a Modern
-    /// client sends it: inside this request's own `_meta`.
-    ///
-    /// Dispatcher-level tests must put it HERE rather than on the session,
-    /// because the chokepoint replaces the session's `request_meta` with
-    /// whatever it parses from the request it is handling. That is the whole
-    /// point of a per-request capability, and it makes these tests exercise
-    /// the real seam end to end.
-    /// The MINIMAL conforming envelope: capabilities declared, none supported.
-    ///
-    /// C3 refuses any request whose `_meta.clientCapabilities` is absent, so a
-    /// dispatcher-level test that is not ABOUT the envelope has to carry one.
-    /// `{}` is the smallest conforming value and asserts nothing about what
-    /// the client supports, which is what keeps these tests testing DISPATCH
-    /// rather than accidentally testing capability negotiation.
-    ///
-    /// Deliberately not a bare constant: `params["_meta"] = ..` lets a test
-    /// keep whatever real params it needs and add only the envelope.
-    /// Params carrying a complete, minimal `_meta` envelope: both keys the
-    /// per-request protocol fields table marks `Required: Yes`, and nothing
-    /// else. `clientCapabilities: {}` declares no capabilities — an
-    /// authoritative declaration, not an omission.
-    fn params_declaring_nothing(mut params: Value) -> Value {
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {}
-        });
-        params
-    }
-
-    fn params_declaring_tasks(mut params: Value) -> Value {
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {
-                "extensions": { "io.modelcontextprotocol/tasks": {} }
-            }
-        });
-        params
+    /// A subscription to the updates of one resource, as an accepted
+    /// `subscriptions/listen` registers it (`sdk::BridgeHandler::listen`).
+    fn watching(uri: &str) -> SubscriptionFilter {
+        SubscriptionFilter {
+            resource_subscriptions: vec![uri.to_owned()],
+            ..SubscriptionFilter::default()
+        }
     }
 
     /// A session scoped to a request declaring exactly `caps`.
@@ -3881,8 +3278,8 @@ mod tests {
     /// That is why this builds the context from params instead of mutating
     /// one after the fact — a test that mutated would be describing a
     /// lifetime the server no longer has.
-    fn session_declaring(caps: &Value) -> (SessionContext, mpsc::Receiver<WriterMessage>) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(64);
+    fn session_declaring(caps: &Value) -> (SessionContext, mpsc::Receiver<JsonRpcNotification>) {
+        let (tx, rx) = mpsc::channel::<JsonRpcNotification>(64);
         let params = json!({
             "_meta": { "io.modelcontextprotocol/clientCapabilities": caps }
         });
@@ -3891,8 +3288,10 @@ mod tests {
         (session, rx)
     }
 
-    fn session_declaring_tasks() -> (SessionContext, mpsc::Receiver<WriterMessage>) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(64);
+    /// A session whose request declares the tasks extension, the way a
+    /// client sends it: inside the request's own `_meta`.
+    fn session_declaring_tasks() -> (SessionContext, mpsc::Receiver<JsonRpcNotification>) {
+        let (tx, rx) = mpsc::channel::<JsonRpcNotification>(64);
         let params = json!({
             "_meta": {
                 "io.modelcontextprotocol/clientCapabilities": {
@@ -3997,168 +3396,16 @@ mod tests {
         );
 
         // The producer the flag promises, exercised end to end.
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(2)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(json!(2), watching("history://recent"), tx);
         server.history.record_success("host", "uptime", 0, 5);
         let mut last_revision: u64 = 0;
         assert_eq!(
             watch_once(&server.subscriptions, &server.history, &mut last_revision),
             1,
             "resources.subscribe: true must be backed by a producer that fires"
-        );
-    }
-
-    /// A Legacy client that still opens with `initialize` gets `-32601` — the
-    /// method does not exist in 2026-07-28 — and the refusal names the revision
-    /// that does work, in the message and in `data.supported`. Not a fake
-    /// handshake, and not the bare "Method not found: initialize" the generic
-    /// arm would give.
-    ///
-    /// A dual-era client never sees this: it probes with `server/discover`
-    /// first (`/specification/2026-07-28/basic/transports/stdio`, "Backward
-    /// Compatibility"). A Legacy-only client never probes, so this error is
-    /// the only place it can learn which revision would have worked.
-    #[tokio::test]
-    async fn test_legacy_initialize_is_method_not_found_and_names_the_revision() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {"elicitation": {}},
-                "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none(), "initialize must not succeed");
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
-        assert!(
-            error.message.starts_with("Method not found: initialize"),
-            "{}",
-            error.message
-        );
-        assert!(
-            error.message.contains("2026-07-28") && error.message.contains("server/discover"),
-            "the message is all a Legacy client may show its user: {}",
-            error.message
-        );
-
-        let data = error.data.expect("data payload");
-        assert_eq!(data["supported"], json!(["2026-07-28"]));
-        assert_eq!(data["requested"], json!("2025-11-25"));
-    }
-
-    /// Malformed `initialize` params must not change the answer. The handler
-    /// reads `protocolVersion` straight off the raw `Value`, so a payload that
-    /// would fail `InitializeParams` deserialization still round-trips the
-    /// requested version back to the client.
-    #[tokio::test]
-    async fn test_legacy_initialize_malformed_params_still_echoes_version() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(2)),
-            method: "initialize".to_string(),
-            // No clientInfo, no capabilities — `InitializeParams` cannot parse
-            // this, but `protocolVersion` is still right there.
-            params: Some(json!({"protocolVersion": "2024-11-05"})),
-        };
-
-        let response = server.handle_request(request).await;
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
-        assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
-    }
-
-    /// No params at all: still `-32601`, with an empty `requested`.
-    #[tokio::test]
-    async fn test_legacy_initialize_without_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(3)),
-            method: "initialize".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
-        assert_eq!(error.data.unwrap()["requested"], json!(""));
-    }
-
-    /// `initialize` must mutate nothing. Before 3.0.0 it wrote three
-    /// `SessionCapabilities` `AtomicBool`s, the per-session
-    /// `runtime_max_output` slot, and a server-wide `client_info` — a Legacy
-    /// client could therefore hand itself elicitation rights through a
-    /// handshake this server no longer honors.
-    ///
-    /// Only the capability flags are asserted here because they are all that
-    /// still exists to assert. `McpServer::client_info` was deleted once this
-    /// arm stopped writing it: Modern carries `clientInfo` per request in the
-    /// `_meta` envelope (`RequestMeta::client_info`), so a server-wide "the
-    /// client" is meaningless for a stateless server serving concurrent
-    /// sessions. That guarantee is now structural — there is no field left to
-    /// record an identity into — which is stronger than this test was.
-    #[tokio::test]
-    async fn test_legacy_initialize_mutates_no_handshake_state() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session = SessionContext::new(tx);
-
-        assert!(!session.supports_elicitation());
-        assert!(!session.supports_roots());
-        assert!(!session.supports_sampling());
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(4)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {
-                    "elicitation": {},
-                    "sampling": {},
-                    "roots": {"listChanged": true}
-                },
-                "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        assert_eq!(response.error.expect("must error").code, -32601);
-        assert!(
-            !session.supports_elicitation(),
-            "a rejected handshake granted elicitation"
-        );
-        assert!(
-            !session.supports_roots(),
-            "a rejected handshake granted roots"
-        );
-        assert!(
-            !session.supports_sampling(),
-            "a rejected handshake granted sampling"
         );
     }
 
@@ -4346,37 +3593,6 @@ rbac:
         );
     }
 
-    /// `server/discover` must be reachable through the public dispatcher, not
-    /// just as a direct method call.
-    #[tokio::test]
-    async fn test_server_discover_is_routed() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: "server/discover".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(
-            response.error.is_none(),
-            "server/discover fell through to -32601: {:?}",
-            response.error
-        );
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
-    }
-
     #[tokio::test]
     async fn test_handle_tools_list_returns_all_registered_tools() {
         let server = create_test_server();
@@ -4495,7 +3711,7 @@ rbac:
         };
         config.security.require_elicitation_on_destructive = true;
         let (server, _task) = McpServer::new(config);
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let session_ctx = SessionContext::new(tx);
         // session_ctx.supports_elicitation() defaults to false.
 
@@ -4782,7 +3998,7 @@ rbac:
         // advertise elicitation MUST be rejected by the gate before
         // execution.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let session_ctx = SessionContext::new(tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse.
@@ -5639,7 +4855,7 @@ rbac:
         //
         // Read out of the RESULT now, not off the notification channel. Under
         // MRTR the prompt is returned rather than sent, so a test that waited
-        // for a `WriterMessage::Request` would wait forever — and the bound it
+        // for a request on that channel would wait forever — and the bound it
         // guards is unchanged.
         let server = create_test_server();
         let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
@@ -5677,7 +4893,7 @@ rbac:
         // is reached VIA mcp_call_tool, the gate still blocks it if the session
         // lacks elicitation support.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let session_ctx = SessionContext::new(tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse, even through the dispatcher.
@@ -5697,45 +4913,6 @@ rbac:
             text.contains("did not declare the `elicitation` capability"),
             "gate must fire on inner tool after dispatcher rewrite: {text}"
         );
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_unknown_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "unknown/method".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32601); // Method not found
-        assert!(error.message.contains("unknown/method"));
-    }
-
-    /// Modern (2026-07-28) removed `ping`. It must now be an ordinary
-    /// unknown method, not a silent success.
-    #[tokio::test]
-    async fn test_ping_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(42)),
-            method: "ping".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none(), "ping must not succeed");
-        let error = response.error.expect("ping must return an error");
-        assert_eq!(error.code, -32601);
-        assert!(error.message.contains("ping"), "got: {}", error.message);
-        assert_eq!(response.id, Some(json!(42)));
     }
 
     #[tokio::test]
@@ -6058,70 +5235,6 @@ rbac:
 
     // ============== Request Handling Tests ==============
 
-    #[tokio::test]
-    async fn test_handle_request_with_null_id() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: "tools/list".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_tools_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(99)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-        assert_eq!(response.id, Some(json!(99)));
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_prompts_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(100)),
-            method: "prompts/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_resources_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(101)),
-            method: "resources/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-    }
-
     // ============== Server Creation Tests ==============
 
     #[test]
@@ -6155,38 +5268,6 @@ rbac:
     }
 
     // ============== Edge Cases ==============
-
-    #[tokio::test]
-    async fn test_handle_request_empty_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: String::new(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32601); // Method not found
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_unicode_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "方法/调用".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-    }
 
     // ============== Task Tests (MCP 2025-11-25+) ==============
 
@@ -7759,7 +6840,7 @@ rbac:
     #[tokio::test]
     async fn a_long_running_tool_stays_synchronous_for_a_non_declaring_client() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         // A session with NO envelope on this request: the non-declaring case.
         let session = SessionContext::new(tx);
         let params = json!({
@@ -7815,10 +6896,8 @@ rbac:
         while let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
         {
-            if let WriterMessage::Notification(n) = msg
-                && n.method == "notifications/tasks"
-            {
-                let params = n.params.expect("a task notification carries params");
+            if msg.method == "notifications/tasks" {
+                let params = msg.params.expect("a task notification carries params");
                 if params["taskId"] == task_id.as_str() && params["status"] == "working" {
                     found_working = true;
                     break;
@@ -8127,29 +7206,27 @@ rbac:
             .to_string();
 
         let mut terminal = None;
-        while let Ok(Some(msg)) =
+        while let Ok(Some(n)) =
             tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
         {
-            if let WriterMessage::Notification(n) = msg {
-                // MUST NOT, spec 5.14: progress is not supported on tasks at
-                // all. This cannot fire today — none of the three promoted
-                // tools calls `progress_reporter` — so it is a TRIPWIRE, not
-                // proof. The guarantee itself is structural: the progress
-                // token is not a parameter of `handle_tools_call_async`, and
-                // `ToolContext::progress_reporter` returns `None` without one.
-                // The tripwire is aimed at `ssh_runbook_execute`, which does
-                // report progress and is a candidate to join the list once the
-                // elicitation gate speaks MRTR.
-                assert_ne!(
-                    n.method, "notifications/progress",
-                    "progress MUST NOT be sent for a task"
-                );
-                if n.method == "notifications/tasks" {
-                    let params = n.params.expect("params");
-                    if params["taskId"] == task_id.as_str() && params["status"] != "working" {
-                        terminal = Some(params);
-                        break;
-                    }
+            // MUST NOT, spec 5.14: progress is not supported on tasks at
+            // all. This cannot fire today — none of the three promoted
+            // tools calls `progress_reporter` — so it is a TRIPWIRE, not
+            // proof. The guarantee itself is structural: the progress
+            // token is not a parameter of `handle_tools_call_async`, and
+            // `ToolContext::progress_reporter` returns `None` without one.
+            // The tripwire is aimed at `ssh_runbook_execute`, which does
+            // report progress and is a candidate to join the list once the
+            // elicitation gate speaks MRTR.
+            assert_ne!(
+                n.method, "notifications/progress",
+                "progress MUST NOT be sent for a task"
+            );
+            if n.method == "notifications/tasks" {
+                let params = n.params.expect("params");
+                if params["taskId"] == task_id.as_str() && params["status"] != "working" {
+                    terminal = Some(params);
+                    break;
                 }
             }
         }
@@ -8457,277 +7534,6 @@ rbac:
 
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32602);
-    }
-
-    /// Replaces `test_handle_request_tasks_result_dispatch`, which asserted
-    /// the exact opposite (`assert_ne!(code, -32601)`).
-    ///
-    /// `assert_eq!` on the code, not `error.is_some()`: an `is_some()` test
-    /// stays green if the method still exists and merely fails for some
-    /// other reason — here, "Task not found" for the nonexistent id — which
-    /// is precisely the failure mode this test has to catch.
-    #[tokio::test]
-    async fn tasks_result_is_no_longer_a_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/result".to_string(),
-            params: Some(params_declaring_nothing(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response.error.expect("tasks/result must not dispatch").code,
-            -32601,
-            "MCP 2026-07-28 has no tasks/result method"
-        );
-    }
-
-    /// The POSITIVE half of the capability gate: with the extension declared
-    /// on the request, `tasks/get` reaches its handler and answers on the
-    /// merits — here `-32602` for an id that does not exist.
-    ///
-    /// Without this, a gate that refused EVERY request would satisfy all
-    /// three refusal tests below and look perfectly conformant.
-    #[tokio::test]
-    async fn test_handle_request_tasks_get_dispatch() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/get".to_string(),
-            params: Some(params_declaring_tasks(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown task is an error");
-        assert_eq!(
-            error.code, -32602,
-            "a declaring client must be answered on the merits, not gated: {error:?}"
-        );
-    }
-
-    /// Replaces `test_handle_request_tasks_list_dispatch`, which asserted the
-    /// exact opposite (a successful empty listing).
-    ///
-    /// `assert_eq!` on the code rather than `error.is_some()`: `tasks/list`
-    /// required no params, so a surviving handler answers SUCCESSFULLY here.
-    /// A test written as `is_some()` would fail for the right reason today
-    /// and pass for the wrong one the moment anyone restored the arm.
-    #[tokio::test]
-    async fn tasks_list_is_no_longer_a_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response.error.expect("tasks/list must not dispatch").code,
-            -32601,
-            "MCP 2026-07-28 removed tasks/list deliberately"
-        );
-    }
-
-    /// Same positive half for `tasks/cancel`.
-    ///
-    /// The old body asserted `assert_ne!(code, -32601)`, which kept passing
-    /// once the gate landed — `-32021` is not `-32601` either, so it was green
-    /// while proving nothing about dispatch. `assert_eq!` on the code it
-    /// should actually receive is what makes it a test again.
-    #[tokio::test]
-    async fn test_handle_request_tasks_cancel_dispatch() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/cancel".to_string(),
-            params: Some(params_declaring_tasks(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown task is an error");
-        assert_eq!(error.code, -32602, "{error:?}");
-    }
-
-    /// The NEGATIVE half, on all three gated methods at once.
-    ///
-    /// `data.requiredCapabilities` is asserted LITERALLY, not merely present:
-    /// its whole purpose is to tell a client what to declare in order to
-    /// retry, so an invented shape would be as useless as an absent one while
-    /// passing any presence check.
-    #[tokio::test]
-    async fn the_three_task_methods_reject_a_non_declaring_client_with_32021() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        // A real task, so the refusal cannot be mistaken for "not found".
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-
-        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                // No `_meta`: this request declares nothing, whatever any
-                // earlier request or handshake may have said.
-                params: Some(params_declaring_nothing(json!({ "taskId": task_id }))),
-            };
-
-            let response = server
-                .handle_request_with_cancel(request, None, Some(&session))
-                .await
-                .expect("only subscriptions/listen answers nothing");
-
-            let error = response
-                .error
-                .unwrap_or_else(|| panic!("{method} must be refused for a non-declaring client"));
-            assert_eq!(error.code, -32021, "{method}: {error:?}");
-
-            let data = error
-                .data
-                .unwrap_or_else(|| panic!("{method}: -32021 must carry requiredCapabilities"));
-            assert_eq!(
-                data,
-                json!({
-                    "requiredCapabilities": {
-                        "extensions": { "io.modelcontextprotocol/tasks": {} }
-                    }
-                }),
-                "{method}: the payload must name what to declare, exactly"
-            );
-        }
-
-        // And the task is untouched: a refused request must not have run.
-        assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
-            crate::ports::protocol::TaskStatus::Working
-        );
-    }
-
-    /// A deleted method stays deleted for everyone. This is why the gate lists
-    /// three method NAMES instead of matching the `tasks/` prefix: a prefix
-    /// gate would answer `-32021` here, telling a client to declare a
-    /// capability that would not bring `tasks/list` back.
-    #[tokio::test]
-    async fn a_deleted_task_method_is_32601_not_32021_for_a_non_declaring_client() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-
-        for method in ["tasks/list", "tasks/result"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                params: Some(params_declaring_nothing(json!({"taskId": "whatever"}))),
-            };
-
-            let response = server
-                .handle_request_with_cancel(request, None, Some(&session))
-                .await
-                .expect("only subscriptions/listen answers nothing");
-
-            assert_eq!(
-                response.error.expect("deleted method").code,
-                -32601,
-                "{method} does not exist; the answer must say so, not blame a capability"
-            );
-        }
-    }
-
-    /// `tasks/update` acks with the discriminator and nothing else, and its
-    /// `inputResponses` are ignored rather than rejected — this server never
-    /// issues an `inputRequest`, so no key a client sends can be outstanding.
-    #[tokio::test]
-    async fn tasks_update_acknowledges_and_ignores_input_responses() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/update".to_string(),
-            params: Some(params_declaring_tasks(json!({
-                "taskId": task_id,
-                "inputResponses": {
-                    "never-issued": { "action": "accept", "content": { "input": "Luca" } }
-                }
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let result = response.result.expect("an ack");
-        assert_eq!(result["resultType"], "complete");
-        // An empty acknowledgement carries no PAYLOAD. `resultType` and
-        // `_meta` are not payload: the published result schema puts both on
-        // every result shape, and `_meta` is where server identity is stamped.
-        // Naming the allowed keys rather than counting them, because a count
-        // has to be edited every time the envelope grows and says nothing
-        // about which key appeared.
-        let mut keys: Vec<&str> = result
-            .as_object()
-            .expect("an object result")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["_meta", "resultType"],
-            "UpdateTaskResult is an empty acknowledgement: {result}"
-        );
-
-        // A no-op is a no-op: the task must be exactly where it was.
-        let info = server.task_store.get_task(&task_id).await.unwrap();
-        assert_eq!(info.status, crate::ports::protocol::TaskStatus::Working);
-    }
-
-    /// An unknown id is still an error, so the no-op cannot silently absorb a
-    /// typo'd or TTL-evicted task.
-    #[tokio::test]
-    async fn tasks_update_on_an_unknown_task_is_invalid_params() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/update".to_string(),
-            params: Some(params_declaring_tasks(json!({
-                "taskId": "no-such-task",
-                "inputResponses": {}
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown taskId is an error");
-        assert_eq!(error.code, -32602);
-        assert!(error.message.contains("no-such-task"), "{}", error.message);
     }
 
     // ============== Resources List/Read Tests ==============
@@ -9132,287 +7938,7 @@ rbac:
 
     // ====== Legacy resources/subscribe retirement (2026-07-28) ======
 
-    /// MCP 2026-07-28 on `subscriptions/listen`: "It replaces the former
-    /// `resources/subscribe` RPC and the HTTP GET endpoint." The pair must
-    /// be GONE from the dispatch table, not merely stubbed — 2.2.0 kept two
-    /// handlers answering `-32601` from live routing arms, which is a
-    /// different thing from a method the server does not know.
-    ///
-    /// The `-32601` half is an ABSENCE assertion, and an absence is
-    /// satisfied by a server that deleted subscriptions outright exactly as
-    /// well as by one that migrated them. The rest of this test is its
-    /// positive twin: the replacement really does register and acknowledge.
-    #[tokio::test]
-    async fn test_legacy_resource_subscribe_pair_is_gone() {
-        let server = create_test_server();
-        for method in ["resources/subscribe", "resources/unsubscribe"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                params: Some(params_declaring_nothing(
-                    json!({ "uri": "history://recent" }),
-                )),
-            };
-            let error = server
-                .handle_request(request)
-                .await
-                .error
-                .unwrap_or_else(|| panic!("{method} must no longer be routed"));
-            assert_eq!(
-                error.code, -32601,
-                "{method} folded into subscriptions/listen"
-            );
-            assert!(
-                error.message.contains(method),
-                "the unknown-method refusal names the method: {}",
-                error.message
-            );
-        }
-
-        // Positive twin: the URI those two methods used to carry now
-        // reaches the registry through the replacement.
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!(7)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        assert!(
-            matches!(outcome, ListenOutcome::Streaming { .. }),
-            "subscriptions/listen must be a live replacement, not another hole"
-        );
-        match rx.try_recv().expect("acknowledgement notification") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-        assert_eq!(
-            server.subscriptions.subscribed_resource_uris(),
-            vec!["history://recent".to_string()],
-            "the subscription the retired RPC used to create now lives here"
-        );
-    }
-
     // ============== subscriptions/listen Tests (2026-07-28) ==============
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_registers_and_acknowledges() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let params = json!({
-            "notifications": {
-                "toolsListChanged": true,
-                "resourceSubscriptions": ["history://recent", "ssh://prod/etc/passwd"]
-            }
-        });
-
-        let outcome = server
-            .handle_subscriptions_listen(Some(json!(1)), Some(params), Some(&session_ctx))
-            .await;
-
-        // MCP 2026-07-28: there is NO immediate result. The request id
-        // stays open until graceful teardown, and the subscription id is
-        // the request id itself — never a server-minted counter.
-        let sub_id = match outcome {
-            ListenOutcome::Streaming { subscription_id } => subscription_id,
-            ListenOutcome::Rejected(r) => {
-                panic!("listen must register, got rejection: {:?}", r.error)
-            }
-        };
-        assert_eq!(
-            sub_id,
-            json!(1),
-            "the subscription id MUST be the JSON-RPC id of the listen request"
-        );
-        assert_eq!(server.subscriptions.len(), 1);
-
-        // The ack is a NOTIFICATION on the session channel, and echoes
-        // only the URIs this server can actually serve (no ssh:// handler
-        // exists, so that URI must be dropped from the echo).
-        match rx.try_recv().expect("ack notification must be sent") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-                let params = n.params.expect("params present");
-                assert_eq!(
-                    params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID],
-                    sub_id,
-                    "the ack must correlate on the request id"
-                );
-                assert_eq!(params["notifications"]["toolsListChanged"], json!(true));
-                assert_eq!(
-                    params["notifications"]["resourceSubscriptions"],
-                    json!(["history://recent"])
-                );
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-    }
-
-    /// `RequestId = string | number`. A string id must survive verbatim:
-    /// the old implementation minted its own `u64`, which could not have
-    /// represented this id at all, and no test caught it because the suite
-    /// only asserted "subscriptionId is *a* number".
-    #[tokio::test]
-    async fn test_subscription_id_is_the_request_id_even_when_a_string() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!("listen-7f3a")),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_ctx),
-            )
-            .await;
-
-        let ListenOutcome::Streaming { subscription_id } = outcome else {
-            panic!("listen must register");
-        };
-        assert_eq!(subscription_id, json!("listen-7f3a"));
-
-        match rx.try_recv().expect("ack notification") {
-            WriterMessage::Notification(n) => {
-                let params = n.params.expect("params present");
-                assert_eq!(
-                    params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID],
-                    json!("listen-7f3a")
-                );
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-    }
-
-    /// Two concurrent subscriptions keep their own request ids — proof the
-    /// registry stores what it was given rather than a counter of its own.
-    #[tokio::test]
-    async fn test_concurrent_listens_keep_their_own_request_ids() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(16);
-        let session_ctx = SessionContext::new(tx);
-
-        for id in [json!(41), json!("second")] {
-            let outcome = server
-                .handle_subscriptions_listen(
-                    Some(id.clone()),
-                    Some(json!({ "notifications": { "toolsListChanged": true } })),
-                    Some(&session_ctx),
-                )
-                .await;
-            let ListenOutcome::Streaming { subscription_id } = outcome else {
-                panic!("listen must register");
-            };
-            assert_eq!(subscription_id, id);
-            let _ack = rx.try_recv().expect("ack notification");
-        }
-
-        assert_eq!(server.subscriptions.len(), 2);
-        assert_eq!(
-            server
-                .subscriptions
-                .publish_topic(NotificationTopic::ToolsListChanged),
-            2
-        );
-
-        let mut seen = Vec::new();
-        while let Ok(WriterMessage::Notification(n)) = rx.try_recv() {
-            let params = n.params.expect("params present");
-            seen.push(params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID].clone());
-        }
-        assert!(seen.contains(&json!(41)), "numeric id must be delivered");
-        assert!(
-            seen.contains(&json!("second")),
-            "string id must be delivered"
-        );
-    }
-
-    /// The subscription id IS the request id, so a listen carrying no id
-    /// has nothing to correlate on and must be refused rather than
-    /// silently given a fabricated one.
-    #[tokio::test]
-    async fn test_subscriptions_listen_without_an_id_is_refused() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(
-                None,
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_ctx),
-            )
-            .await;
-
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("an id-less listen must be rejected");
-        };
-        assert_eq!(response.error.expect("error").code, -32600);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_requires_notifications_member() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(Some(json!(1)), Some(json!({})), Some(&session_ctx))
-            .await;
-
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("malformed params must be rejected, not registered");
-        };
-        assert_eq!(response.error.expect("error").code, -32602);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_without_session_is_refused() {
-        let server = create_test_server();
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                None,
-            )
-            .await;
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("a session-less listen must be rejected");
-        };
-        assert_eq!(response.error.expect("error").code, -32600);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_is_routed_by_method_name() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "notifications": { "toolsListChanged": true } }),
-            )),
-        };
-
-        // The session-less public entry point refuses it — but with
-        // -32600, proving the method is routed rather than unknown.
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("session-less listen is refused");
-        assert_eq!(error.code, -32600, "method must be routed, not unknown");
-    }
 
     // ============== resources/updated Watch Tests ==============
 
@@ -9447,18 +7973,10 @@ rbac:
     #[tokio::test]
     async fn test_resource_update_emits_only_to_subscribers_of_that_uri() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(json!(1), watching("history://recent"), tx);
 
         let uris = server.subscriptions.subscribed_resource_uris();
         assert_eq!(uris, vec!["history://recent".to_string()]);
@@ -9475,16 +7993,11 @@ rbac:
         for uri in resource_update_tick(&uris, true) {
             server.subscriptions.publish_resource_updated(&uri);
         }
-        match rx
+        let n = rx
             .try_recv()
-            .expect("subscriber receives resources/updated")
-        {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+            .expect("subscriber receives resources/updated");
+        assert_eq!(n.method, "notifications/resources/updated");
+        assert_eq!(n.params.expect("params")["uri"], "history://recent");
 
         // A URI nobody subscribed to reaches nobody.
         assert_eq!(
@@ -9532,20 +8045,10 @@ rbac:
     #[tokio::test]
     async fn test_watch_once_publishes_to_a_live_subscription() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        // Drain the acknowledgement so anything after it can only be an
-        // update produced by the tick.
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(json!(1), watching("history://recent"), tx);
 
         let mut last_revision = server.history.revision();
 
@@ -9564,16 +8067,11 @@ rbac:
             1,
             "the tick must reach the subscriber via publish_resource_updated"
         );
-        match rx
+        let n = rx
             .try_recv()
-            .expect("subscriber receives resources/updated")
-        {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+            .expect("subscriber receives resources/updated");
+        assert_eq!(n.method, "notifications/resources/updated");
+        assert_eq!(n.params.expect("params")["uri"], "history://recent");
 
         // The revision is consumed: with no new command the tick is silent
         // again, which is what keeps an idle bridge quiet.
@@ -9592,18 +8090,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_resource_update_watch_publishes_on_its_interval() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(json!(1), watching("history://recent"), tx);
 
         let handle = server.spawn_resource_update_watch();
 
@@ -9621,13 +8111,9 @@ rbac:
             .await
             .expect("the watch loop must publish within a few intervals")
             .expect("the writer channel stays open");
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = msg;
+        assert_eq!(n.method, "notifications/resources/updated");
+        assert_eq!(n.params.expect("params")["uri"], "history://recent");
         handle.abort();
     }
 
@@ -9652,18 +8138,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_global_tasks_starts_and_stops_the_resource_watch() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["health://server"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(json!(1), watching("health://server"), tx);
         assert_eq!(
             server.subscriptions.subscribed_resource_uris(),
             vec!["health://server".to_string()],
@@ -9681,13 +8159,9 @@ rbac:
             .await
             .expect("the watch loop must be one of the spawned handles")
             .expect("the writer channel stays open");
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "health://server");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = msg;
+        assert_eq!(n.method, "notifications/resources/updated");
+        assert_eq!(n.params.expect("params")["uri"], "health://server");
 
         // Exactly what `serve()` does to this vec on shutdown.
         for h in handles {
@@ -9702,41 +8176,6 @@ rbac:
         );
     }
 
-    /// The dispatch chokepoint must produce NO response for an accepted
-    /// `subscriptions/listen` — this is the decision point, and `None` is
-    /// what tells every transport to keep the request `id` open.
-    #[tokio::test]
-    async fn test_dispatch_yields_no_response_for_an_accepted_listen() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "notifications": { "toolsListChanged": true } }),
-            )),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await;
-
-        assert!(
-            response.is_none(),
-            "an accepted listen must yield no response; a Some(..) here is an \
-             immediate answer to a request that must stay open"
-        );
-        // The acknowledgement is a NOTIFICATION and still goes out.
-        match rx.try_recv().expect("ack notification") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification, not a Response"),
-        }
-    }
-
     /// MCP 2026-07-28: a server MUST NOT deliver a notification type that
     /// no live subscription requested. Before this, `spawn_config_watcher`
     /// fanned `tools/list_changed` + `resources/list_changed` out to every
@@ -9744,21 +8183,19 @@ rbac:
     #[tokio::test]
     async fn test_list_changed_reaches_only_subscribers() {
         let server = create_test_server();
-        let (tx_sub, mut rx_sub) = mpsc::channel::<WriterMessage>(8);
-        let (tx_silent, mut rx_silent) = mpsc::channel::<WriterMessage>(8);
-        let session_sub = SessionContext::new(tx_sub);
+        let (tx_sub, mut rx_sub) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx_silent, mut rx_silent) = mpsc::channel::<JsonRpcNotification>(8);
         // A live session that never sent subscriptions/listen.
         let _session_silent = SessionContext::new(tx_silent);
 
-        server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_sub),
-            )
-            .await;
-        // Drain the acknowledgement so the next recv is the broadcast.
-        let _ack = rx_sub.try_recv().expect("ack notification");
+        server.subscriptions.register(
+            json!(1),
+            SubscriptionFilter {
+                tools_list_changed: true,
+                ..SubscriptionFilter::default()
+            },
+            tx_sub,
+        );
 
         assert_eq!(
             server
@@ -9767,12 +8204,8 @@ rbac:
             1
         );
 
-        match rx_sub.try_recv().expect("subscriber receives its topic") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/tools/list_changed");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = rx_sub.try_recv().expect("subscriber receives its topic");
+        assert_eq!(n.method, "notifications/tools/list_changed");
         assert!(
             rx_silent.try_recv().is_err(),
             "a session that never sent subscriptions/listen MUST receive nothing"
@@ -9804,6 +8237,322 @@ rbac:
                 .publish_topic(NotificationTopic::ToolsListChanged),
             0,
             "a reload with zero subscriptions delivers zero notifications"
+        );
+    }
+
+    // ============== Application handlers, called directly ==============
+    //
+    // What reaches a handler, and how its answer is written, is the SDK
+    // binding's concern and is tested on the wire in `sdk::tests`. These call
+    // the handler itself.
+
+    /// A Legacy client that still opens with `initialize` gets `-32601` — the
+    /// method does not exist in 2026-07-28 — and the refusal names the revision
+    /// that does work, in the message and in `data.supported`. Not a fake
+    /// handshake, and not a bare "Method not found".
+    ///
+    /// A dual-era client never sees this: it probes with `server/discover`
+    /// first (`/specification/2026-07-28/basic/transports/stdio`, "Backward
+    /// Compatibility"). A Legacy-only client never probes, so this error is
+    /// the only place it can learn which revision would have worked.
+    #[test]
+    fn test_legacy_initialize_is_method_not_found_and_names_the_revision() {
+        let params = json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"elicitation": {}},
+            "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
+        });
+
+        let response = McpServer::handle_initialize(Some(json!(1)), Some(&params));
+
+        assert!(response.result.is_none(), "initialize must not succeed");
+        let error = response.error.expect("initialize must return an error");
+        assert_eq!(error.code, -32601);
+        assert!(
+            error.message.starts_with("Method not found: initialize"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("2026-07-28") && error.message.contains("server/discover"),
+            "the message is all a Legacy client may show its user: {}",
+            error.message
+        );
+
+        let data = error.data.expect("data payload");
+        assert_eq!(data["supported"], json!(["2026-07-28"]));
+        assert_eq!(data["requested"], json!("2025-11-25"));
+    }
+
+    /// Malformed `initialize` params must not change the answer. The handler
+    /// reads `protocolVersion` straight off the raw `Value`, so a payload that
+    /// the older revisions themselves would refuse (no `clientInfo`, no
+    /// `capabilities`) still has the version it asked for echoed back.
+    #[test]
+    fn test_legacy_initialize_malformed_params_still_echoes_version() {
+        let params = json!({"protocolVersion": "2024-11-05"});
+
+        let response = McpServer::handle_initialize(Some(json!(2)), Some(&params));
+
+        let error = response.error.expect("initialize must return an error");
+        assert_eq!(error.code, -32601);
+        assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
+    }
+
+    /// No params at all: still `-32601`, with an empty `requested`.
+    #[test]
+    fn test_legacy_initialize_without_params() {
+        let response = McpServer::handle_initialize(Some(json!(3)), None);
+
+        let error = response.error.expect("initialize must return an error");
+        assert_eq!(error.code, -32601);
+        assert_eq!(error.data.unwrap()["requested"], json!(""));
+    }
+
+    /// `tasks/update` acknowledges with the discriminator and nothing else,
+    /// and its `inputResponses` are ignored rather than rejected — this server
+    /// never issues an `inputRequest`, so no key a client sends can be
+    /// outstanding.
+    #[tokio::test]
+    async fn tasks_update_acknowledges_and_ignores_input_responses() {
+        let server = create_test_server();
+        let (task_id, _) = server.task_store.create_task().await.unwrap();
+
+        let response = server
+            .handle_tasks_update(
+                Some(json!(1)),
+                Some(json!({
+                    "taskId": task_id,
+                    "inputResponses": {
+                        "never-issued": { "action": "accept", "content": { "input": "Luca" } }
+                    }
+                })),
+            )
+            .await;
+
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.expect("an ack");
+        // An empty acknowledgement carries no PAYLOAD: the discriminator is
+        // its only member here. On the wire it gains the `_meta` that names
+        // the server, which `sdk::tests::every_result_names_the_server` pins.
+        let keys: Vec<&str> = result
+            .as_object()
+            .expect("an object result")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["resultType"],
+            "UpdateTaskResult is an empty acknowledgement: {result}"
+        );
+        assert_eq!(result["resultType"], "complete");
+
+        // A no-op is a no-op: the task must be exactly where it was.
+        let info = server.task_store.get_task(&task_id).await.unwrap();
+        assert_eq!(info.status, crate::ports::protocol::TaskStatus::Working);
+    }
+
+    /// An unknown id is still an error, so the no-op cannot silently absorb a
+    /// typo'd or TTL-evicted task.
+    #[tokio::test]
+    async fn tasks_update_on_an_unknown_task_is_invalid_params() {
+        let server = create_test_server();
+
+        let response = server
+            .handle_tasks_update(
+                Some(json!(1)),
+                Some(json!({ "taskId": "no-such-task", "inputResponses": {} })),
+            )
+            .await;
+
+        let error = response.error.expect("unknown taskId is an error");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no-such-task"), "{}", error.message);
+    }
+
+    /// A `resources/read` whose URI names nothing this server can read is
+    /// `-32602`, never an empty `contents`, and the error carries the URI it
+    /// answers in `data.uri` — exactly as received, since a client matches it
+    /// against what it sent.
+    ///
+    /// Two URIs because two arms produce the refusal: an unknown scheme
+    /// (`McpInvalidRequest`) and a host that is not configured (`UnknownHost`).
+    #[tokio::test]
+    async fn a_resource_that_does_not_exist_is_32602_and_names_its_uri() {
+        let server = create_test_server();
+        for uri in [
+            "test://nonexistent-resource-for-conformance-testing",
+            "file://no-such-host/etc/hostname",
+        ] {
+            let response = server
+                .handle_resources_read(Some(json!(1)), Some(json!({ "uri": uri })))
+                .await;
+
+            assert!(response.result.is_none(), "{uri}: {:?}", response.result);
+            let error = response.error.expect("a refusal");
+            assert_eq!(error.code, -32602, "{uri}: {error:?}");
+            assert_eq!(
+                error.data.expect("data.uri")["uri"],
+                json!(uri),
+                "{uri}: the URI is echoed as received"
+            );
+        }
+    }
+
+    /// The completion values are the provider's real ones.
+    ///
+    /// `environment` is a static-list argument (`complete_from_list` in
+    /// `DefaultCompletionProvider`), not `host`: `test_config()` has no host,
+    /// so a `host` argument would legitimately return an empty array whether
+    /// or not the handler reached the provider at all, and an empty array is
+    /// also what a fallback would produce.
+    #[test]
+    fn test_completion_complete_returns_the_providers_values() {
+        let server = create_test_server();
+
+        let response = server.handle_completions_complete(
+            Some(json!(1)),
+            Some(json!({
+                "ref": { "type": "ref/prompt", "name": "diagnose_host" },
+                "argument": { "name": "environment", "value": "" }
+            })),
+        );
+
+        assert!(response.error.is_none(), "error: {:?}", response.error);
+        let result = response.result.unwrap();
+        let values: Vec<&str> = result["completion"]["values"]
+            .as_array()
+            .unwrap_or_else(|| panic!("completion.values must be an array, got: {result}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            values,
+            vec!["dev", "staging", "production"],
+            "completion/complete must return DefaultCompletionProvider's real \
+             values, not an empty/fallback array; got: {result}"
+        );
+    }
+
+    /// The `completion` member of the answer to a `host` completion for
+    /// `prefix`, asked through `reference`.
+    fn host_completion(server: &McpServer, reference: &Value, prefix: &str) -> Value {
+        let response = server.handle_completions_complete(
+            Some(json!(1)),
+            Some(json!({
+                "ref": reference,
+                "argument": { "name": "host", "value": prefix }
+            })),
+        );
+        assert!(response.error.is_none(), "error: {:?}", response.error);
+        response.result.expect("a result")["completion"].clone()
+    }
+
+    /// `total` counts the completions that EXIST; `hasMore` says whether any
+    /// were withheld. Both were unreachable: `complete_hosts` truncated to
+    /// `MAX_COMPLETIONS` before the handler counted, so `total` was the page
+    /// size, `total > 100` was false by construction, and a client with 150
+    /// matching hosts was told there were exactly 100 and that nothing had
+    /// been held back — the one answer that makes a page look like a complete
+    /// inventory.
+    ///
+    /// The cause was one truncation duplicated across two layers with only the
+    /// inner one in force. The fix is a single capping point in the handler,
+    /// not a second correction bolted onto the provider.
+    ///
+    /// Found by `fuzz_completions_params` on its first seed.
+    #[test]
+    fn test_completion_total_counts_matches_not_the_page() {
+        let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
+        let server = create_test_server_with_hosts(&aliases);
+
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/prompt", "name": "system-health" }),
+            "node-",
+        );
+
+        assert_eq!(
+            completion["total"], 150,
+            "`total` is how many completions exist for the prefix, not how \
+             many fit in one page: {completion}"
+        );
+        assert_eq!(
+            completion["hasMore"], true,
+            "50 of the 150 matches were withheld, so the client must be told: \
+             {completion}"
+        );
+        assert_eq!(
+            completion["values"].as_array().map(Vec::len),
+            Some(MAX_COMPLETIONS),
+            "the page is still capped: {completion}"
+        );
+        assert_eq!(
+            completion["values"][0], "node-000",
+            "the page is the FIRST `MAX_COMPLETIONS` of the sorted answer: \
+             {completion}"
+        );
+    }
+
+    /// EXACTLY `MAX_COMPLETIONS` matches. `hasMore` answers "were any
+    /// withheld", so at the cap the answer is no: every match fits.
+    ///
+    /// Its own test because it is the only case `> ` and `>=` disagree on, and
+    /// a suite that tests 150 and 3 cannot tell them apart — `cargo mutants`
+    /// said so, surviving `replace > with >=` while the rest of this file was
+    /// green. `>=` would tell a client to page for a 101st completion that
+    /// does not exist.
+    #[test]
+    fn test_completion_at_exactly_the_cap_withholds_nothing() {
+        let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
+        let server = create_test_server_with_hosts(&aliases);
+
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/prompt", "name": "system-health" }),
+            "node-0",
+        );
+
+        assert_eq!(
+            completion["total"], MAX_COMPLETIONS,
+            "the prefix selects exactly the cap: {completion}"
+        );
+        assert!(
+            completion.get("hasMore").is_none(),
+            "all {MAX_COMPLETIONS} matches fit, so nothing was withheld and \
+             `hasMore` must be absent: {completion}"
+        );
+        assert_eq!(
+            completion["values"].as_array().map(Vec::len),
+            Some(MAX_COMPLETIONS),
+            "{completion}"
+        );
+    }
+
+    /// The other side of the same boundary: at or below the cap, nothing is
+    /// withheld and `hasMore` must stay absent rather than become `false` —
+    /// the result type omits it entirely when there is no more.
+    #[test]
+    fn test_completion_under_the_cap_withholds_nothing() {
+        let aliases: Vec<String> = (0..3).map(|i| format!("node-{i:03}")).collect();
+        let server = create_test_server_with_hosts(&aliases);
+
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/resource", "uri": "metrics://prod" }),
+            "node-",
+        );
+
+        assert_eq!(completion["total"], 3, "{completion}");
+        assert!(
+            completion.get("hasMore").is_none(),
+            "nothing was withheld, so `hasMore` must be absent: {completion}"
+        );
+        assert_eq!(
+            completion["values"],
+            json!(["node-000", "node-001", "node-002"]),
+            "{completion}"
         );
     }
 
@@ -10009,324 +8758,6 @@ rbac:
 
     // ============== Request Routing Coverage ==============
 
-    /// The plural spelling was a 2.2.0 compatibility alias only. Modern
-    /// (and the 2025-06-18 schema before it) names the method
-    /// `completion/complete`, singular.
-    #[tokio::test]
-    async fn test_plural_completions_complete_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completions/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response
-                .error
-                .expect("plural spelling must be rejected")
-                .code,
-            -32601
-        );
-    }
-
-    /// ...and the singular spelling still dispatches.
-    #[tokio::test]
-    async fn test_singular_completion_complete_dispatches() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        // Missing params -> invalid_params, not method_not_found.
-        assert_eq!(response.error.expect("must error").code, -32602);
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completions_complete_dispatch() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        // Missing params -> invalid_params, not method_not_found
-        assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completion_complete_singular_dispatch() {
-        // The MCP 2025-06-18 schema names this method `completion/complete`
-        // (SINGULAR). The installed Claude Code client sends only that
-        // spelling, and it was answered with -32601 Method not found,
-        // making `DefaultCompletionProvider` dead code over the wire.
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(
-            error.code, -32602,
-            "missing params must be invalid_params, not method_not_found"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completion_complete_singular_returns_values() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            // `environment` is a static-list argument (`complete_from_list`
-            // in `DefaultCompletionProvider`), not `host` — `test_config()`
-            // sets `hosts: HashMap::new()`, so a `host` argument here would
-            // legitimately return an empty array regardless of whether
-            // dispatch reached the real provider at all, which is exactly
-            // the false-positive `result["completion"]["values"].is_array()`
-            // used to let through (an empty array also satisfies `is_array`
-            // and is what both the `try_read` fallback and
-            // `unwrap_or_default()` produce).
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "diagnose_host" },
-                "argument": { "name": "environment", "value": "" }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none(), "error: {:?}", response.error);
-        let result = response.result.unwrap();
-        let values: Vec<&str> = result["completion"]["values"]
-            .as_array()
-            .unwrap_or_else(|| panic!("completion.values must be an array, got: {result}"))
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert_eq!(
-            values,
-            vec!["dev", "staging", "production"],
-            "completion/complete must return DefaultCompletionProvider's real \
-             values, not an empty/fallback array; got: {result}"
-        );
-    }
-
-    /// `total` counts the completions that EXIST; `hasMore` says whether any
-    /// were withheld. Both were unreachable: `complete_hosts` truncated to
-    /// `MAX_COMPLETIONS` before the handler counted, so `total` was the page
-    /// size, `total > 100` was false by construction, and a client with 150
-    /// matching hosts was told there were exactly 100 and that nothing had
-    /// been held back — the one answer that makes a page look like a complete
-    /// inventory.
-    ///
-    /// The cause was one truncation duplicated across two layers with only the
-    /// inner one in force. The fix is a single capping point in the handler,
-    /// not a second correction bolted onto the provider.
-    ///
-    /// Found by `fuzz_completions_params` on its first seed.
-    #[tokio::test]
-    async fn test_completion_total_counts_matches_not_the_page() {
-        let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
-        let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "system-health" },
-                "argument": { "name": "host", "value": "node-" }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none(), "error: {:?}", response.error);
-        let completion = &response.result.unwrap()["completion"];
-        assert_eq!(
-            completion["total"], 150,
-            "`total` is how many completions exist for the prefix, not how \
-             many fit in one page: {completion}"
-        );
-        assert_eq!(
-            completion["hasMore"], true,
-            "50 of the 150 matches were withheld, so the client must be told: \
-             {completion}"
-        );
-        assert_eq!(
-            completion["values"].as_array().map(Vec::len),
-            Some(MAX_COMPLETIONS),
-            "the page is still capped: {completion}"
-        );
-        assert_eq!(
-            completion["values"][0], "node-000",
-            "the page is the FIRST `MAX_COMPLETIONS` of the sorted answer: \
-             {completion}"
-        );
-    }
-
-    /// EXACTLY `MAX_COMPLETIONS` matches. `hasMore` answers "were any
-    /// withheld", so at the cap the answer is no: every match fits.
-    ///
-    /// Its own test because it is the only case `> ` and `>=` disagree on, and
-    /// a suite that tests 150 and 3 cannot tell them apart — `cargo mutants`
-    /// said so, surviving `replace > with >=` while the rest of this file was
-    /// green. `>=` would tell a client to page for a 101st completion that
-    /// does not exist.
-    #[tokio::test]
-    async fn test_completion_at_exactly_the_cap_withholds_nothing() {
-        // `node-0…` selects node-000 through node-099: MAX_COMPLETIONS
-        // exactly, out of 150 hosts.
-        let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
-        let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "system-health" },
-                "argument": { "name": "host", "value": "node-0" }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        let completion = &response.result.unwrap()["completion"];
-        assert_eq!(
-            completion["total"], MAX_COMPLETIONS,
-            "the prefix selects exactly the cap: {completion}"
-        );
-        assert!(
-            completion.get("hasMore").is_none(),
-            "all {MAX_COMPLETIONS} matches fit, so nothing was withheld and \
-             `hasMore` must be absent: {completion}"
-        );
-        assert_eq!(
-            completion["values"].as_array().map(Vec::len),
-            Some(MAX_COMPLETIONS),
-            "{completion}"
-        );
-    }
-
-    /// The other side of the same boundary: at or below the cap, nothing is
-    /// withheld and `hasMore` must stay absent rather than become `false` —
-    /// the result type omits it entirely when there is no more.
-    #[tokio::test]
-    async fn test_completion_under_the_cap_withholds_nothing() {
-        let aliases: Vec<String> = (0..3).map(|i| format!("node-{i:03}")).collect();
-        let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/resource", "uri": "metrics://prod" },
-                "argument": { "name": "host", "value": "node-" }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        let completion = &response.result.unwrap()["completion"];
-        assert_eq!(completion["total"], 3, "{completion}");
-        assert!(
-            completion.get("hasMore").is_none(),
-            "nothing was withheld, so `hasMore` must be absent: {completion}"
-        );
-        assert_eq!(
-            completion["values"],
-            json!(["node-000", "node-001", "node-002"]),
-            "{completion}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_resources_templates_list_dispatch() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "resources/templates/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        assert!(result["resourceTemplates"].is_array());
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_resources_read_dispatch() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "resources/read".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "uri": "history://recent" }),
-            )),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-    }
-
-    /// A `resources/read` whose URI names nothing this server can read is
-    /// `-32602`, never an empty `contents`, and the error carries the URI it
-    /// answers in `data.uri` — exactly as received, since a client matches it
-    /// against what it sent.
-    ///
-    /// Two URIs because two arms produce the refusal: an unknown scheme
-    /// (`McpInvalidRequest`) and a host that is not configured (`UnknownHost`).
-    #[tokio::test]
-    async fn a_resource_that_does_not_exist_is_32602_and_names_its_uri() {
-        let server = create_test_server();
-        for uri in [
-            "test://nonexistent-resource-for-conformance-testing",
-            "file://no-such-host/etc/hostname",
-        ] {
-            let response = server
-                .handle_request(JsonRpcRequest {
-                    jsonrpc: "2.0".to_string(),
-                    id: Some(json!(1)),
-                    method: "resources/read".to_string(),
-                    params: Some(params_declaring_nothing(json!({ "uri": uri }))),
-                })
-                .await;
-
-            assert!(response.result.is_none(), "{uri}: {:?}", response.result);
-            let error = response.error.expect("a refusal");
-            assert_eq!(error.code, -32602, "{uri}: {error:?}");
-            assert_eq!(
-                error.data.expect("data.uri")["uri"],
-                json!(uri),
-                "{uri}: the URI is echoed as received"
-            );
-        }
-    }
-
     // ============== Build Server Extensions Tests ==============
 
     #[tokio::test]
@@ -10354,117 +8785,6 @@ rbac:
     // ============== Request Cancellation (MCP 2025-11-25) ==============
 
     #[test]
-    fn test_active_requests_starts_empty() {
-        let active = ActiveRequests::new();
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_register_request_stores_token_in_map() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-1".to_string());
-
-        assert!(!token.is_cancelled(), "fresh token must not be cancelled");
-        assert_eq!(active.len(), 1);
-        assert!(active.contains("req-1"));
-    }
-
-    #[test]
-    fn test_unregister_request_removes_from_map() {
-        let active = ActiveRequests::new();
-        let _ = active.register("req-2".to_string());
-        active.unregister("req-2");
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_unregister_unknown_request_is_noop() {
-        let active = ActiveRequests::new();
-        // Must not panic when the id is not present.
-        active.unregister("never-existed");
-    }
-
-    #[test]
-    fn test_cancel_request_fires_token_and_returns_true() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-3".to_string());
-
-        let cancelled = active.cancel("req-3");
-
-        assert!(cancelled);
-        assert!(
-            token.is_cancelled(),
-            "token must be cancelled after cancel_request"
-        );
-        // Map entry should be removed as part of cancel.
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_cancel_unknown_request_returns_false() {
-        let active = ActiveRequests::new();
-        assert!(!active.cancel("unknown"));
-    }
-
-    #[test]
-    fn test_cancel_request_removes_entry_to_prevent_double_cancel() {
-        let active = ActiveRequests::new();
-        let _ = active.register("req-4".to_string());
-
-        // First cancel fires and removes.
-        assert!(active.cancel("req-4"));
-        // Second cancel finds nothing.
-        assert!(!active.cancel("req-4"));
-    }
-
-    /// End-to-end: verifies that `handle_request_with_cancel` propagates
-    /// the token into the `ToolContext` so that `tools/call` sees a
-    /// cancellable context. Uses the public `handle_tools_call` path with
-    /// an unknown tool (which does no async SSH work) to avoid needing a
-    /// mock executor — the test focuses on the wiring, not the cancel
-    /// mechanics (which are covered by `test_cancel_request_*`).
-    #[tokio::test]
-    async fn test_handle_request_with_cancel_tools_call_routes_token() {
-        let server = create_test_server();
-        let token = tokio_util::sync::CancellationToken::new();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!("req-with-token")),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "nonexistent_tool_xyz",
-                "arguments": { "host": "no-such-host" }
-            })),
-        };
-
-        // Must not panic, and must produce a response (unknown tool error
-        // or similar). The key assertion is that the wiring compiles and
-        // runs; deeper verification lives in the full integration test
-        // added in commit 6.
-        let response = server
-            .handle_request_with_cancel(request, Some(token), None)
-            .await
-            .expect("only subscriptions/listen yields no response");
-        assert!(response.result.is_some() || response.error.is_some());
-    }
-
-    /// Verifies that the public `handle_request` wrapper still works
-    /// without a cancel token — required for HTTP transport and tests.
-    #[tokio::test]
-    async fn test_handle_request_wrapper_passes_none_cancel_token() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!("wrap-1")),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none());
-    }
-
-    #[test]
     fn test_plan_command_from_args_extracts_command_field() {
         let args = serde_json::json!({ "host": "prod", "command": "rm -rf /tmp/x" });
         let cmd = super::plan_command_from_args(Some(&args));
@@ -10478,58 +8798,10 @@ rbac:
         assert!(super::plan_command_from_args(None).is_none());
     }
 
-    /// Confirms the NON-mutation half of the dispatch-chokepoint contract:
-    /// when `handle_request_with_cancel` scopes a request's `_meta` envelope
-    /// onto a session clone (Task 3), the ORIGINAL `SessionContext` the
-    /// caller holds is left untouched — `request_meta` stays `None` and its
-    /// capability reads keep falling back to `caps` alone.
-    ///
-    /// This does NOT prove the scoped clone actually carries the envelope
-    /// to downstream handlers — a regression that dropped
-    /// `session.map(|s| s.with_request_meta(...))` entirely would still
-    /// pass this test, since `session` is `&SessionContext` and the
-    /// original can never be mutated through it either way. That positive
-    /// half is covered by `test_tool_context_capability_flags_come_from_request_meta`
-    /// (unit-level) and end-to-end by the seam tests in tasks 4-6, which
-    /// drive a real `_meta`-bearing request through full dispatch and
-    /// assert on behaviour that only the scoped clone can produce.
-    #[tokio::test]
-    async fn test_dispatch_with_meta_leaves_original_session_unmutated() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }
-                }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-        assert!(response.error.is_none());
-
-        // The session-level bundle is untouched by the request-level parse.
-        assert!(session_ctx.request_meta.is_none());
-        assert!(!session_ctx.supports_elicitation());
-    }
-
     #[tokio::test]
     async fn test_tool_context_capability_flags_come_from_request_meta() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let base = SessionContext::new(tx);
         // No `initialize` ever ran.
         assert!(!base.supports_elicitation());
@@ -10550,851 +8822,11 @@ rbac:
         assert!(ctx.client_supports_sampling);
     }
 
-    /// THE compatibility-seam test for 3.0.0.
-    ///
-    /// No `initialize` ever happens — a Modern (2026-07-28) client's very
-    /// first message is `tools/call`, and the only place it declares
-    /// elicitation support is the per-request `_meta` envelope. The
-    /// fail-closed destructive gate must honour that declaration, otherwise
-    /// every `destructive_hint: true` tool starts refusing the moment the
-    /// handshake is deleted.
-    ///
-    /// Rewritten for MRTR: the proof used to be "the server sent
-    /// `elicitation/create`", which is the pattern this revision deleted. The
-    /// proof is now "the server answered `input_required` carrying an
-    /// `elicitation/create` request" — the same capability check, observed
-    /// where the answer actually appears. A gate that ignored `_meta` would
-    /// refuse with `isError` instead, which is what the second half asserts is
-    /// NOT happening.
-    #[tokio::test]
-    async fn test_destructive_gate_honours_elicitation_from_request_meta_only() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        // Proof of the premise: no handshake ran, so the session flags are
-        // all false and only the envelope can grant the capability.
-        assert!(!session_ctx.supports_elicitation());
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" },
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }
-                }
-            })),
-        };
-
-        let result = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response")
-            .result
-            .expect("an input_required result");
-
-        assert_eq!(
-            result["resultType"], "input_required",
-            "the gate ignored the per-request _meta envelope: {result}"
-        );
-        assert_eq!(
-            result["inputRequests"]["confirm_destructive"]["method"], "elicitation/create",
-            "{result}"
-        );
-        assert!(
-            result["requestState"].is_string(),
-            "a confirmation the server cannot verify on retry is not a gate: {result}"
-        );
-        assert!(
-            !result["isError"].as_bool().unwrap_or(false),
-            "asking for input is not an error: {result}"
-        );
-    }
-
-    /// The fail-closed half: a request with NO envelope and no handshake
-    /// must still be refused. Without this, the test above could pass by
-    /// the gate having been disabled rather than by the seam working.
-    #[tokio::test]
-    async fn test_destructive_gate_still_refuses_without_meta_or_handshake() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" }
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            text.contains("did not declare the `elicitation` capability"),
-            "unexpected error text: {text}"
-        );
-    }
-
-    /// INVERTED by C3, and kept rather than deleted because the property
-    /// that replaced the old one is worth as much and is newly true.
-    ///
-    /// This test used to assert the Legacy fallback: a request carrying no
-    /// `_meta` reached the destructive-elicitation gate, which fell back to
-    /// `session.caps` instead of denying by default. C3 makes that
-    /// unreachable — a capability-less request is refused `-32602` at the
-    /// dispatch chokepoint and never arrives. Asserting the old behaviour
-    /// would now be asserting something no request can produce.
-    ///
-    /// What is asserted instead is that the path is CLOSED, not merely that
-    /// the old test disappeared: `caps` is deliberately set to grant
-    /// elicitation, and the point is that granting it changes nothing,
-    /// because C3 fires first. A bare deletion would have left "the fallback
-    /// is unreachable" as a claim in a commit message with no test behind it.
-    ///
-    /// It also still carries task 68's evidence. `SessionCapabilities`
-    /// survives only if a production caller writes to it; nothing does, which
-    /// is why `set_supports_elicitation(true)` has to be called by hand here.
-    /// A recon that ran task 68's writer-search before task 15 landed found
-    /// STOP; after it, GO. What C3 adds is that the READ side is dead too, so
-    /// task 68 removes a fallback branch rather than a live security gate.
-    #[tokio::test]
-    async fn the_legacy_capability_fallback_is_unreachable_through_dispatch() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
-
-        // No `_meta` anywhere on this request — the exact shape C3 refuses.
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        let error = response
-            .error
-            .expect("a capability-less request must be refused, not served");
-        assert_eq!(
-            error.code, -32602,
-            "C3 must refuse before the destructive gate is consulted: {error:?}"
-        );
-
-        // The gate was never consulted, so nothing was asked for. Observed on
-        // the RESULT now rather than on the notification channel: an elicited
-        // call answers `resultType: "input_required"`, so its absence is the
-        // same evidence the old channel-watching task collected, without
-        // waiting on a request this server no longer sends.
-        assert!(
-            response.result.is_none(),
-            "C3 refused before the gate, so there is no input_required either: {:?}",
-            response.result
-        );
-
-        // And no tool ran. The old test asserted a `result` here — the
-        // decline path's content block — which only exists when the call
-        // reaches the gate. A refused request has no result at all, and
-        // asserting that is what distinguishes "refused early" from
-        // "elicited and declined": both leave the tool unexecuted, but only
-        // one of them leaves the client without an answer it can act on.
-        assert!(
-            response.result.is_none(),
-            "a refused request must carry no result: {:?}",
-            response.result
-        );
-    }
-
-    /// `handle_request` — the session-less entry point — must never answer a
-    /// `subscriptions/listen` with a RESULT.
-    ///
-    /// The guarantee is "an error, whichever error", not a particular code,
-    /// and that is deliberate. Two different arms can answer here: the session
-    /// guard inside `handle_subscriptions_listen`, which is what fires today,
-    /// and the `unwrap_or_else` fallback in `handle_request`, which is
-    /// currently unreachable. Pinning one code would make this test a map of
-    /// which arm happens to run rather than a statement about what a caller
-    /// may receive.
-    ///
-    /// What must never happen is a synthesized success. An immediate `result`
-    /// for a listen is an answer to a request the spec keeps open until
-    /// graceful teardown — the client would believe its subscription was
-    /// closed the instant it opened, and stop reading.
-    #[tokio::test]
-    async fn session_less_listen_is_always_an_error_never_a_result() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "notifications": { "toolsListChanged": true }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(
-            response.result.is_none(),
-            "a transport that cannot stream must be refused, not handed a \
-             fabricated result: {:?}",
-            response.result
-        );
-        assert!(
-            response.error.is_some(),
-            "and the refusal must be an error rather than an empty success"
-        );
-        assert_eq!(
-            response.id,
-            Some(json!(7)),
-            "addressed to the request it refuses"
-        );
-    }
-
     // ============== C3: mandatory clientCapabilities envelope ==============
-
-    /// The refusal itself. `-32602`, because an absent envelope makes the
-    /// request MALFORMED — it is not a capability negotiation failure, which
-    /// is what `-32021` means and which presumes a well-formed envelope.
-    ///
-    /// `params: None` is a DIFFERENT input from `params: Some({})`, which
-    /// `an_empty_envelope_is_refused_by_naming_the_revision_first` covers:
-    /// absent params versus a params object with no `_meta`. Both must refuse,
-    /// and a guard that dereferenced params could pass one while panicking on
-    /// the other.
-    ///
-    /// It names `protocolVersion` rather than `clientCapabilities` because
-    /// both required keys are missing and the version is reported first — see
-    /// `missing_required_envelope_field`. This test used to assert
-    /// `clientCapabilities` here, which was only ever true because the version
-    /// was not checked at all.
-    #[tokio::test]
-    async fn a_request_with_no_params_at_all_is_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: None,
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an envelope-less request must be refused");
-
-        assert_eq!(error.code, -32602, "{error:?}");
-        // The message is asserted, not merely the code. A client that gets
-        // "Invalid params" on `tools/list` has no way to guess which param;
-        // naming the key is the whole difference between an actionable
-        // refusal and a dead end.
-        assert!(
-            error.message.contains("protocolVersion"),
-            "the refusal must name the missing key: {}",
-            error.message
-        );
-    }
-
-    /// An `_meta` that carries everything EXCEPT `clientCapabilities` is
-    /// refused too.
-    ///
-    /// Not the same case as the test above, and worth its own: a client that
-    /// sends `protocolVersion` and `clientInfo` has clearly implemented the
-    /// envelope and merely omitted one key, which is the likeliest real
-    /// mistake. `RequestMeta` collapses both to the same `None`, so without
-    /// this test the gate could be narrowed to "no `_meta` at all" and stay
-    /// green.
-    #[tokio::test]
-    async fn a_meta_without_client_capabilities_is_also_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "test-client", "version": "1.0.0"
-                    }
-                }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an envelope missing only clientCapabilities is still malformed");
-        assert_eq!(error.code, -32602, "{error:?}");
-        // Naming the key, not just the code. Both required-field refusals are
-        // `-32602`, so a code-only assertion stays green if the two arms are
-        // swapped — and a client told "protocolVersion" when it sent one has
-        // been handed a dead end.
-        assert!(
-            error.message.contains("clientCapabilities"),
-            "this arm must name clientCapabilities, not the version: {}",
-            error.message
-        );
-    }
-
-    /// THE POSITIVE TWIN of the two above. An empty `{}` is an authoritative
-    /// declaration of no capabilities, not an omission, and must be SERVED.
-    ///
-    /// Without this, "C3 refuses requests without capabilities" is equally
-    /// satisfied by a server that refuses every request, which would be a far
-    /// worse bug with the same green tests.
-    #[tokio::test]
-    async fn an_empty_capabilities_object_is_served_not_refused() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none(), "{:?}", response.error);
-        assert!(
-            response.result.expect("a tools/list result")["tools"].is_array(),
-            "the request must be served on its merits, not merely not-refused"
-        );
-    }
-
-    /// `server/discover` is NOT exempt: its envelope is required like any
-    /// other request's, and each of the three ways to omit it is `-32602`.
-    ///
-    /// It was exempt in 8.0.0 and earlier, on the reasoning that a dual-era client
-    /// reads a `-32602` on its probe as "Legacy server". Only a client that
-    /// probes WITHOUT its envelope meets that refusal, and the per-request
-    /// protocol fields table carves out no method: "A request missing any
-    /// required field is malformed; the server MUST reject it with JSON-RPC
-    /// error code -32602". The official conformance suite checks exactly
-    /// these three shapes on `server/discover`
-    /// (`sep-2575-request-meta-invalid-missing-meta`,
-    /// `-missing-protocol-version`, `-missing-client-capabilities`).
-    #[tokio::test]
-    async fn server_discover_without_its_envelope_is_refused_like_any_request() {
-        let server = create_test_server();
-        let shapes = [
-            ("no params", None, "protocolVersion"),
-            (
-                "no protocolVersion",
-                Some(json!({
-                    "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
-                })),
-                "protocolVersion",
-            ),
-            (
-                "no clientCapabilities",
-                Some(json!({
-                    "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
-                })),
-                "clientCapabilities",
-            ),
-        ];
-
-        for (shape, params, missing) in shapes {
-            let response = server
-                .handle_request(JsonRpcRequest {
-                    jsonrpc: "2.0".to_string(),
-                    id: Some(json!(1)),
-                    method: "server/discover".to_string(),
-                    params,
-                })
-                .await;
-            assert!(
-                response.result.is_none(),
-                "{shape}: discover must not answer"
-            );
-            let error = response.error.expect("a malformed discover is refused");
-            assert_eq!(error.code, -32602, "{shape}: {error:?}");
-            assert!(
-                error.message.contains(missing),
-                "{shape}: the refusal names the missing key: {}",
-                error.message
-            );
-        }
-    }
-
-    /// The other half: a discover that DOES carry its envelope is answered
-    /// with a discovery RESULT, which is what the client-side probe reads as
-    /// "this server is modern".
-    #[tokio::test]
-    async fn server_discover_with_its_envelope_answers_the_client_probe() {
-        let server = create_test_server();
-        let response = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "server/discover".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await;
-        assert!(response.error.is_none(), "{:?}", response.error);
-        assert_eq!(
-            response.result.expect("a discovery result")["resultType"],
-            json!("complete"),
-            "the probe needs a discovery RESULT, not merely a non-error"
-        );
-    }
-
-    /// THE exemption: `initialize`.
-    ///
-    /// A Legacy client has no `_meta` by construction — it predates the
-    /// envelope. Versioning says a modern-only server SHOULD name the
-    /// versions it supports in any error it returns to `initialize`, because
-    /// "this message may be the only diagnostic they can surface to users".
-    /// A `-32602` names no version, so gating `initialize` would replace the
-    /// one actionable message a Legacy client can show with "invalid params".
-    #[tokio::test]
-    async fn legacy_initialize_is_exempt_so_it_still_names_its_versions() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "legacy", "version": "1.0.0" }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("Legacy initialize is still refused, just not by C3");
-        assert_eq!(
-            error.code, -32601,
-            "C3 must not shadow the one error a Legacy client can act on: {error:?}"
-        );
-        assert_eq!(
-            error
-                .data
-                .expect("the refusal must carry the supported list")["supported"],
-            json!(["2026-07-28"]),
-            "the SHOULD is about NAMING the versions, so the payload is the test"
-        );
-    }
-
-    /// A Notification is exempt, and for a reason stronger than the spec's
-    /// wording: JSON-RPC 2.0 §4.1 forbids answering one, so there is no id a
-    /// `-32602` could be addressed to. Gating notifications would mean either
-    /// inventing a response for a message that must not receive one, or
-    /// refusing silently — and a silent refusal is indistinguishable from
-    /// delivery.
-    #[tokio::test]
-    async fn a_notification_without_capabilities_is_not_refused() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: "notifications/cancelled".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-        assert_ne!(
-            response.error.as_ref().map(|e| e.code),
-            Some(-32602),
-            "a notification carries no id, so C3 must not fire on it: {:?}",
-            response.error
-        );
-    }
 
     // ============== The DECLARED protocol revision is enforced ==============
 
-    /// The envelope's `protocolVersion` had no production consumer at all: it
-    /// was parsed into `RequestMeta` and read by nobody, so a client
-    /// declaring any string whatsoever was served normally. The whole gate
-    /// went in green without a single existing test changing, which is the
-    /// measure of how uncovered it was.
-    #[tokio::test]
-    async fn a_declared_unsupported_revision_is_refused_with_32022() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2025-11-25",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("a revision this server does not speak must be refused");
-
-        assert_eq!(error.code, -32022, "{error:?}");
-        let data = error.data.expect("-32022 must carry the supported list");
-        assert_eq!(data["supported"], json!(["2026-07-28"]));
-        assert_eq!(
-            data["requested"],
-            json!("2025-11-25"),
-            "the refusal must echo what was asked for, or the client cannot tell \
-             which of its declarations was wrong"
-        );
-    }
-
-    /// THE POSITIVE TWIN. The same request declaring the revision this server
-    /// speaks is served. Without it, "unsupported revisions are refused" is
-    /// equally satisfied by a gate that refuses every declared revision.
-    #[tokio::test]
-    async fn a_declared_supported_revision_is_served() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none(), "{:?}", response.error);
-        assert!(response.result.expect("a tools/list result")["tools"].is_array());
-    }
-
     // ============== serverInfo on every result ==============
-
-    /// The SHOULD, on an ordinary method: *"Servers SHOULD include ...
-    /// `io.modelcontextprotocol/serverInfo` ... in every result's `_meta`"*.
-    #[tokio::test]
-    async fn an_ordinary_result_carries_server_info() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let result = server
-            .handle_request(request)
-            .await
-            .result
-            .expect("a tools/list result");
-        let info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
-        assert_eq!(info["name"], SERVER_NAME, "{result}");
-        assert_eq!(info["version"], SERVER_VERSION, "{result}");
-    }
-
-    /// The stamp must not contradict the rich identity `server/discover`
-    /// publishes. They are built in two different places by two different
-    /// expressions, and a client that cached discovery and then reads a tool
-    /// result has to see the same server.
-    #[tokio::test]
-    async fn an_ordinary_result_identifies_the_same_server_as_discovery() {
-        let server = create_test_server();
-
-        let discover = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "server/discover".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await
-            .result
-            .expect("a discovery result");
-        let ordinary = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(2)),
-                method: "prompts/list".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await
-            .result
-            .expect("a prompts/list result");
-
-        let key = "io.modelcontextprotocol/serverInfo";
-        assert_eq!(
-            discover["_meta"][key]["name"],
-            ordinary["_meta"][key]["name"]
-        );
-        assert_eq!(
-            discover["_meta"][key]["version"],
-            ordinary["_meta"][key]["version"]
-        );
-    }
-
-    /// Discovery keeps the RICH identity it builds — the stamp inserts, it
-    /// never overwrites. Without this, a one-character change from
-    /// `or_insert_with` to an unconditional insert would silently strip the
-    /// icons and description a client uses to render this server, and every
-    /// other test here would stay green.
-    #[tokio::test]
-    async fn the_stamp_does_not_flatten_the_discovery_identity() {
-        let server = create_test_server();
-        let result = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "server/discover".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await
-            .result
-            .expect("a discovery result");
-
-        let info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
-        assert!(
-            info["icons"].is_array(),
-            "discovery keeps its icons: {info}"
-        );
-        assert!(
-            info["description"].is_string(),
-            "discovery keeps its description: {info}"
-        );
-    }
-
-    /// An ERROR carries no `result`, so there is no `_meta` to stamp and the
-    /// response must not grow one.
-    #[tokio::test]
-    async fn an_error_response_is_not_stamped() {
-        let server = create_test_server();
-        let response = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "nope/nope".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await;
-
-        assert!(response.error.is_some());
-        assert!(response.result.is_none(), "{response:?}");
-    }
-
-    /// An ABSENT `protocolVersion` is `-32602`, and this test is the deliberate
-    /// inversion of the one that used to pin the opposite.
-    ///
-    /// That test said: "nothing in this tree establishes the revision field as
-    /// mandatory... If a source turns up saying otherwise, this is the test
-    /// that has to be deliberately deleted." The source is the per-request
-    /// protocol fields table, which marks `protocolVersion` `Required: Yes`
-    /// alongside `clientCapabilities`, and then states the consequence without
-    /// qualification: *"A request missing any required field is malformed; the
-    /// server MUST reject it with JSON-RPC error code `-32602` (Invalid
-    /// params)."*
-    ///
-    /// Asserting the CODE and not just the presence of an error, because
-    /// `-32022` is the neighbouring refusal and the two are not
-    /// interchangeable: this one says "you sent no version", that one says "you
-    /// sent one I do not speak" and carries the list to recover with.
-    #[tokio::test]
-    async fn an_absent_revision_declaration_is_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            // Deliberately NOT `params_declaring_nothing`: that helper now
-            // sends a complete envelope, which is the whole point of it.
-            params: Some(json!({
-                "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        let error = response.error.expect("an absent revision is refused");
-        assert_eq!(error.code, -32602, "{error:?}");
-        assert!(
-            error.message.contains("protocolVersion"),
-            "the message must name the missing key: {}",
-            error.message
-        );
-        assert!(response.result.is_none());
-    }
-
-    /// Both required keys absent names the VERSION, not the capabilities.
-    ///
-    /// A client sending no envelope at all gets one refusal, and it should be
-    /// the one that tells it which era it got wrong. Naming
-    /// `clientCapabilities` first would invite it to add that key and be
-    /// refused again for the other.
-    #[tokio::test]
-    async fn an_empty_envelope_is_refused_by_naming_the_revision_first() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({})),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an empty envelope is refused");
-        assert_eq!(error.code, -32602, "{error:?}");
-        assert!(
-            error.message.contains("protocolVersion"),
-            "{}",
-            error.message
-        );
-    }
-
-    /// `server/discover` answers a DISCOVERY RESULT even to a client declaring
-    /// a revision this server does not speak. That is its entry in
-    /// `VERSION_SUPPORT_EXEMPT_METHODS`, a different list from the envelope
-    /// gate's, with its own reason.
-    ///
-    /// The discovery result is where a client reads `supportedVersions` and
-    /// picks one; the probe says "if the server returns a discovery result, it
-    /// is modern and the client should select a mutually supported version".
-    /// Refusing it would deny the client the very list it needs in order to
-    /// recover, and would do so at the one message designed to hand that list
-    /// over.
-    #[tokio::test]
-    async fn server_discover_answers_even_a_client_declaring_a_wrong_revision() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "server/discover".to_string(),
-            // A COMPLETE envelope whose revision is wrong. Both keys must be
-            // present — a discover missing one is refused `-32602` like any
-            // request — so what this pins is that the VALUE goes unchecked.
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "1999-01-01",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(
-            response.error.is_none(),
-            "discover must hand over the version list, not refuse: {:?}",
-            response.error
-        );
-        assert_eq!(
-            response.result.expect("a discovery result")["supportedVersions"],
-            json!(["2026-07-28"]),
-            "and the list is the whole point of answering"
-        );
-    }
-
-    /// `initialize` answers `-32601` whatever revision its ENVELOPE declares.
-    ///
-    /// The version-support check runs before the dispatch, so only the entry
-    /// of `initialize` in `VERSION_SUPPORT_EXEMPT_METHODS` keeps a client that
-    /// sends it with a `_meta` naming another revision from getting `-32022`:
-    /// a code that says "wrong version" about a method no version of this
-    /// server implements. The other `initialize` tests send no `_meta`, as a
-    /// Legacy client does, and stay green without that entry.
-    #[tokio::test]
-    async fn initialize_declaring_an_unserved_revision_is_still_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "1999-01-01",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("initialize is refused");
-        assert_eq!(error.code, -32601, "{}", error.message);
-        assert_eq!(
-            error.data.expect("the error names what is served")["supported"],
-            json!(["2026-07-28"]),
-        );
-    }
-
-    /// Precedence: an explicit empty `clientCapabilities` in the request
-    /// envelope is an authoritative denial and beats a stale handshake flag.
-    #[tokio::test]
-    async fn test_request_meta_empty_capabilities_overrides_initialize() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" },
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        let result = response.result.unwrap();
-        let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            text.contains("did not declare the `elicitation` capability"),
-            "per-request denial did not override the handshake flag: {text}"
-        );
-    }
 
     #[tokio::test]
     async fn test_client_overrides_resolve_from_request_meta_client_info() {
@@ -11409,7 +8841,7 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let base = SessionContext::new(tx);
         // No handshake: `runtime_max_output` was never written.
         assert!(base.runtime_max_output.read().await.is_none());
@@ -11441,7 +8873,7 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let base = SessionContext::new(tx);
         // Explicit operator action (`ssh_config_set`) wins over the profile.
         *base.runtime_max_output.write().await = Some(9999);
@@ -11473,30 +8905,12 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         let session_ctx = SessionContext::new(tx);
 
         let ctx = server
             .create_tool_context(None, None, Some(&session_ctx))
             .await;
         assert_eq!(ctx.config.limits.max_output_chars, 40_000);
-    }
-
-    /// Modern (2026-07-28) removed `logging/setLevel`; the level rides on
-    /// each request's `_meta` instead.
-    #[tokio::test]
-    async fn test_logging_set_level_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "logging/setLevel".to_string(),
-            params: Some(params_declaring_nothing(json!({ "level": "info" }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none());
-        assert_eq!(response.error.expect("must error").code, -32601);
     }
 }

@@ -10,7 +10,7 @@
 
 use bridge_mcp::config::ToolGroupsConfig;
 use bridge_mcp::mcp::protocol::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+    JsonRpcError, JsonRpcResponse, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use bridge_mcp::mcp::registry::{create_filtered_registry, tool_annotations};
@@ -142,15 +142,10 @@ fn error_response_has_required_fields() {
 
 #[test]
 fn error_codes_follow_jsonrpc_spec() {
-    // JSON-RPC 2.0 defined error codes
-    let parse_err = JsonRpcError::parse_error("test");
-    assert_eq!(parse_err.code, -32700);
-
-    let invalid_req = JsonRpcError::invalid_request("test");
-    assert_eq!(invalid_req.code, -32600);
-
-    let method_not_found = JsonRpcError::method_not_found("test");
-    assert_eq!(method_not_found.code, -32601);
+    // The JSON-RPC 2.0 codes the application handlers answer themselves.
+    // `-32700`, `-32600` and the `-32601` of an unknown method are the SDK's.
+    let initialize = JsonRpcError::initialize_removed("2025-11-25");
+    assert_eq!(initialize.code, -32601);
 
     let invalid_params = JsonRpcError::invalid_params("test");
     assert_eq!(invalid_params.code, -32602);
@@ -338,71 +333,6 @@ fn tool_names_are_unique() {
 
 // ─── Request parsing edge cases ────────────────────────────────────
 
-#[test]
-fn request_with_extra_fields_is_accepted() {
-    // JSON-RPC spec says extra fields should be ignored
-    let json_str = r#"{
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "ping",
-        "params": null,
-        "extra_field": "should be ignored"
-    }"#;
-
-    let request: Result<JsonRpcRequest, _> = serde_json::from_str(json_str);
-    assert!(
-        request.is_ok(),
-        "Extra fields in request should be tolerated"
-    );
-}
-
-#[test]
-fn request_with_float_id_parses() {
-    let json_str = r#"{
-        "jsonrpc": "2.0",
-        "id": 1.0,
-        "method": "ping"
-    }"#;
-
-    let request: Result<JsonRpcRequest, _> = serde_json::from_str(json_str);
-    assert!(request.is_ok(), "Float IDs should be accepted");
-}
-
-#[test]
-fn request_with_negative_id_parses() {
-    let json_str = r#"{
-        "jsonrpc": "2.0",
-        "id": -1,
-        "method": "ping"
-    }"#;
-
-    let request: Result<JsonRpcRequest, _> = serde_json::from_str(json_str);
-    assert!(request.is_ok(), "Negative IDs should be accepted");
-}
-
-#[test]
-fn request_with_large_id_parses() {
-    let json_str = r#"{
-        "jsonrpc": "2.0",
-        "id": 9999999999,
-        "method": "ping"
-    }"#;
-
-    let request: Result<JsonRpcRequest, _> = serde_json::from_str(json_str);
-    assert!(request.is_ok(), "Large numeric IDs should be accepted");
-}
-
-#[test]
-fn notification_has_no_id() {
-    let json_str = r#"{
-        "jsonrpc": "2.0",
-        "method": "initialized"
-    }"#;
-
-    let request: JsonRpcRequest = serde_json::from_str(json_str).unwrap();
-    assert!(request.id.is_none(), "Notifications must have no id");
-}
-
 // ─── Tool schema structure deep validation ─────────────────────────
 
 #[test]
@@ -508,7 +438,7 @@ fn response_roundtrip_preserves_structure() {
 fn error_response_roundtrip_preserves_code() {
     let original = JsonRpcResponse::error(
         Some(json!(1)),
-        JsonRpcError::method_not_found("unknown/method"),
+        JsonRpcError::initialize_removed("2025-11-25"),
     );
 
     let json_str = serde_json::to_string(&original).unwrap();
@@ -519,6 +449,7 @@ fn error_response_roundtrip_preserves_code() {
         parsed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("unknown/method")
+            .starts_with("Method not found: initialize")
     );
+    assert_eq!(parsed["error"]["data"]["requested"], "2025-11-25");
 }

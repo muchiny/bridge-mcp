@@ -1,10 +1,11 @@
 #![no_main]
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bridge_mcp::domain::yaml::parse_yaml;
-use bridge_mcp::mcp::protocol::{JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION};
+use bridge_mcp::mcp::protocol::PROTOCOL_VERSION;
 use bridge_mcp::{Config, McpServer};
+use bridge_mcp_fuzz::stream::Connection;
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Value, json};
 
@@ -23,8 +24,9 @@ use serde_json::{Value, json};
 // returns a name the prefix does not match is an inventory disclosure — small,
 // but real, and invisible to a parse-only target.
 //
-// So this one goes through `McpServer::handle_request` with the method string
-// production dispatches on, against a config this target owns.
+// So this one sends `completion/complete` over a connection served the way
+// production serves stdio (`bridge_mcp_fuzz::stream::Connection`), against a
+// config this target owns.
 //
 // `starts_with` versus `contains` is one character in
 // `DefaultCompletionProvider::complete_hosts` and no test in the tree
@@ -57,7 +59,9 @@ const MIDDLE_MATCH_HOST: &str = "edge-QQ7-gw";
 
 struct Fixture {
     runtime: tokio::runtime::Runtime,
-    server: McpServer,
+    server: Arc<McpServer>,
+    /// The one connection every iteration asks over, opened by the first.
+    connection: Mutex<Option<Connection>>,
     /// Every host name in the config, sorted — the answer key for both
     /// membership and ordering.
     hosts: Vec<String>,
@@ -99,11 +103,13 @@ fn fixture() -> &'static Fixture {
 
         let (server, _audit_task) = McpServer::new(config);
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("current-thread runtime");
         Fixture {
             runtime,
-            server,
+            server: Arc::new(server),
+            connection: Mutex::new(None),
             hosts,
         }
     })
@@ -118,13 +124,24 @@ fn envelope() -> Value {
     })
 }
 
-fn ask(fixture: &Fixture, params: Option<Value>) -> JsonRpcResponse {
-    fixture.runtime.block_on(fixture.server.handle_request(JsonRpcRequest {
-        jsonrpc: "2.0".to_string(),
-        id: Some(json!(1)),
-        method: "completion/complete".to_string(),
-        params,
-    }))
+/// The JSON-RPC response to a `completion/complete` carrying `params`.
+fn ask(fixture: &Fixture, params: &Value) -> Value {
+    let slot = || {
+        fixture
+            .connection
+            .lock()
+            .expect("nothing panics while it holds the connection")
+    };
+    fixture.runtime.block_on(async {
+        let mut connection = slot()
+            .take()
+            .unwrap_or_else(|| Connection::open(Arc::clone(&fixture.server)));
+        let (_, response) = connection
+            .request(&json!(1), "completion/complete", Some(params))
+            .await;
+        *slot() = Some(connection);
+        response
+    })
 }
 
 /// The static lists `complete_from_list` serves, by argument name.
@@ -172,12 +189,13 @@ fuzz_target!(|data: &[u8]| {
     // Same params, no `_meta`. 2026-07-28 makes a request missing a required
     // envelope field MALFORMED, which is `-32602` and not a silently empty
     // completion list — a client that gets an empty list reads "no such host".
-    let bare = ask(fixture, Some(body.clone()));
-    let error = bare
-        .error
-        .unwrap_or_else(|| panic!("a request with no `_meta` envelope must be refused: {body}"));
+    let bare = ask(fixture, &body);
+    assert!(
+        bare.get("result").is_none(),
+        "a request with no `_meta` envelope must be refused: {body}"
+    );
     assert_eq!(
-        error.code, -32602,
+        bare["error"]["code"], -32602,
         "an absent envelope is a malformed request, not a capability problem: \
          {body}"
     );
@@ -186,14 +204,14 @@ fuzz_target!(|data: &[u8]| {
 
     let mut params = body.clone();
     params["_meta"] = envelope();
-    let response = ask(fixture, Some(params.clone()));
+    let response = ask(fixture, &params);
     assert!(
-        response.error.is_none(),
-        "a well-formed completion request must not error: {params}, got {:?}",
-        response.error
+        response.get("error").is_none(),
+        "a well-formed completion request must not error: {params}, got {}",
+        response["error"]
     );
     let result = response
-        .result
+        .get("result")
         .unwrap_or_else(|| panic!("a response with no error must carry a result: {params}"));
     let completion = &result["completion"];
     let values: Vec<&str> = completion["values"]

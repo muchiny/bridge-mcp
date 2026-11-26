@@ -19,12 +19,11 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::protocol::{JsonRpcNotification, WriterMessage};
+use super::protocol::JsonRpcNotification;
 
 /// The three list-changed notification types a client can opt into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,21 +48,20 @@ impl NotificationTopic {
     }
 }
 
-/// `params.notifications` of a `subscriptions/listen` request — the
-/// exhaustive opt-in filter defined by the 2026-07-28 spec.
+/// What one subscription listens to: the opt-in filter of the 2026-07-28
+/// spec, as accepted for a `subscriptions/listen` request.
 ///
-/// Unknown members are ignored rather than rejected: a later revision
-/// adding a fifth notification type must not break this server.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The SDK reads the request (`params.notifications`) and narrows it to what
+/// this server serves; the binding registers the outcome here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubscriptionFilter {
-    #[serde(default)]
+    /// `notifications/tools/list_changed`.
     pub tools_list_changed: bool,
-    #[serde(default)]
+    /// `notifications/prompts/list_changed`.
     pub prompts_list_changed: bool,
-    #[serde(default)]
+    /// `notifications/resources/list_changed`.
     pub resources_list_changed: bool,
-    #[serde(default)]
+    /// The resources whose `notifications/resources/updated` are wanted.
     pub resource_subscriptions: Vec<String>,
 }
 
@@ -109,15 +107,6 @@ impl SubscriptionFilter {
     }
 }
 
-/// `params` of a `subscriptions/listen` request.
-///
-/// `notifications` has no serde default, so a request omitting it is a
-/// deserialization error and the handler answers `-32602`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SubscriptionsListenParams {
-    pub notifications: SubscriptionFilter,
-}
-
 /// One live subscription.
 ///
 /// `id` is the JSON-RPC `id` of the `subscriptions/listen` request that
@@ -127,7 +116,7 @@ pub struct SubscriptionsListenParams {
 struct Entry {
     id: Value,
     filter: SubscriptionFilter,
-    tx: mpsc::Sender<WriterMessage>,
+    tx: mpsc::Sender<JsonRpcNotification>,
 }
 
 /// Server-wide registry of live subscriptions.
@@ -153,7 +142,12 @@ impl SubscriptionRegistry {
     /// subscription id "is not an independent identifier space" — it is
     /// byte-for-byte the request id, and every notification on the stream
     /// carries it so a client can correlate on a shared channel.
-    pub fn register(&self, id: Value, filter: SubscriptionFilter, tx: mpsc::Sender<WriterMessage>) {
+    pub fn register(
+        &self,
+        id: Value,
+        filter: SubscriptionFilter,
+        tx: mpsc::Sender<JsonRpcNotification>,
+    ) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.push(Entry { id, filter, tx });
         }
@@ -161,7 +155,7 @@ impl SubscriptionRegistry {
 
     /// Drop every subscription created over `tx` (session teardown).
     /// Returns how many were removed.
-    pub fn remove_for_tx(&self, tx: &mpsc::Sender<WriterMessage>) -> usize {
+    pub fn remove_for_tx(&self, tx: &mpsc::Sender<JsonRpcNotification>) -> usize {
         let Ok(mut entries) = self.entries.lock() else {
             return 0;
         };
@@ -227,7 +221,7 @@ impl SubscriptionRegistry {
         })
     }
 
-    fn targets<P>(&self, predicate: P) -> Vec<(Value, mpsc::Sender<WriterMessage>)>
+    fn targets<P>(&self, predicate: P) -> Vec<(Value, mpsc::Sender<JsonRpcNotification>)>
     where
         P: Fn(&SubscriptionFilter) -> bool,
     {
@@ -244,14 +238,14 @@ impl SubscriptionRegistry {
     /// Fire-and-forget delivery. A full channel drops the message (the
     /// client refreshes on demand); a closed channel prunes the entry so
     /// dead subscriptions cannot accumulate.
-    fn deliver<F>(&self, targets: &[(Value, mpsc::Sender<WriterMessage>)], make: F) -> usize
+    fn deliver<F>(&self, targets: &[(Value, mpsc::Sender<JsonRpcNotification>)], make: F) -> usize
     where
         F: Fn(&Value) -> JsonRpcNotification,
     {
         let mut delivered = 0;
         let mut dead = Vec::new();
         for (id, tx) in targets {
-            match tx.try_send(WriterMessage::Notification(make(id))) {
+            match tx.try_send(make(id)) {
                 Ok(()) => delivered += 1,
                 Err(TrySendError::Closed(_)) => dead.push(id.clone()),
                 Err(TrySendError::Full(_)) => {}
@@ -271,10 +265,13 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc;
 
-    use crate::mcp::protocol::{META_SUBSCRIPTION_ID, WriterMessage};
+    use crate::mcp::protocol::{JsonRpcNotification, META_SUBSCRIPTION_ID};
 
-    fn ch() -> (mpsc::Sender<WriterMessage>, mpsc::Receiver<WriterMessage>) {
-        mpsc::channel::<WriterMessage>(8)
+    fn ch() -> (
+        mpsc::Sender<JsonRpcNotification>,
+        mpsc::Receiver<JsonRpcNotification>,
+    ) {
+        mpsc::channel::<JsonRpcNotification>(8)
     }
 
     fn tools_only() -> SubscriptionFilter {
@@ -282,33 +279,6 @@ mod tests {
             tools_list_changed: true,
             ..SubscriptionFilter::default()
         }
-    }
-
-    #[test]
-    fn filter_deserializes_the_spec_example() {
-        let params: SubscriptionsListenParams = serde_json::from_value(serde_json::json!({
-            "notifications": {
-                "toolsListChanged": true,
-                "resourceSubscriptions": ["file:///project/config.json"]
-            }
-        }))
-        .expect("the 2026-07-28 spec example must parse");
-        assert!(params.notifications.tools_list_changed);
-        assert!(!params.notifications.prompts_list_changed);
-        assert!(!params.notifications.resources_list_changed);
-        assert_eq!(
-            params.notifications.resource_subscriptions,
-            vec!["file:///project/config.json".to_string()]
-        );
-    }
-
-    #[test]
-    fn unknown_notification_members_are_ignored_not_rejected() {
-        let params: SubscriptionsListenParams = serde_json::from_value(serde_json::json!({
-            "notifications": { "somethingFromTheFuture": true }
-        }))
-        .expect("a future notification type must not break parsing");
-        assert!(params.notifications.is_empty());
     }
 
     #[test]
@@ -329,12 +299,8 @@ mod tests {
 
         assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
 
-        match rx_tools.try_recv().expect("tools subscriber receives") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/tools/list_changed");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = rx_tools.try_recv().expect("tools subscriber receives");
+        assert_eq!(n.method, "notifications/tools/list_changed");
         assert!(
             rx_res.try_recv().is_err(),
             "a resources-only subscriber MUST NOT receive tools/list_changed"
@@ -362,15 +328,11 @@ mod tests {
         );
 
         assert_eq!(reg.publish_resource_updated("history://recent"), 1);
-        match rx.try_recv().expect("subscribed URI is delivered") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                let params = n.params.expect("params present");
-                assert_eq!(params["uri"], "history://recent");
-                assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], id);
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = rx.try_recv().expect("subscribed URI is delivered");
+        assert_eq!(n.method, "notifications/resources/updated");
+        let params = n.params.expect("params present");
+        assert_eq!(params["uri"], "history://recent");
+        assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], id);
     }
 
     #[test]
@@ -493,15 +455,11 @@ mod tests {
         );
 
         assert_eq!(reg.publish_resource_updated("history://recent"), 1);
-        match rx.try_recv().expect("subscriber receives") {
-            WriterMessage::Notification(n) => {
-                let params = n.params.expect("params present");
-                assert_eq!(
-                    params["_meta"][META_SUBSCRIPTION_ID], id,
-                    "the correlation id must be the request id verbatim"
-                );
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = rx.try_recv().expect("subscriber receives");
+        let params = n.params.expect("params present");
+        assert_eq!(
+            params["_meta"][META_SUBSCRIPTION_ID], id,
+            "the correlation id must be the request id verbatim"
+        );
     }
 }

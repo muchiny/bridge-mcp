@@ -1,142 +1,165 @@
 #![no_main]
 
-use bridge_mcp::mcp::protocol::JsonRpcMessage;
-use bridge_mcp::McpServer;
+use std::sync::{Arc, OnceLock};
+
+use bridge_mcp::Config;
+use bridge_mcp::config::MINIMAL_DEFAULT_GROUPS;
+use bridge_mcp::mcp::McpServer;
+use bridge_mcp::mcp::protocol::PROTOCOL_VERSION;
+use bridge_mcp_fuzz::stream::Connection;
 use libfuzzer_sys::fuzz_target;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::{Value, json};
 
-// The old target deserialised arbitrary bytes and asserted nothing beyond
-// "did not panic", with a comment claiming invariants it never checked. A
-// JSON-RPC parser that never panics can still let two transports of the same
-// server disagree about what a message says — which is what happened.
+// One line, as a client writes it on stdin or on the daemon socket, given to
+// a connection served the way production serves one.
 //
-// `McpServer::parse_incoming` deserialises the raw text straight into
-// `JsonRpcMessage`, so serde refuses a duplicate member. The HTTP transport
-// used to go through `serde_json::Value` first, and a `Value` map silently
-// keeps the LAST of two members with the same name. On
-// `{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call",…}`
-// stdio answered -32700 and HTTP dispatched `tools/call`, so anything reading
-// the first member — a proxy, an audit log, a policy layer — disagreed with
-// what the server ran.
+// The line is read by the official SDK now, not by a parser of this project.
+// What this target holds the server to did not change with the reader:
 //
-// The fix routed HTTP through `parse_incoming` too. This target pins the
-// property that makes the fix meaningful, without needing the HTTP stack: the
-// Value-mediated path must never be MORE permissive than the raw one.
-fuzz_target!(|data: &str| {
-    let raw = McpServer::parse_incoming(data);
+// - Whatever the line is, the connection goes on. The request that follows it
+//   is answered.
+// - A line is answered with a result only when it is one JSON-RPC request, as
+//   a strict reader sees it: a JSON object in which `jsonrpc`, `id` and
+//   `method` each appear exactly once.
+//
+// The second is where two readers of the same bytes used to disagree. On
+// `{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call",…}` a
+// reader that keeps the last of two members runs a call, while anything that
+// reads the first one (a proxy, an audit log, a policy layer) saw a listing.
+// And `["2.0",1,"tools/call",{…}]` fills a derived struct by position: a
+// complete, dispatchable call that names no member at all. Both are in the
+// seeds.
+//
+// The oracle reads the line on its own, through `serde_json`'s map access,
+// which hands over every member in turn: a `Value` would already have dropped
+// the first of two members with the same name.
 
-    // The same bytes, seen through a `Value` first — the shape the HTTP door
-    // used to have, and the shape any future caching or logging layer would
-    // reintroduce by accident.
-    let via_value = serde_json::from_str::<serde_json::Value>(data)
-        .ok()
-        .and_then(|v| serde_json::from_value::<JsonRpcMessage>(v).ok());
+struct Fixture {
+    runtime: tokio::runtime::Runtime,
+    server: Arc<McpServer>,
+}
 
-    // The sequence, refused by the TYPE and not merely by the guard.
-    //
-    // `parse_incoming` refuses an array textually and always has, so
-    // `raw.is_err()` says nothing about `JsonRpcMessage` itself — which is
-    // why this needs its own line. It is the `from_str` door, the one the
-    // textual guard short-circuits before serde ever sees the bytes; the
-    // `from_value` door is covered by the assertion just below, since on an
-    // array `raw` is always an error and `via_value` must therefore be `None`.
-    if data.trim_start().starts_with('[') {
-        assert!(
-            serde_json::from_str::<JsonRpcMessage>(data).is_err(),
-            "a JSON sequence filled JsonRpcMessage — the positional tool call \
-             is back, and only `parse_incoming`'s textual guard is refusing \
-             it: {data:?}"
-        );
+fn fixture() -> &'static Fixture {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        // No tool: this target is about how a line is read, and a line that
+        // is a well-formed `tools/call` must find nothing to run on the
+        // machine that fuzzes. Audit off: it is on by default, its default
+        // path is the operator's real `audit.log`, and `retain_days` deletes
+        // archives.
+        let mut config = Config::default();
+        config.audit.enabled = false;
+        for group in MINIMAL_DEFAULT_GROUPS {
+            config.tool_groups.groups.insert((*group).to_owned(), false);
+        }
+        let (server, _audit_task) = McpServer::new(config);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread runtime");
+        Fixture {
+            runtime,
+            server: Arc::new(server),
+        }
+    })
+}
+
+/// The names of the members of `line`, in order and with their repetitions,
+/// when `line` is one JSON object and nothing else.
+fn members_of(line: &[u8]) -> Option<Vec<String>> {
+    struct Members;
+
+    impl<'de> Visitor<'de> for Members {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<String>, A::Error> {
+            let mut names = Vec::new();
+            while let Some(name) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                names.push(name);
+            }
+            Ok(names)
+        }
     }
 
-    // No SHAPE is exempt any more. This assertion used to carry an
-    // `is_object` derogation, because on an ARRAY the two paths differed by
-    // design: `parse_incoming` refused one textually, while the DERIVED
-    // `Deserialize` for `JsonRpcMessage` filled the struct positionally —
-    // `["2.0",1,"tools/call",{"name":"ssh_exec",…}]` became a complete,
-    // dispatchable tool call, and the textual guard was the only thing
-    // between it and dispatch. `JsonRpcMessage` refuses a sequence at the
-    // level of the type now (`ObjectOnly` in `src/mcp/protocol.rs`), so the
-    // shape derogation would excuse a divergence that no longer exists — and
-    // an exemption left behind after its reason is gone is how the next one
-    // slips in unnoticed.
-    //
-    // One REASON stays exempt, and this is the fourth oracle in this project
-    // to have been wrong rather than the code. The blanket form asserted a
-    // property `serde_json::Value` does not have: a `Map` holds one value per
-    // name, so a duplicate member is already GONE by the time the bytes are a
-    // `Value`, and no deserializer downstream can refuse what it cannot see.
-    // The target was therefore RED on healthy code — reproduced on `main`,
-    // from `fuzz/seeds/fuzz_jsonrpc_parse/seed2`, which is that exact input.
-    // Nightly-only scheduling is the reason nobody had seen it.
-    //
-    // So the exemption is named by its reason and not by its shape, and it
-    // asserts something on the way through: when the two paths disagree, a
-    // duplicate member must be the WHOLE explanation. Any other refusal the
-    // `Value` path talks its way out of is the #171 divergence again — stdio
-    // answering -32700 while another door dispatches `tools/call`, so a proxy,
-    // an audit log or a policy layer reading the first member disagrees with
-    // what the server ran. The literal `duplicate field` is pinned here, in
-    // `src/mcp/transport/http.rs` and in `src/mcp/protocol.rs`: three places,
-    // one string, on purpose.
-    if let Err(e) = &raw {
-        assert!(
-            via_value.is_none() || e.message.contains("duplicate field"),
-            "the Value path ACCEPTED bytes the raw parser refused for a reason \
-             a `Value` CAN carry — that is a message two doors of this server \
-             would read differently.\n  input: {data:?}\n  raw said: {e:?}\n  \
-             via Value: {via_value:?}"
-        );
+    let mut reader = serde_json::Deserializer::from_slice(line);
+    let names = reader.deserialize_map(Members).ok()?;
+    reader.end().ok()?;
+    Some(names)
+}
+
+/// An id the line cannot have given to a request of its own: a number whose
+/// digits are nowhere in it. (An id is an integer or a string, and JSON has
+/// one spelling for an integer.)
+fn probe_id(line: &[u8]) -> u64 {
+    let mut id = 4_000_000_000_u64;
+    loop {
+        let digits = id.to_string();
+        if !line
+            .windows(digits.len())
+            .any(|window| window == digits.as_bytes())
+        {
+            return id;
+        }
+        id += 1;
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    // One line: a newline would end it and begin another message.
+    if data.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
         return;
     }
+    let fixture = fixture();
+    fixture.runtime.block_on(async {
+        let mut connection = Connection::open(Arc::clone(&fixture.server));
+        connection.write_line(data).await;
 
-    // And the mirror: the raw parser accepted, so the `Value` path must too.
-    // A `Value` is strictly less informative than the bytes (it is where the
-    // duplicate disappears), never more, so there is nothing it can legally
-    // refuse that `from_str` allowed. If this ever fires it is the array bug's
-    // own mechanism resurfacing — `Value`'s `deserialize_struct` and
-    // `deserialize_map` are different functions with different opinions about
-    // sequences, and a type reached through both must not have two answers.
-    assert!(
-        via_value.is_some(),
-        "the raw parser accepted a message the Value path refused: {data:?}"
-    );
+        let envelope = json!({ "_meta": {
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        } });
+        let (mut written, probe) = connection
+            .request(&json!(probe_id(data)), "server/discover", Some(&envelope))
+            .await;
+        assert!(
+            probe["result"].is_object(),
+            "the connection stopped serving after the line: {probe}"
+        );
+        // The answer to the line may come after the probe's: read on until
+        // the server has ended the connection.
+        written.extend(connection.close().await);
 
-    let raw = raw.expect("checked above");
-
-    // Nothing is invented. Every member the parser reports must have been
-    // written by the sender: a `default` or an alias quietly filling one in
-    // would mean the server acts on a field nobody sent.
-    let text: serde_json::Value = serde_json::from_str(data).expect("it parsed as a message");
-    let object = text
-        .as_object()
-        .expect("parse_incoming refuses everything that is not an object");
-
-    assert_eq!(
-        raw.method.is_some(),
-        object.contains_key("method"),
-        "`method` must be present exactly when the sender wrote it: {data:?}"
-    );
-    assert_eq!(
-        raw.params.is_some(),
-        object.contains_key("params"),
-        "`params` must be present exactly when the sender wrote it: {data:?}"
-    );
-    assert_eq!(
-        raw.id.is_some(),
-        object.get("id").is_some_and(|v| !v.is_null()),
-        "`id` must be present exactly when the sender wrote a non-null one: {data:?}"
-    );
-    assert_eq!(
-        Some(&serde_json::Value::String(raw.jsonrpc.clone())),
-        object.get("jsonrpc"),
-        "`jsonrpc` must be exactly what the sender wrote: {data:?}"
-    );
-
-    // Batching was removed in revision 2025-06-18 and 2026-07-28 does not
-    // bring it back, on ANY transport.
-    assert!(
-        !data.trim_start().starts_with('['),
-        "an array was accepted as a JSON-RPC message: {data:?}"
-    );
-
+        let results: Vec<&Value> = written
+            .iter()
+            .filter(|message| message.get("result").is_some())
+            .collect();
+        assert!(
+            results.len() <= 1,
+            "one line was given {} results: {results:?}",
+            results.len()
+        );
+        if let Some(result) = results.first() {
+            let members = members_of(data).unwrap_or_else(|| {
+                panic!("a result was given to a line that is not one JSON object: {result}")
+            });
+            for name in ["jsonrpc", "id", "method"] {
+                let given = members.iter().filter(|member| *member == name).count();
+                assert_eq!(
+                    given, 1,
+                    "a result was given to a line with {given} `{name}` members: {result}"
+                );
+            }
+            let params = members.iter().filter(|member| *member == "params").count();
+            assert!(
+                params <= 1,
+                "a result was given to a line with {params} `params` members: {result}"
+            );
+        }
+    });
 });

@@ -137,8 +137,7 @@ fn exit_code_from(remote_exit_code: Option<i32>, is_error: bool) -> i32 {
 /// The `_meta` envelope is NOT optional. 2026-07-28 deleted the
 /// connection-scoped handshake, so every client-to-server request carries the
 /// revision it speaks and the capabilities it has, and the server refuses
-/// `-32602` when either key is absent
-/// (`mcp::request_meta::missing_required_envelope_field`). Without this, every
+/// `-32602` when either key is absent. Without this, every
 /// `bridge-mcp tool …` run with a daemon up returned that refusal instead of
 /// the tool's output.
 ///

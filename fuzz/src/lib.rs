@@ -1198,3 +1198,131 @@ mod powershell_tests {
         assert!(leaked.is_err(), "a bare operator must fail the oracle");
     }
 }
+
+/// A client connected to a `bridge-mcp` server, for the targets that drive a
+/// whole server rather than one function.
+pub mod stream {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bridge_mcp::mcp::{BridgeHandler, McpServer};
+    use serde_json::Value;
+    use tokio::io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    /// How long the server may take to write. A target that waits forever
+    /// reports nothing; one that panics names its input.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// One connection over an in-memory pipe, served the way production
+    /// serves stdio and the daemon socket: by the official SDK, behind
+    /// [`BridgeHandler::serve_stream`]. What a target writes here is what a
+    /// client writes on stdin, and what it reads is what that client reads.
+    pub struct Connection {
+        lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        writer: WriteHalf<DuplexStream>,
+        served: tokio::task::JoinHandle<()>,
+    }
+
+    impl Connection {
+        /// Open a connection to `server`. Call it from inside a Tokio
+        /// runtime: the connection is served by a task of that runtime.
+        #[must_use]
+        pub fn open(server: Arc<McpServer>) -> Self {
+            let (client, server_side) = tokio::io::duplex(1 << 20);
+            let (reader, writer) = tokio::io::split(server_side);
+            let served = tokio::spawn(async move {
+                BridgeHandler::new(server)
+                    .serve_stream(reader, writer, &CancellationToken::new())
+                    .await;
+            });
+            let (reader, writer) = tokio::io::split(client);
+            Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+                served,
+            }
+        }
+
+        /// Write `line`, and the newline that ends it.
+        ///
+        /// # Panics
+        ///
+        /// If the server no longer reads its input.
+        pub async fn write_line(&mut self, line: &[u8]) {
+            self.writer
+                .write_all(line)
+                .await
+                .expect("the server should still be reading");
+            self.writer
+                .write_all(b"\n")
+                .await
+                .expect("the server should still be reading");
+        }
+
+        /// The next message the server writes.
+        ///
+        /// # Panics
+        ///
+        /// If the server writes nothing within [`PATIENCE`], closes the
+        /// connection, or writes a line that is not one JSON value.
+        pub async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(PATIENCE, self.lines.next_line())
+                .await
+                .expect("the server should write within the timeout")
+                .expect("the server output should be readable")
+                .expect("the server should not have closed the connection");
+            serde_json::from_str(&line).expect("the server writes one JSON value per line")
+        }
+
+        /// Send a request; return what the server wrote before answering it,
+        /// then its response.
+        pub async fn request(
+            &mut self,
+            id: &Value,
+            method: &str,
+            params: Option<&Value>,
+        ) -> (Vec<Value>, Value) {
+            let mut request = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method });
+            if let Some(params) = params {
+                request["params"] = params.clone();
+            }
+            self.write_line(request.to_string().as_bytes()).await;
+            let mut before = Vec::new();
+            loop {
+                let message = self.next().await;
+                if message.get("id") == Some(id) && message.get("method").is_none() {
+                    return (before, message);
+                }
+                before.push(message);
+            }
+        }
+
+        /// Close the client's side, as a client that exits does, and wait for
+        /// the server to end the connection. Returns what the server still
+        /// wrote.
+        ///
+        /// # Panics
+        ///
+        /// If the connection does not end within [`PATIENCE`], or the server
+        /// writes a line that is not one JSON value.
+        pub async fn close(mut self) -> Vec<Value> {
+            let _ = self.writer.shutdown().await;
+            tokio::time::timeout(PATIENCE, async {
+                let mut written = Vec::new();
+                while let Ok(Some(line)) = self.lines.next_line().await {
+                    written.push(
+                        serde_json::from_str(&line)
+                            .expect("the server writes one JSON value per line"),
+                    );
+                }
+                let _ = (&mut self.served).await;
+                written
+            })
+            .await
+            .expect("the connection should end once its input has")
+        }
+    }
+}

@@ -43,7 +43,13 @@ regex = "1"
 # All three now go through `bridge_mcp::domain::yaml::parse_yaml`, which is the
 # only door production uses. Do not re-add this: a direct call cannot see the
 # defects those targets exist to guard.
-tokio = { version = "1", features = ["rt", "macros"] }
+# `io-util` and `time`, with `tokio-util` and `serde`, for `stream::Connection`:
+# the in-memory pipe the two targets that drive a whole server talk through,
+# the token `BridgeHandler::serve_stream` takes, and the strict reading of a
+# line that `fuzz_jsonrpc_parse` compares the server against.
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
+tokio-util = "0.7"
+serde = "1"
 
 [dependencies.bridge-mcp]
 path = ".."

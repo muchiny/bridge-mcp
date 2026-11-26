@@ -109,7 +109,7 @@ pub use domain::use_cases::kubernetes::{
 #[doc(hidden)]
 pub use domain::use_cases::parse_metrics::{parse_cpu, parse_disk, parse_load, parse_memory};
 #[doc(hidden)]
-pub use mcp::protocol::{JsonRpcRequest, ToolCallParams};
+pub use mcp::protocol::ToolCallParams;
 #[doc(hidden)]
 pub use security::{AuditEvent, CommandResult, CommandValidator, RateLimiter};
 #[doc(hidden)]

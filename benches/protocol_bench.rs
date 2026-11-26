@@ -1,52 +1,21 @@
-//! Benchmarks for MCP JSON-RPC protocol parsing and serialization
+//! Benchmarks for what the application handlers do with a request the SDK
+//! has read: extracting the params of a call, serializing a result.
 //!
 //! Run with: `cargo bench --bench protocol_bench`
 
-use bridge_mcp::mcp::protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallParams};
+use bridge_mcp::mcp::protocol::{JsonRpcResponse, ToolCallParams};
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use std::hint::black_box;
 
-fn create_initialize_request() -> String {
-    serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "claude-code",
-                "version": "1.0.0"
-            }
+fn tools_call_params() -> Value {
+    json!({
+        "name": "ssh_exec",
+        "arguments": {
+            "host": "production-server",
+            "command": "docker ps --format '{{.Names}}\\t{{.Status}}'"
         }
-    }))
-    .unwrap()
-}
-
-fn create_tools_list_request() -> String {
-    serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list"
-    }))
-    .unwrap()
-}
-
-fn create_tools_call_request() -> String {
-    serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "ssh_exec",
-            "arguments": {
-                "host": "production-server",
-                "command": "docker ps --format '{{.Names}}\\t{{.Status}}'"
-            }
-        }
-    }))
-    .unwrap()
+    })
 }
 
 fn create_success_response() -> JsonRpcResponse {
@@ -62,28 +31,8 @@ fn create_success_response() -> JsonRpcResponse {
     )
 }
 
-fn benchmark_request_parsing(c: &mut Criterion) {
-    let init_req = create_initialize_request();
-    let list_req = create_tools_list_request();
-    let call_req = create_tools_call_request();
-
-    c.bench_function("protocol: parse initialize request", |b| {
-        b.iter(|| serde_json::from_str::<JsonRpcRequest>(black_box(&init_req)).unwrap());
-    });
-
-    c.bench_function("protocol: parse tools/list request", |b| {
-        b.iter(|| serde_json::from_str::<JsonRpcRequest>(black_box(&list_req)).unwrap());
-    });
-
-    c.bench_function("protocol: parse tools/call request", |b| {
-        b.iter(|| serde_json::from_str::<JsonRpcRequest>(black_box(&call_req)).unwrap());
-    });
-}
-
 fn benchmark_params_extraction(c: &mut Criterion) {
-    let call_req = create_tools_call_request();
-    let parsed: JsonRpcRequest = serde_json::from_str(&call_req).unwrap();
-    let params_value = parsed.params.unwrap();
+    let params_value = tools_call_params();
 
     c.bench_function("protocol: extract ToolCallParams from Value", |b| {
         b.iter(|| serde_json::from_value::<ToolCallParams>(black_box(params_value.clone())));
@@ -109,7 +58,6 @@ fn benchmark_response_serialization(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    benchmark_request_parsing,
     benchmark_params_extraction,
     benchmark_response_serialization,
 );

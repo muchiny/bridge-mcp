@@ -21,7 +21,9 @@
 //!   registry delivers.
 //! - **The concurrency bound** (`limits.max_concurrent_commands`), taken here
 //!   for every request except `tasks/*`.
-//! - **The envelope of every request on a byte stream.** See [`Enveloped`].
+//! - **The envelope of every request on a byte stream.** See [`OnAStream`].
+//! - **Telling malformed params from an unknown method.** See
+//!   [`BridgeHandler::on_custom_request`].
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -29,13 +31,14 @@ use std::sync::Arc;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
-    CompleteRequestParams, CompleteResult, CreateTaskResult, DiscoverResult, ErrorCode,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult,
-    Implementation, InitializeRequestParams, InitializeResult, InputRequiredResult, JsonRpcMessage,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, RequestId, ServerCapabilities, ServerConfig, ServerNotification,
-    ServerResult, SubscriptionFilter, UpdateTaskParams,
+    CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
+    DiscoverResult, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams, InitializeResult,
+    InputRequiredResult, JsonRpcMessage, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, RequestId,
+    ServerCapabilities, ServerConfig, ServerNotification, ServerResult, SubscriptionFilter,
+    UpdateTaskParams,
 };
 use rmcp::service::{
     MaybeSendFuture, NotificationContext, Peer, RequestContext, RoleServer, RxJsonRpcMessage,
@@ -52,11 +55,11 @@ use tokio::sync::{RwLock, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, warn};
 
-use super::{ActiveRequests, McpServer};
+use super::McpServer;
 use crate::mcp::protocol::{
-    JsonRpcError, JsonRpcResponse, SERVER_NAME, SERVER_VERSION, WriterMessage,
+    JsonRpcError, JsonRpcNotification, JsonRpcResponse, SERVER_NAME, SERVER_VERSION,
 };
-use crate::mcp::request_meta::RequestMeta;
+use crate::mcp::request_meta::{RequestMeta, keys};
 use crate::mcp::session_context::SessionContext;
 use crate::mcp::subscriptions::{
     NotificationTopic, SubscriptionFilter as RegistryFilter, SubscriptionRegistry,
@@ -73,6 +76,24 @@ const NOTIFICATION_BUFFER: usize = 100;
 /// Method of the notification `SubscriptionRegistry` publishes for a watched
 /// resource. Pinned against the registry's own constructor by a test.
 const RESOURCE_UPDATED_METHOD: &str = "notifications/resources/updated";
+
+/// The handshake of the older revisions, which this server refuses.
+const INITIALIZE_METHOD: &str = "initialize";
+
+/// The methods this server serves whose params can fail to fit them.
+/// `server/discover` and the four lists are not here: the SDK reads them
+/// whatever their params hold. Pinned by a test that sends each of these with
+/// params that do not fit it.
+const METHODS_WITH_PARAMS: &[&str] = &[
+    "tools/call",
+    "prompts/get",
+    "resources/read",
+    "completion/complete",
+    "tasks/get",
+    "tasks/update",
+    "tasks/cancel",
+    "subscriptions/listen",
+];
 
 /// What a request may do besides being answered. A property of the transport,
 /// fixed when its handler is built.
@@ -160,7 +181,7 @@ impl BridgeHandler {
         // A child, because the SDK cancels the token it is given when the
         // connection it serves ends.
         let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
-            Enveloped(self),
+            OnAStream(self),
             transport,
             None,
             shutdown.child_token(),
@@ -176,7 +197,7 @@ impl BridgeHandler {
     fn session(
         &self,
         context: &RequestContext<RoleServer>,
-        notification_tx: mpsc::Sender<WriterMessage>,
+        notification_tx: mpsc::Sender<JsonRpcNotification>,
     ) -> SessionContext {
         let mut params = Map::new();
         if let Ok(meta) = serde_json::to_value(&context.meta) {
@@ -184,7 +205,6 @@ impl BridgeHandler {
         }
         let request_meta = RequestMeta::from_params(Some(&Value::Object(params)));
         SessionContext {
-            active_requests: ActiveRequests::new(),
             notification_tx,
             runtime_max_output: Arc::clone(&self.runtime_max_output),
             request_meta: Some(Arc::new(request_meta)),
@@ -238,15 +258,32 @@ impl BridgeHandler {
 /// `initialize` is exempt, as it has no envelope by construction; it reaches
 /// [`BridgeHandler::initialize`], which refuses it, and the connection goes
 /// on.
-struct Enveloped(BridgeHandler);
+///
+/// One result is completed here as well. The SDK builds the acknowledgement
+/// of `tasks/update` and `tasks/cancel` itself, from a handler that returns
+/// nothing, and leaves out the identity every other result of this server
+/// carries in its `_meta`. Tasks exist on a byte stream only (an answer-only
+/// exchange never starts one), so this is where the acknowledgement gets it.
+struct OnAStream(BridgeHandler);
 
-impl Service<RoleServer> for Enveloped {
+/// Whether `request` is an `initialize`, read by the SDK as such or not: one
+/// whose params the older revisions themselves would refuse is a custom
+/// request to the SDK.
+fn is_initialize(request: &ClientRequest) -> bool {
+    match request {
+        ClientRequest::InitializeRequest(_) => true,
+        ClientRequest::CustomRequest(custom) => custom.method == INITIALIZE_METHOD,
+        _ => false,
+    }
+}
+
+impl Service<RoleServer> for OnAStream {
     async fn handle_request(
         &self,
         request: ClientRequest,
         context: RequestContext<RoleServer>,
     ) -> Result<ServerResult, ErrorData> {
-        if !matches!(request, ClientRequest::InitializeRequest(_)) {
+        if !is_initialize(&request) {
             let missing = context
                 .meta
                 .missing_required_keys(&ProtocolVersion::V_2026_07_28);
@@ -260,7 +297,16 @@ impl Service<RoleServer> for Enveloped {
                 ));
             }
         }
-        Service::handle_request(&self.0, request, context).await
+        let mut result = Service::handle_request(&self.0, request, context).await?;
+        if let ServerResult::TaskAckResult(acknowledgement) = &mut result {
+            acknowledgement
+                .meta
+                .get_or_insert_default()
+                .0
+                .entry(keys::SERVER_INFO)
+                .or_insert_with(McpServer::result_server_info);
+        }
+        Ok(result)
     }
 
     async fn handle_notification(
@@ -451,13 +497,9 @@ fn into_call_tool_response(response: JsonRpcResponse) -> Result<CallToolResponse
     decoded.map_err(|error| invalid_result(&error))
 }
 
-/// Hand one message of a request's notification channel to the SDK peer.
+/// Hand one notification of a request's channel to the SDK peer.
 /// Returns `false` once the peer no longer takes notifications.
-async fn forward(peer: &Peer<RoleServer>, message: WriterMessage) -> bool {
-    let WriterMessage::Notification(notification) = message else {
-        // The application handlers return their response; they never queue it.
-        return true;
-    };
+async fn forward(peer: &Peer<RoleServer>, notification: JsonRpcNotification) -> bool {
     let mut encoded = Map::new();
     encoded.insert("method".to_owned(), Value::String(notification.method));
     if let Some(params) = notification.params {
@@ -484,10 +526,7 @@ fn registry_filter(accepted: &SubscriptionFilter) -> RegistryFilter {
 
 /// Hand one publication of the registry to the subscription stream. Returns
 /// `false` once the stream is closed.
-async fn deliver(sink: &SubscriptionSink, message: WriterMessage) -> bool {
-    let WriterMessage::Notification(notification) = message else {
-        return true;
-    };
+async fn deliver(sink: &SubscriptionSink, notification: JsonRpcNotification) -> bool {
     let method = notification.method.as_str();
     let sent = if method == NotificationTopic::ToolsListChanged.method() {
         sink.notify_tool_list_changed().await
@@ -522,7 +561,7 @@ async fn deliver(sink: &SubscriptionSink, message: WriterMessage) -> bool {
 /// it ends: the SDK drops the `listen` future of a client that went away.
 struct Registration<'a> {
     registry: &'a SubscriptionRegistry,
-    notification_tx: mpsc::Sender<WriterMessage>,
+    notification_tx: mpsc::Sender<JsonRpcNotification>,
 }
 
 impl Drop for Registration<'_> {
@@ -570,6 +609,40 @@ impl ServerHandler for BridgeHandler {
             request_id(&context),
             Some(&params),
         )))
+    }
+
+    /// A request the SDK could not read as one of the methods it knows. Its
+    /// model reads a request by trying each method in turn, so this is one of
+    /// three things:
+    ///
+    /// - a method this server serves, with params that do not fit it (a
+    ///   `tools/call` without a `name`): a malformed request, `-32602`. The
+    ///   SDK's own answer here is `-32601`, which tells a client that a
+    ///   method it has just used does not exist;
+    /// - an `initialize` whose params the older revisions themselves would
+    ///   refuse: the same refusal as any `initialize`, naming the revision
+    ///   to use;
+    /// - a method this server does not have: `-32601`, as the SDK answers it.
+    fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CustomResult, ErrorData>> + MaybeSendFuture + '_ {
+        let CustomRequest { method, params, .. } = request;
+        let refusal = if method == INITIALIZE_METHOD {
+            into_result(McpServer::handle_initialize(
+                request_id(&context),
+                params.as_ref(),
+            ))
+        } else if METHODS_WITH_PARAMS.contains(&method.as_str()) {
+            Err(ErrorData::invalid_params(
+                format!("the params of this request do not fit {method}"),
+                None,
+            ))
+        } else {
+            Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method, None))
+        };
+        std::future::ready(refusal)
     }
 
     async fn discover(
@@ -1312,11 +1385,112 @@ mod tests {
         assert_eq!(reply["error"]["data"]["uri"], json!("test://nothing"));
     }
 
+    /// Every way to leave a required key of the envelope out makes the same
+    /// malformed request, `-32602`, and the refusal names what is missing: a
+    /// client told "invalid params" on `tools/list` cannot guess which.
+    /// `server/discover` is no exception (the official conformance suite
+    /// checks these shapes on it, `sep-2575-request-meta-invalid-*`).
+    ///
+    /// Nothing of such a request runs. A destructive call without its
+    /// envelope is refused here, before the gate that would ask to confirm
+    /// it: no capability can be read from a request that declares none.
     #[tokio::test]
     async fn a_request_without_its_envelope_is_malformed() {
         let mut wire = Wire::open(shared_server());
-        let reply = wire.request("tools/list", json!({})).await;
+        let shapes = [
+            ("no _meta", json!({}), "protocolVersion"),
+            (
+                "no protocolVersion",
+                json!({ "_meta": { keys::CLIENT_CAPABILITIES: {} } }),
+                "protocolVersion",
+            ),
+            (
+                "no clientCapabilities",
+                json!({ "_meta": {
+                    keys::PROTOCOL_VERSION: "2026-07-28",
+                    keys::CLIENT_INFO: { "name": "client", "version": "1" },
+                } }),
+                "clientCapabilities",
+            ),
+        ];
+        for method in ["tools/list", "server/discover"] {
+            for (shape, params, missing) in &shapes {
+                let reply = wire.request(method, params.clone()).await;
+                assert_eq!(
+                    reply["error"]["code"],
+                    json!(-32602),
+                    "{method}, {shape}: {reply}"
+                );
+                assert!(reply.get("result").is_none(), "{method}, {shape}: {reply}");
+                let message = reply["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(missing), "{method}, {shape}: {message}");
+            }
+
+            // No `params` member at all, which is not the same input as an
+            // empty `params`.
+            wire.send(&json!({ "jsonrpc": "2.0", "id": "bare", "method": method }))
+                .await;
+            let reply = wire.answer_to(&json!("bare")).await;
+            assert_eq!(reply["error"]["code"], json!(-32602), "{method}: {reply}");
+        }
+
+        // The key that was sent is not the one reported missing.
+        let reply = wire.request("tools/list", shapes[2].1.clone()).await;
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("protocolVersion"), "{message}");
+
+        let reply = wire
+            .request(
+                "tools/call",
+                json!({
+                    "name": "ssh_exec",
+                    "arguments": { "host": "no-such-host", "command": "id" },
+                }),
+            )
+            .await;
         assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
+
+        // The control: an empty `clientCapabilities` is a declaration, not an
+        // omission, and the request is served.
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// The methods the revision does not have, and the ones this server does
+    /// not serve, are unknown methods: `-32601`, whose message is the name of
+    /// the method. That holds for the `tasks/*` methods the revision deleted,
+    /// whether or not the request declares the tasks extension: `-32021`
+    /// would tell a client to declare a capability that does not bring the
+    /// method back.
+    #[tokio::test]
+    async fn a_method_the_server_does_not_have_is_32601() {
+        let mut wire = Wire::open(shared_server());
+        // Enough for any of them to be well formed, had it existed.
+        let params = json!({ "taskId": "task", "uri": "history://recent", "level": "info" });
+        for method in [
+            "unknown/method",
+            "",
+            "方法/调用",
+            "ping",
+            "tasks/list",
+            "tasks/result",
+            "resources/subscribe",
+            "resources/unsubscribe",
+            "completions/complete",
+            "logging/setLevel",
+            "skills/list",
+        ] {
+            for params in [
+                with_envelope(params.clone()),
+                with_tasks_envelope(params.clone()),
+            ] {
+                let reply = wire.request(method, params).await;
+                assert_eq!(reply["error"]["code"], json!(-32601), "{method}: {reply}");
+                assert_eq!(reply["error"]["message"], json!(method), "{reply}");
+                assert!(reply.get("result").is_none(), "{method}: {reply}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1367,16 +1541,111 @@ mod tests {
             json!(SUPPORTED_PROTOCOL_VERSIONS)
         );
         assert_eq!(reply["error"]["data"]["requested"], json!("2025-11-25"));
+
+        // Whatever an `initialize` carries, the answer is the same one: it
+        // may be the only diagnostic a client of an older revision can show.
+        // An envelope naming a revision this server does not speak changes
+        // nothing, and neither do params the older revisions would refuse.
+        let shapes = [
+            (
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy", "version": "1" },
+                    "_meta": {
+                        keys::PROTOCOL_VERSION: "2025-11-25",
+                        keys::CLIENT_CAPABILITIES: {},
+                    },
+                }),
+                "2025-11-25",
+            ),
+            (json!({ "protocolVersion": "2024-11-05" }), "2024-11-05"),
+            (json!({}), ""),
+        ];
+        for (params, requested) in shapes {
+            let reply = wire.request("initialize", params.clone()).await;
+            assert_eq!(reply["error"]["code"], json!(-32601), "{params}: {reply}");
+            assert_eq!(
+                reply["error"]["data"],
+                json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": requested }),
+                "{params}: {reply}"
+            );
+            let message = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("2026-07-28") && message.contains("server/discover"),
+                "{message}"
+            );
+        }
+        wire.send(&json!({ "jsonrpc": "2.0", "id": "bare", "method": "initialize" }))
+            .await;
+        let reply = wire.answer_to(&json!("bare")).await;
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        assert_eq!(reply["error"]["data"]["requested"], json!(""), "{reply}");
+
+        // And the connection goes on.
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// Params that do not fit a method this server serves make a malformed
+    /// request, `-32602`, not an unknown method: `-32601` would tell a client
+    /// that a method it has just used does not exist. Every entry of
+    /// [`METHODS_WITH_PARAMS`] is sent once with params that cannot fit it.
+    #[tokio::test]
+    async fn params_that_do_not_fit_a_served_method_are_32602() {
+        let mut wire = Wire::open(shared_server());
+        for method in METHODS_WITH_PARAMS {
+            // No method takes a `name`, a `uri`, a `ref`, a `taskId` or a
+            // `notifications` of these types.
+            let params = with_tasks_envelope(json!({
+                "name": 7,
+                "uri": 7,
+                "ref": 7,
+                "taskId": 7,
+                "notifications": 7,
+            }));
+            let reply = wire.request(method, params).await;
+            assert_eq!(reply["error"]["code"], json!(-32602), "{method}: {reply}");
+            assert!(reply.get("result").is_none(), "{method}: {reply}");
+        }
+
+        // The likeliest mistake: a call that does not name its tool.
+        let reply = wire
+            .request("tools/call", with_envelope(json!({ "arguments": {} })))
+            .await;
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("tools/call"), "{message}");
     }
 
     #[tokio::test]
     async fn tasks_are_refused_to_a_request_that_does_not_declare_the_extension() {
         let server = shared_server();
         let mut wire = Wire::open(Arc::clone(&server));
-        let reply = wire
-            .request("tasks/get", with_envelope(json!({ "taskId": "nope" })))
-            .await;
-        assert_eq!(reply["error"]["code"], json!(-32021), "{reply}");
+        // A task that exists, so the refusal cannot be "not found".
+        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let reply = wire
+                .request(
+                    method,
+                    with_envelope(json!({ "taskId": task_id, "inputResponses": {} })),
+                )
+                .await;
+            assert_eq!(reply["error"]["code"], json!(-32021), "{method}: {reply}");
+            // What to declare in order to retry, exactly.
+            assert_eq!(
+                reply["error"]["data"],
+                json!({ "requiredCapabilities": {
+                    "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
+                } }),
+                "{method}: {reply}"
+            );
+        }
+        // A refused request has not run: the task is where it was.
+        assert_eq!(
+            server.task_store.get_task(&task_id).await.unwrap().status,
+            crate::ports::protocol::TaskStatus::Working
+        );
 
         // Declared, the request reaches the application handler, whose
         // answer for an unknown task comes back as it is.
@@ -1466,6 +1735,82 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(text.contains("cannot be confirmed"), "{reply}");
+    }
+
+    /// On a full exchange too, the confirmation is asked only of a client
+    /// that says it can show one. An empty `clientCapabilities` is a
+    /// declaration of none: the destructive tool is refused, and the refusal
+    /// says which capability was not declared.
+    #[tokio::test]
+    async fn a_destructive_tool_is_refused_to_a_client_that_cannot_confirm() {
+        let mut wire = Wire::open(shared_server());
+        let mut call = destructive_call_from_a_confirming_client();
+        call["_meta"][keys::CLIENT_CAPABILITIES] = json!({});
+        let reply = wire.request("tools/call", call).await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert!(reply["result"].get("inputRequests").is_none(), "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("did not declare the `elicitation` capability"),
+            "{reply}"
+        );
+    }
+
+    /// The revision asks a server to name itself in the `_meta` of every
+    /// result: the protocol is stateless, and nothing else on the wire says
+    /// which server answered. Every method this server serves is asked once.
+    /// Discovery keeps the fuller identity it builds, and an error, which
+    /// has no result, carries none.
+    #[tokio::test]
+    async fn every_result_names_the_server() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let calls = [
+            ("server/discover", json!({})),
+            ("tools/list", json!({})),
+            (
+                "tools/call",
+                json!({ "name": "ssh_status", "arguments": {} }),
+            ),
+            ("prompts/list", json!({})),
+            (
+                "prompts/get",
+                json!({ "name": "system-health", "arguments": { "host": "no-such-host" } }),
+            ),
+            ("resources/list", json!({})),
+            ("resources/templates/list", json!({})),
+            ("resources/read", json!({ "uri": "history://recent" })),
+            (
+                "completion/complete",
+                json!({
+                    "ref": { "type": "ref/prompt", "name": "diagnose_host" },
+                    "argument": { "name": "environment", "value": "" },
+                }),
+            ),
+            ("tasks/get", json!({ "taskId": task_id })),
+            (
+                "tasks/update",
+                json!({ "taskId": task_id, "inputResponses": {} }),
+            ),
+            ("tasks/cancel", json!({ "taskId": task_id })),
+        ];
+        for (method, params) in calls {
+            let reply = wire.request(method, with_tasks_envelope(params)).await;
+            let info = &reply["result"]["_meta"][keys::SERVER_INFO];
+            assert_eq!(info["name"], json!(SERVER_NAME), "{method}: {reply}");
+            assert_eq!(info["version"], json!(SERVER_VERSION), "{method}: {reply}");
+            if method == "server/discover" {
+                assert!(info["icons"].is_array(), "{reply}");
+                assert!(info["description"].is_string(), "{reply}");
+            }
+        }
+
+        let reply = wire.request("nope/nope", with_envelope(json!({}))).await;
+        assert!(reply["error"].is_object(), "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
     }
 
     /// An answer-only exchange sends nothing but the answer, to a request
@@ -1574,6 +1919,7 @@ mod tests {
         .await
         .expect("the registration should end with the connection");
     }
+
     fn with_tasks_envelope(mut params: Value) -> Value {
         params["_meta"] = envelope();
         params["_meta"][keys::CLIENT_CAPABILITIES] =
@@ -1674,6 +2020,42 @@ mod tests {
             "the call inside the array must not have run"
         );
 
+        // The members of a request given by position. A reader that filled
+        // its fields in order would run the call.
+        wire.send(&json!([
+            "2.0",
+            3,
+            "tools/call",
+            with_envelope(json!({ "name": "ssh_status", "arguments": {} })),
+        ]))
+        .await;
+        let refusal = wire.next().await;
+        assert_eq!(refusal["error"]["code"], json!(-32600), "{refusal}");
+        assert!(refusal.get("id").is_none(), "{refusal}");
+        assert_eq!(wire.next_if_any().await, None);
+
+        // An id is a string or an integer. Anything else, `null` included,
+        // names no request: the line is refused and nothing runs.
+        for id in [
+            json!(1.5),
+            json!({ "nested": 1 }),
+            json!([1]),
+            json!(true),
+            Value::Null,
+        ] {
+            wire.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": with_envelope(json!({ "name": "ssh_status", "arguments": {} })),
+            }))
+            .await;
+            let refusal = wire.next().await;
+            assert_eq!(refusal["error"]["code"], json!(-32600), "{id}: {refusal}");
+            assert!(refusal.get("id").is_none(), "{id}: {refusal}");
+        }
+        assert_eq!(wire.next_if_any().await, None);
+
         // An object that is no message at all.
         wire.send(&json!({ "jsonrpc": "2.0", "nothing": true }))
             .await;
@@ -1712,9 +2094,26 @@ mod tests {
     /// A notification is never answered, whatever it is: one the revision
     /// removed, one this server has no use for, a cancellation that names
     /// nothing or a request that is not in flight. The connection goes on.
+    ///
+    /// A `subscriptions/listen` without an id is one of them: a subscription
+    /// is named by the id of its request, so there is none to open.
+    ///
+    /// So is a response. This server sends no request (what it needs from a
+    /// client travels inside the result of the client's own call), so a
+    /// response answers nothing: it cannot confirm a destructive tool, for
+    /// this connection or for another.
     #[tokio::test]
-    async fn a_notification_is_never_answered() {
-        let mut wire = Wire::open(shared_server());
+    async fn a_notification_or_a_response_changes_nothing() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        wire.notify("subscriptions/listen", listening_to_tools())
+            .await;
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "srv-whatever",
+            "result": { "action": "accept", "content": { "confirm": true } },
+        }))
+        .await;
         wire.notify("notifications/initialized", json!({})).await;
         wire.notify("notifications/roots/list_changed", json!({}))
             .await;
@@ -1730,9 +2129,106 @@ mod tests {
         )
         .await;
         assert_eq!(wire.next_if_any().await, None);
+        assert!(server.subscriptions.is_empty());
 
         let reply = wire.request("tools/list", with_envelope(json!({}))).await;
         assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// A subscription is named by the id of its request, a number or a
+    /// string, never by a counter of the server's: two of them open on one
+    /// connection each get their notifications under their own id. And the
+    /// acknowledgement says what will be delivered, not what was asked: a
+    /// resource of a scheme this server has no reader for is left out of it,
+    /// so the client learns that nothing will ever arrive for it.
+    #[tokio::test]
+    async fn each_subscription_is_named_by_its_request_and_keeps_what_the_server_serves() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let asked = [
+            (
+                json!(41),
+                json!({
+                    "toolsListChanged": true,
+                    "resourceSubscriptions": ["history://recent", "ssh://prod/etc/passwd"],
+                }),
+            ),
+            (json!("second"), json!({ "toolsListChanged": true })),
+        ];
+        for (id, notifications) in &asked {
+            wire.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "subscriptions/listen",
+                "params": with_envelope(json!({ "notifications": notifications })),
+            }))
+            .await;
+            let acknowledged = wire.next().await;
+            assert_eq!(
+                acknowledged["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "{acknowledged}"
+            );
+            assert_eq!(
+                acknowledged["params"]["_meta"][keys::SUBSCRIPTION_ID],
+                *id,
+                "{acknowledged}"
+            );
+            if acknowledged["params"]["notifications"]
+                .get("resourceSubscriptions")
+                .is_some()
+            {
+                assert_eq!(
+                    acknowledged["params"]["notifications"]["resourceSubscriptions"],
+                    json!(["history://recent"]),
+                    "{acknowledged}"
+                );
+            }
+        }
+        assert_eq!(server.subscriptions.len(), 2);
+        assert_eq!(
+            server.subscriptions.subscribed_resource_uris(),
+            vec!["history://recent".to_owned()]
+        );
+
+        assert_eq!(
+            server
+                .subscriptions
+                .publish_topic(NotificationTopic::ToolsListChanged),
+            2
+        );
+        let mut named = vec![
+            wire.next().await["params"]["_meta"][keys::SUBSCRIPTION_ID].clone(),
+            wire.next().await["params"]["_meta"][keys::SUBSCRIPTION_ID].clone(),
+        ];
+        named.sort_by_key(Value::to_string);
+        assert_eq!(named, vec![json!("second"), json!(41)]);
+
+        // A notification type of a later revision is ignored, not refused.
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "later",
+            "method": "subscriptions/listen",
+            "params": with_envelope(json!({
+                "notifications": { "somethingFromTheFuture": true, "promptsListChanged": true },
+            })),
+        }))
+        .await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["params"]["notifications"],
+            json!({ "promptsListChanged": true }),
+            "{acknowledged}"
+        );
+        assert_eq!(server.subscriptions.len(), 3);
+
+        // A listen that does not say what it listens to is malformed, and
+        // opens nothing.
+        let reply = wire
+            .request("subscriptions/listen", with_envelope(json!({})))
+            .await;
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert_eq!(server.subscriptions.len(), 3);
     }
 
     /// With every slot of the concurrency bound taken (the normal busy

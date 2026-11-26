@@ -4,12 +4,12 @@
 // the same daemon.
 //
 // These are unit-level integration tests in the same shape as
-// `tests/cross_session_cancel.rs` (`FIND-038`) and
-// `tests/multisession_isolation.rs` (Vuln 8/9): each test allocates
-// two independent per-session storage handles via the dedicated test
-// helpers on `McpServer` and proves they are isolated. End-to-end
-// two-session driving over a real transport is intentionally out of
-// scope — the load-bearing property is the data-structure isolation.
+// `tests/multisession_isolation.rs`: each test allocates two independent
+// per-session storage handles via the dedicated test helpers on
+// `McpServer` and proves they are isolated. What a connection isolates on
+// the wire (a cancellation, `FIND-038`) is tested in
+// `src/mcp/server/sdk.rs`; here the load-bearing property is the
+// data-structure isolation.
 //
 // Pattern: allocate two per-session storage cells via the
 // `allocate_session_*_for_test` helpers, write to A, read from B,
@@ -23,7 +23,7 @@ use bridge_mcp::mcp::session_context::SessionContext;
 
 use bridge_mcp::config::Config;
 use bridge_mcp::mcp::McpServer;
-use bridge_mcp::mcp::protocol::WriterMessage;
+use bridge_mcp::mcp::protocol::JsonRpcNotification;
 use serde_json::json;
 use tokio::sync::{RwLock, mpsc};
 
@@ -76,42 +76,34 @@ async fn runtime_max_output_chars_isolated_per_session() {
 /// connected most recently; background workers firing through the
 /// global slot routed messages to the wrong client.
 ///
-/// The fix gives each session its own `Sender` (the writer channel
-/// returned by `serve_session`'s `mpsc::channel`) and propagates it
-/// through `handle_request_with_cancel`. This test exercises the
-/// per-session channel pattern: client A's tx receives only client A's
-/// notifications.
+/// The fix gives each request its own `Sender` (the channel the SDK
+/// binding opens for it, `BridgeHandler::session`) and hands it to the
+/// handler that serves the request. This test exercises the per-channel
+/// pattern: client A's tx receives only client A's notifications.
 #[tokio::test]
 async fn notification_tx_does_not_cross_sessions() {
     let config = test_config();
     let (server, _audit_task) = McpServer::new(config);
     let _server = Arc::new(server);
 
-    // Allocate the per-session channels exactly the way `serve_session`
-    // does — one (tx, rx) per session.
-    let (tx_a, mut rx_a) = mpsc::channel::<WriterMessage>(8);
-    let (tx_b, mut rx_b) = mpsc::channel::<WriterMessage>(8);
+    // One (tx, rx) per client, as the SDK binding allocates them.
+    let (tx_a, mut rx_a) = mpsc::channel::<JsonRpcNotification>(8);
+    let (tx_b, mut rx_b) = mpsc::channel::<JsonRpcNotification>(8);
 
     // Send a sentinel notification to A only.
-    tx_a.send(WriterMessage::Notification(
-        bridge_mcp::mcp::protocol::JsonRpcNotification {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/test".to_string(),
-            params: Some(serde_json::json!({"who": "A"})),
-        },
-    ))
+    tx_a.send(bridge_mcp::mcp::protocol::JsonRpcNotification {
+        jsonrpc: "2.0".to_string(),
+        method: "notifications/test".to_string(),
+        params: Some(serde_json::json!({"who": "A"})),
+    })
     .await
     .expect("send to A");
 
     // A's channel observes the message; B's does not.
     let msg_a = rx_a.try_recv().expect("A receives its own notification");
-    match msg_a {
-        WriterMessage::Notification(n) => {
-            assert_eq!(n.method, "notifications/test");
-            assert_eq!(n.params.unwrap()["who"], "A");
-        }
-        WriterMessage::Response(_) => panic!("expected Notification on A"),
-    }
+    let n = msg_a;
+    assert_eq!(n.method, "notifications/test");
+    assert_eq!(n.params.unwrap()["who"], "A");
 
     // CRITICAL: nothing should be on B's channel — the per-session
     // fanout must NOT cross-deliver to a different session.
@@ -124,22 +116,16 @@ async fn notification_tx_does_not_cross_sessions() {
     drop(tx_a);
     assert!(rx_a.try_recv().is_err()); // channel closed/empty
     // B remains usable.
-    tx_b.send(WriterMessage::Notification(
-        bridge_mcp::mcp::protocol::JsonRpcNotification {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/test".to_string(),
-            params: Some(serde_json::json!({"who": "B"})),
-        },
-    ))
+    tx_b.send(bridge_mcp::mcp::protocol::JsonRpcNotification {
+        jsonrpc: "2.0".to_string(),
+        method: "notifications/test".to_string(),
+        params: Some(serde_json::json!({"who": "B"})),
+    })
     .await
     .expect("send to B");
     let msg_b = rx_b.try_recv().expect("B still works");
-    match msg_b {
-        WriterMessage::Notification(n) => {
-            assert_eq!(n.params.unwrap()["who"], "B");
-        }
-        WriterMessage::Response(_) => panic!("expected Notification on B"),
-    }
+    let n = msg_b;
+    assert_eq!(n.params.unwrap()["who"], "B");
 }
 
 /// `FIND-036`'s 2026-07-28 replacement. The per-URI `resources/subscribe`
@@ -158,8 +144,8 @@ async fn subscriptions_are_removed_per_session_channel() {
     use bridge_mcp::mcp::subscriptions::{SubscriptionFilter, SubscriptionRegistry};
 
     let registry = SubscriptionRegistry::new();
-    let (tx_a, _rx_a) = mpsc::channel::<WriterMessage>(8);
-    let (tx_b, _rx_b) = mpsc::channel::<WriterMessage>(8);
+    let (tx_a, _rx_a) = mpsc::channel::<JsonRpcNotification>(8);
+    let (tx_b, _rx_b) = mpsc::channel::<JsonRpcNotification>(8);
 
     let watching_history = SubscriptionFilter {
         resource_subscriptions: vec!["history://recent".to_string()],

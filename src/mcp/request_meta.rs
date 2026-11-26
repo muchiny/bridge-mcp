@@ -9,10 +9,11 @@
 //! object, a key with the wrong JSON type, or a `clientInfo` missing its
 //! `version` all yield `None` for the affected field and never an error.
 //!
-//! Total parsing is not permissive dispatch. The two required keys are
-//! enforced by [`missing_required_envelope_field`], which refuses `-32602`
-//! before a handler runs; and a capability that parses to `None` answers
-//! `false` — see `SessionContext::supports_*`, which is fail-closed.
+//! Total parsing is not permissive dispatch. A request missing one of the two
+//! required keys is refused `-32602` before a handler runs: by the SDK's
+//! Streamable HTTP transport, and on a byte stream by the SDK binding
+//! (`server::sdk`). And a capability that parses to `None` answers `false` —
+//! see `SessionContext::supports_*`, which is fail-closed.
 //!
 //! An earlier version of this paragraph said an all-`None` `RequestMeta` was
 //! "exactly the signal the capability lookup needs in order to fall back to
@@ -45,126 +46,6 @@ pub mod keys {
     pub const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
     /// W3C Trace Context. Deliberately UNPREFIXED — a bare `traceparent`.
     pub const TRACEPARENT: &str = "traceparent";
-}
-
-/// Methods exempt from the mandatory `_meta` envelope fields.
-///
-/// One entry, `initialize`, and the reason is what the client does with the
-/// ANSWER rather than which key is missing.
-///
-/// `initialize` is the Legacy handshake, and a Legacy client has no `_meta`
-/// by construction: it predates the envelope. Versioning says a
-/// modern-only server *"**SHOULD** name the protocol versions it supports in
-/// any error it returns to an `initialize` request, on any transport: legacy
-/// clients have no fall-forward mechanism, and this message may be the only
-/// diagnostic they can surface to users."* A `-32602` names no version. Gating
-/// `initialize` here would shadow the arm that answers it for EVERY Legacy
-/// client — which is every client that arm exists for — and replace the one
-/// actionable message they can see with "your params are invalid".
-///
-/// `server/discover` is NOT exempt; it was in 8.0.0 and earlier. The per-request
-/// protocol fields table marks `protocolVersion` and `clientCapabilities`
-/// `Required: Yes` on every request and carves out no method: *"A request
-/// missing any required field is malformed; the server **MUST** reject it with
-/// JSON-RPC error code `-32602` (Invalid params). On HTTP, the response status
-/// **MUST** be `400 Bad Request`."* The official conformance suite checks that
-/// rule ON `server/discover` (`sep-2575-request-meta-invalid-*`).
-///
-/// The exemption rested on the client-side probe: a dual-era client reads any
-/// error other than a modern protocol error as "Legacy server", so a `-32602`
-/// on discover would misclassify this server. That holds only for a client
-/// that sends discover WITHOUT its envelope, and such a client is already
-/// malformed: the spec's own discover example carries all three keys, and a
-/// conforming probe never meets this refusal. The exemption protected clients
-/// the spec does not describe, at the price of a MUST.
-///
-/// A DECLARED revision this server does not speak is a different question
-/// with a different list: see [`VERSION_SUPPORT_EXEMPT_METHODS`].
-pub const ENVELOPE_EXEMPT_METHODS: &[&str] = &["initialize"];
-
-/// Methods answered even when their envelope DECLARES a revision this server
-/// does not speak.
-///
-/// `server/discover` must answer a discovery result to such a client, because
-/// that result is where the client reads `supportedVersions` and picks one —
-/// the probe says *"if the server returns a discovery result, it is modern and
-/// the client should select a mutually supported version"*. Refusing it would
-/// deny the client the very list it needs to recover. The envelope must still
-/// be PRESENT ([`ENVELOPE_EXEMPT_METHODS`]); only the value of
-/// `protocolVersion` goes unchecked here.
-///
-/// `initialize` is listed for a different reason: so that its own arm answers
-/// it whatever its envelope declares. The check runs BEFORE the dispatch, and
-/// without this entry an `initialize` carrying a `_meta` that names another
-/// revision would get `-32022` on stdio and the daemon socket, instead of the
-/// `-32601` that says the method is gone. (Over HTTP, header validation has
-/// already refused a request whose declared revision is not served.)
-pub const VERSION_SUPPORT_EXEMPT_METHODS: &[&str] = &["server/discover", "initialize"];
-
-/// The one wording both transports use when the envelope is missing.
-///
-/// Shared so the stdio `-32602` body and the HTTP `400` body cannot drift
-/// into describing the same refusal two different ways.
-pub const MISSING_CLIENT_CAPABILITIES_MSG: &str = concat!(
-    "missing `_meta[\"io.modelcontextprotocol/clientCapabilities\"]`: MCP 2026-07-28 ",
-    "requires it on every client-to-server request. Send `{}` to declare no ",
-    "capabilities; omitting the key entirely is a malformed request."
-);
-
-/// The one wording both transports use when `protocolVersion` is missing.
-pub const MISSING_PROTOCOL_VERSION_MSG: &str = concat!(
-    "missing `_meta[\"io.modelcontextprotocol/protocolVersion\"]`: MCP 2026-07-28 ",
-    "requires it on every client-to-server request. Declare the revision this ",
-    "request speaks; Modern MCP deleted the connection-scoped handshake, so there ",
-    "is no earlier negotiation for the server to fall back on."
-);
-
-/// Which required `_meta` field this REQUEST is missing, if any.
-///
-/// ONE definition, called from both the dispatch chokepoint (which turns it
-/// into a `-32602` body) and the HTTP transport (which turns it into a `400`
-/// status). Two copies of this rule would drift, and the drift would be
-/// invisible: each transport's tests only exercise its own copy.
-///
-/// `has_id` is what separates a Request from a Notification. A Notification
-/// is exempt for a reason stronger than the spec's wording ("every
-/// client-to-server *request*"): JSON-RPC 2.0 §4.1 forbids answering one at
-/// all, so there is no id a `-32602` could be addressed to. Gating
-/// notifications would mean either inventing a response for a message that
-/// must not receive one, or refusing silently — and a silent refusal is
-/// indistinguishable from delivery.
-///
-/// An EMPTY `{}` passes. It is an authoritative declaration of no
-/// capabilities, not an omission; `empty_capabilities_object_is_declared_
-/// false_not_absent` pins that distinction on the parser side.
-///
-/// Returns the message naming the first missing field, or `None` when the
-/// envelope is complete enough to dispatch. Exactly two keys are marked
-/// `Required: Yes` in the per-request protocol fields table —
-/// `protocolVersion` and `clientCapabilities` — and `clientInfo` and `logLevel`
-/// are explicitly `No`, so this checks two things and not four.
-///
-/// `protocolVersion` is reported first. When both are absent the client is
-/// sending no envelope at all, and naming the version is what tells it which
-/// era it got wrong; "add `clientCapabilities`" invites it to add one key and
-/// be refused again for the other.
-#[must_use]
-pub fn missing_required_envelope_field(
-    method: &str,
-    has_id: bool,
-    params: Option<&Value>,
-) -> Option<&'static str> {
-    if !has_id || ENVELOPE_EXEMPT_METHODS.contains(&method) {
-        return None;
-    }
-    let meta = RequestMeta::from_params(params);
-    if meta.protocol_version.is_none() {
-        return Some(MISSING_PROTOCOL_VERSION_MSG);
-    }
-    if meta.client_capabilities.is_none() {
-        return Some(MISSING_CLIENT_CAPABILITIES_MSG);
-    }
-    None
 }
 
 /// The parsed per-request `_meta` envelope.

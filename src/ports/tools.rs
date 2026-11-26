@@ -154,20 +154,18 @@ pub struct ToolContext {
     /// `None` disables cancellation — the default for test contexts and any
     /// handler invoked outside an MCP request lifecycle.
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
-    /// Per-session writer channel for server-initiated JSON-RPC messages
-    /// (progress, elicitation, sampling, logging notifications).
-    ///
-    /// Tool handlers that need to initiate a server → client interaction
-    /// ([`crate::mcp::protocol::WriterMessage::Notification`] for a progress
-    /// update) send on this channel. It is `None` in
-    /// test contexts and for handlers invoked outside a live MCP session.
+    /// Channel of the notifications this call sends its client (progress,
+    /// logs). It carries nothing but notifications: what a tool needs FROM
+    /// its client (a confirmation, a summary) is returned in the result of
+    /// the call, never sent. It is `None` in test contexts and for handlers
+    /// invoked outside a live MCP request.
     ///
     /// This replaces the legacy `McpServer::notification_tx` global slot
     /// with a per-session sender so that multi-session transports (the
     /// daemon Unix socket) route notifications back to the originating
     /// connection instead of racing against a shared last-writer-wins
     /// slot.
-    pub notification_tx: Option<mpsc::Sender<crate::mcp::protocol::WriterMessage>>,
+    pub notification_tx: Option<mpsc::Sender<crate::mcp::protocol::JsonRpcNotification>>,
     /// Client-provided progress token for `notifications/progress`.
     ///
     /// Present when the MCP client passed a `_meta.progressToken` on the
@@ -916,18 +914,12 @@ mod tests {
             .info("ssh_runbook", "step 1/3 complete");
 
         let msg = rx.try_recv().expect("notification on channel");
-        match msg {
-            crate::mcp::protocol::WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/message");
-                let params = n.params.unwrap();
-                assert_eq!(params["level"], "info");
-                assert_eq!(params["logger"], "ssh_runbook");
-                assert_eq!(params["data"], "step 1/3 complete");
-            }
-            crate::mcp::protocol::WriterMessage::Response(_) => {
-                panic!("expected Notification")
-            }
-        }
+        let n = msg;
+        assert_eq!(n.method, "notifications/message");
+        let params = n.params.unwrap();
+        assert_eq!(params["level"], "info");
+        assert_eq!(params["logger"], "ssh_runbook");
+        assert_eq!(params["data"], "step 1/3 complete");
     }
 
     #[test]
@@ -949,24 +941,16 @@ mod tests {
         reporter.report(2, Some("done"));
 
         // Two notifications must land on the channel.
-        let m1 = rx.try_recv().expect("first notification");
-        let m2 = rx.try_recv().expect("second notification");
-        match (m1, m2) {
-            (
-                crate::mcp::protocol::WriterMessage::Notification(n1),
-                crate::mcp::protocol::WriterMessage::Notification(n2),
-            ) => {
-                assert_eq!(n1.method, "notifications/progress");
-                assert_eq!(n2.method, "notifications/progress");
-                let p1 = n1.params.unwrap();
-                let p2 = n2.params.unwrap();
-                assert_eq!(p1["progressToken"], "tok-99");
-                assert_eq!(p1["progress"], 1);
-                assert_eq!(p1["total"], 2);
-                assert_eq!(p2["progress"], 2);
-            }
-            _ => panic!("expected two progress notifications"),
-        }
+        let n1 = rx.try_recv().expect("first notification");
+        let n2 = rx.try_recv().expect("second notification");
+        assert_eq!(n1.method, "notifications/progress");
+        assert_eq!(n2.method, "notifications/progress");
+        let p1 = n1.params.unwrap();
+        let p2 = n2.params.unwrap();
+        assert_eq!(p1["progressToken"], "tok-99");
+        assert_eq!(p1["progress"], 1);
+        assert_eq!(p1["total"], 2);
+        assert_eq!(p2["progress"], 2);
     }
 
     #[test]

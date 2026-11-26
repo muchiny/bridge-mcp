@@ -1,99 +1,10 @@
-//! Integration tests for MCP protocol types and parsing
+//! Integration tests for the protocol types of the application handlers.
 //!
-//! These tests verify that the protocol types serialize/deserialize correctly
-//! and that the response builders produce valid JSON-RPC responses.
+//! Requests are read by the SDK; these tests cover what the handlers build:
+//! responses, errors and tool results.
 
-use bridge_mcp::mcp::protocol::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, ToolCallResult, ToolContent,
-};
+use bridge_mcp::mcp::protocol::{JsonRpcError, JsonRpcResponse, ToolCallResult, ToolContent};
 use serde_json::{Value, json};
-
-// =============================================================================
-// Request Parsing Tests
-// =============================================================================
-
-mod request_parsing {
-    use super::*;
-
-    #[test]
-    fn test_parse_valid_request() {
-        let json_str = r#"{
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "ssh_exec", "arguments": {"host": "server1"}}
-        }"#;
-
-        let request: JsonRpcRequest = serde_json::from_str(json_str).unwrap();
-
-        assert_eq!(request.jsonrpc, "2.0");
-        assert_eq!(request.id, Some(json!(1)));
-        assert_eq!(request.method, "tools/call");
-        assert!(request.params.is_some());
-    }
-
-    #[test]
-    fn test_parse_request_without_params() {
-        let json_str = r#"{
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list"
-        }"#;
-
-        let request: JsonRpcRequest = serde_json::from_str(json_str).unwrap();
-
-        assert_eq!(request.method, "tools/list");
-        assert!(request.params.is_none());
-    }
-
-    #[test]
-    fn test_parse_notification_without_id() {
-        let json_str = r#"{
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": 5}
-        }"#;
-
-        let request: JsonRpcRequest = serde_json::from_str(json_str).unwrap();
-
-        assert!(request.id.is_none());
-        assert_eq!(request.method, "notifications/cancelled");
-    }
-
-    #[test]
-    fn test_parse_request_with_string_id() {
-        let json_str = r#"{
-            "jsonrpc": "2.0",
-            "id": "request-uuid-123",
-            "method": "ping"
-        }"#;
-
-        let request: JsonRpcRequest = serde_json::from_str(json_str).unwrap();
-
-        assert_eq!(request.id, Some(json!("request-uuid-123")));
-    }
-
-    #[test]
-    fn test_parse_invalid_json_fails() {
-        let json_str = r"{ invalid json }";
-
-        let result = serde_json::from_str::<JsonRpcRequest>(json_str);
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_missing_method_fails() {
-        let json_str = r#"{
-            "jsonrpc": "2.0",
-            "id": 1
-        }"#;
-
-        let result = serde_json::from_str::<JsonRpcRequest>(json_str);
-
-        assert!(result.is_err());
-    }
-}
 
 // =============================================================================
 // Response Builder Tests
@@ -114,7 +25,7 @@ mod response_builders {
 
     #[test]
     fn test_error_response_structure() {
-        let error = JsonRpcError::method_not_found("unknown/method");
+        let error = JsonRpcError::invalid_params("unknown tool");
         let response = JsonRpcResponse::error(Some(json!(1)), error);
 
         assert_eq!(response.jsonrpc, "2.0");
@@ -160,33 +71,7 @@ mod response_builders {
 mod error_codes {
     use super::*;
 
-    const PARSE_ERROR: i32 = -32700;
-    const INVALID_REQUEST: i32 = -32600;
-    const METHOD_NOT_FOUND: i32 = -32601;
     const INVALID_PARAMS: i32 = -32602;
-
-    #[test]
-    fn test_parse_error_has_correct_code() {
-        let error = JsonRpcError::parse_error("Invalid JSON");
-
-        assert_eq!(error.code, PARSE_ERROR);
-        assert!(error.message.contains("Invalid JSON"));
-    }
-
-    #[test]
-    fn test_invalid_request_has_correct_code() {
-        let error = JsonRpcError::invalid_request("Missing jsonrpc field");
-
-        assert_eq!(error.code, INVALID_REQUEST);
-    }
-
-    #[test]
-    fn test_method_not_found_has_correct_code() {
-        let error = JsonRpcError::method_not_found("tools/unknown");
-
-        assert_eq!(error.code, METHOD_NOT_FOUND);
-        assert!(error.message.contains("tools/unknown"));
-    }
 
     #[test]
     fn test_invalid_params_has_correct_code() {

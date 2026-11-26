@@ -6,14 +6,14 @@
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::protocol::{JsonRpcNotification, WriterMessage};
+use super::protocol::JsonRpcNotification;
 
 /// Reports progress to the MCP client via `notifications/progress`.
 ///
 /// Fire-and-forget: if the channel is full or closed, notifications are silently dropped.
 pub struct ProgressReporter {
     token: Value,
-    tx: mpsc::Sender<WriterMessage>,
+    tx: mpsc::Sender<JsonRpcNotification>,
     total: Option<u64>,
 }
 
@@ -24,7 +24,7 @@ impl ProgressReporter {
     /// - `tx`: writer channel clone for sending notifications
     /// - `total`: optional total number of steps (enables percentage display)
     #[must_use]
-    pub fn new(token: Value, tx: mpsc::Sender<WriterMessage>, total: Option<u64>) -> Self {
+    pub fn new(token: Value, tx: mpsc::Sender<JsonRpcNotification>, total: Option<u64>) -> Self {
         Self { token, tx, total }
     }
 
@@ -35,7 +35,7 @@ impl ProgressReporter {
     pub fn report(&self, progress: u64, message: Option<&str>) {
         let notification =
             JsonRpcNotification::progress(&self.token, progress, self.total, message);
-        let _ = self.tx.try_send(WriterMessage::Notification(notification));
+        let _ = self.tx.try_send(notification);
     }
 }
 
@@ -51,17 +51,13 @@ mod tests {
         reporter.report(1, Some("Connecting..."));
 
         let msg = rx.try_recv().unwrap();
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/progress");
-                let params = n.params.unwrap();
-                assert_eq!(params["progressToken"], "tok-1");
-                assert_eq!(params["progress"], 1);
-                assert_eq!(params["total"], 3);
-                assert_eq!(params["message"], "Connecting...");
-            }
-            WriterMessage::Response(_) => panic!("Expected notification"),
-        }
+        let n = msg;
+        assert_eq!(n.method, "notifications/progress");
+        let params = n.params.unwrap();
+        assert_eq!(params["progressToken"], "tok-1");
+        assert_eq!(params["progress"], 1);
+        assert_eq!(params["total"], 3);
+        assert_eq!(params["message"], "Connecting...");
     }
 
     #[test]
@@ -72,15 +68,11 @@ mod tests {
         reporter.report(5, None);
 
         let msg = rx.try_recv().unwrap();
-        match msg {
-            WriterMessage::Notification(n) => {
-                let params = n.params.unwrap();
-                assert_eq!(params["progress"], 5);
-                assert!(params.get("total").is_none() || params["total"].is_null());
-                assert!(params.get("message").is_none() || params["message"].is_null());
-            }
-            WriterMessage::Response(_) => panic!("Expected notification"),
-        }
+        let n = msg;
+        let params = n.params.unwrap();
+        assert_eq!(params["progress"], 5);
+        assert!(params.get("total").is_none() || params["total"].is_null());
+        assert!(params.get("message").is_none() || params["message"].is_null());
     }
 
     #[test]
@@ -100,12 +92,8 @@ mod tests {
         reporter.report(7, Some("Almost done"));
 
         let msg = rx.try_recv().unwrap();
-        match msg {
-            WriterMessage::Notification(n) => {
-                let params = n.params.unwrap();
-                assert_eq!(params["progressToken"], 42);
-            }
-            WriterMessage::Response(_) => panic!("Expected notification"),
-        }
+        let n = msg;
+        let params = n.params.unwrap();
+        assert_eq!(params["progressToken"], 42);
     }
 }

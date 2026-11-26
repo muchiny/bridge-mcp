@@ -1,73 +1,55 @@
-//! Per-session bundled state.
+//! What one request brings to the handler that serves it.
 //!
-//! Audit 2026-05-09 (FIND-033/034/036/037) moved four fields off the
-//! shared `McpServer` and into per-session storage allocated in
-//! `serve_session()`. Together with the prior fixes from Vuln 8 and
-//! FIND-038, that adds up to several Arc/handle parameters threaded
-//! through `route_incoming_message → handle_request_with_cancel →
-//! handle_tools_call → create_tool_context`. To avoid the parameter
-//! explosion (and per the FIND-038 quality review's standing
-//! recommendation), this module bundles them into a single
-//! [`SessionContext`].
+//! A [`SessionContext`] is built for each request by the SDK binding
+//! (`server::sdk`), from the request itself and from the connection it
+//! arrived on: the `_meta` envelope of the request, the channel its
+//! notifications go back through, and the output limit set on its
+//! connection. `handle_tools_call` hands it to `create_tool_context`.
 //!
-//! Lifetime: a fresh [`SessionContext`] is allocated at the top of
-//! `McpServer::serve_session()` and shared by clone (cheap — every
-//! field is `Arc`-wrapped) into spawned per-request tasks. Each session
-//! owns an independent bundle, so cross-session leakage is impossible
-//! by construction.
+//! Nothing a request declares outlives it. Capabilities are declared per
+//! REQUEST, in `_meta`, and each request gets a bundle of its own: a
+//! declaration cannot reach another connection, nor a sibling request of the
+//! same connection. (Until 3.0.0 a per-session `SessionCapabilities`, written
+//! by the `initialize` handshake, lived here; audit 2026-05-09, Vuln 9, was
+//! about one session's flags granting rights to another.)
 //!
-//! Vuln 9 — one session's capability flags granting rights to another —
-//! used to be answered by a per-session `SessionCapabilities` here. 3.0.0
-//! deleted it: capabilities are declared per REQUEST, in `_meta`, and
-//! [`SessionContext::with_request_meta`] gives each request its own envelope
-//! without touching the session. The guarantee is now tighter than Vuln 9 asked
-//! for, because the unit of isolation shrank from the session to the
-//! request — a sibling request of the SAME session cannot inherit one
-//! either.
+//! What a connection does share between its requests is
+//! `runtime_max_output`, a setting a tool changes on purpose
+//! (`ssh_config_set`).
 
 use std::sync::Arc;
 
 use tokio::sync::{RwLock, mpsc};
 
-use super::protocol::WriterMessage;
+use super::protocol::JsonRpcNotification;
 use super::request_meta::RequestMeta;
 
-/// All per-session state bundled into one cloneable handle.
-///
-/// Every field is an `Arc`/handle so `Clone` is cheap. Spawned per-request
-/// tasks clone the whole bundle to avoid threading 7+ individual
-/// parameters through the dispatch chain.
+/// The bundle of one request. Every field is a handle, so `Clone` is cheap.
 #[derive(Clone)]
 pub struct SessionContext {
-    /// Per-session active-requests map for MCP cancellation (FIND-038).
-    pub active_requests: super::server::ActiveRequests,
-    /// Per-session writer channel for server-initiated messages
-    /// (notifications, requests). FIND-034.
-    pub notification_tx: mpsc::Sender<WriterMessage>,
-    /// Per-session runtime override for `max_output_chars`. Resolved from
-    /// the per-request `clientInfo` envelope against this client's
-    /// `client_overrides` profile, and read by `create_tool_context`.
-    /// FIND-033. (It was written by `handle_initialize` until 3.0.0 reduced
-    /// that arm to a bare -32022.)
+    /// Where the notifications of this request go (progress, the logs it
+    /// asked for, the status of a task it started): a channel of its own,
+    /// forwarded to the client that made the request and to no other
+    /// (FIND-034, audit 2026-05-09).
+    pub notification_tx: mpsc::Sender<JsonRpcNotification>,
+    /// Runtime override for `max_output_chars`, shared by the requests of
+    /// one connection and read by `create_tool_context` (FIND-033).
     pub runtime_max_output: Arc<RwLock<Option<usize>>>,
-    /// The `_meta` envelope of the ONE request currently being handled
-    /// (MCP 2026-07-28). `None` on the session-level bundle and on every
-    /// request from a Legacy client.
+    /// The `_meta` envelope of this request (MCP 2026-07-28). `None` on a
+    /// bundle built without one, which declares nothing.
     ///
-    /// This field is deliberately NOT `Arc`-shared with the session:
-    /// [`Self::with_request_meta`] clones the bundle and replaces only this
-    /// slot, so a per-request envelope can never leak into the session or
-    /// into a concurrently running sibling request.
+    /// Deliberately NOT shared: [`Self::with_request_meta`] clones the bundle
+    /// and replaces only this slot, so an envelope can never reach the bundle
+    /// it was derived from or a sibling derived from the same one.
     pub request_meta: Option<Arc<RequestMeta>>,
 }
 
 impl SessionContext {
-    /// Allocate a fresh per-session bundle, given the writer channel
-    /// returned by `serve_session()`'s `mpsc::channel`.
+    /// A bundle with no envelope and an output limit of its own, whose
+    /// notifications go to `notification_tx`.
     #[must_use]
-    pub fn new(notification_tx: mpsc::Sender<WriterMessage>) -> Self {
+    pub fn new(notification_tx: mpsc::Sender<JsonRpcNotification>) -> Self {
         Self {
-            active_requests: super::server::ActiveRequests::new(),
             notification_tx,
             runtime_max_output: Arc::new(RwLock::new(None)),
             request_meta: None,
@@ -76,9 +58,8 @@ impl SessionContext {
 
     /// Clone this bundle and attach ONE request's `_meta` envelope.
     ///
-    /// Called once per incoming request at the dispatch chokepoint. Every
-    /// other field is `Arc`-shared with the original, so the clone is cheap
-    /// and session state stays common; only `request_meta` diverges.
+    /// Every other field is shared with the original; only `request_meta`
+    /// diverges.
     #[must_use]
     pub fn with_request_meta(&self, meta: RequestMeta) -> Self {
         let mut scoped = self.clone();
@@ -94,13 +75,12 @@ impl SessionContext {
     /// gone — the handshake in 3.0.0, and the flags with this accessor's
     /// fallback arm.
     ///
-    /// `None` — the request declared no capabilities at all — now answers
-    /// `false`, and the fail-closed direction is deliberate. C3 refuses such
-    /// a request at the dispatch chokepoint, so on the ordinary path this
-    /// arm is unreachable; what still reaches it is the one EXEMPT method,
-    /// `initialize`, which has no envelope by construction. Answering `true`
-    /// there would hand a capability to a client that never claimed one, on
-    /// precisely the method that crosses the era boundary.
+    /// `None` — the request declared no capabilities at all — answers
+    /// `false`, and the fail-closed direction is deliberate. A request
+    /// without its envelope is refused before any handler runs, so on the
+    /// ordinary path this arm is unreachable; it is what a bundle built
+    /// without an envelope gets, and answering `true` there would hand a
+    /// capability to a caller that never claimed one.
     ///
     /// An explicit `{}` is a different case and always was: it is an
     /// authoritative declaration of no capabilities, `Some(false)`, not an
@@ -157,8 +137,8 @@ impl SessionContext {
 mod tests {
     use super::*;
 
-    fn dummy_writer_tx() -> mpsc::Sender<WriterMessage> {
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+    fn dummy_writer_tx() -> mpsc::Sender<JsonRpcNotification> {
+        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         tx
     }
 
@@ -223,9 +203,9 @@ mod tests {
     /// flags. There is no handshake and no flags; an absent envelope now
     /// grants nothing.
     ///
-    /// Not a formality. C3 refuses capability-less requests at dispatch, but
-    /// it EXEMPTS `initialize`, which reaches this accessor with no envelope.
-    /// This is the test that says what it gets.
+    /// Not a formality. A request without its envelope is refused before any
+    /// handler runs, but a bundle can be built without one. This is the test
+    /// that says what it gets.
     #[test]
     fn an_absent_envelope_grants_nothing() {
         let base = SessionContext::new(dummy_writer_tx());
