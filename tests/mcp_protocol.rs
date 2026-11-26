@@ -1,86 +1,10 @@
 //! Integration tests for the protocol types of the application handlers.
 //!
-//! Requests are read by the SDK; these tests cover what the handlers build:
-//! responses, errors and tool results.
+//! Requests are read by the SDK, and it writes the envelope of an answer;
+//! these tests cover what the handlers build: tool results.
 
-use bridge_mcp::mcp::protocol::{JsonRpcError, JsonRpcResponse, ToolCallResult, ToolContent};
-use serde_json::{Value, json};
-
-// =============================================================================
-// Response Builder Tests
-// =============================================================================
-
-mod response_builders {
-    use super::*;
-
-    #[test]
-    fn test_success_response_structure() {
-        let response = JsonRpcResponse::success(Some(json!(1)), json!({"data": "value"}));
-
-        assert_eq!(response.jsonrpc, "2.0");
-        assert_eq!(response.id, Some(json!(1)));
-        assert!(response.result.is_some());
-        assert!(response.error.is_none());
-    }
-
-    #[test]
-    fn test_error_response_structure() {
-        let error = JsonRpcError::invalid_params("unknown tool");
-        let response = JsonRpcResponse::error(Some(json!(1)), error);
-
-        assert_eq!(response.jsonrpc, "2.0");
-        assert_eq!(response.id, Some(json!(1)));
-        assert!(response.result.is_none());
-        assert!(response.error.is_some());
-    }
-
-    #[test]
-    fn test_success_response_serializes_correctly() {
-        let response = JsonRpcResponse::success(Some(json!(42)), json!({"status": "ok"}));
-        let serialized = serde_json::to_value(&response).unwrap();
-
-        assert_eq!(serialized["jsonrpc"], "2.0");
-        assert_eq!(serialized["id"], 42);
-        assert_eq!(serialized["result"]["status"], "ok");
-        assert!(serialized.get("error").is_none());
-    }
-
-    #[test]
-    fn test_error_response_serializes_correctly() {
-        let error = JsonRpcError::invalid_params("Missing host parameter");
-        let response = JsonRpcResponse::error(Some(json!(1)), error);
-        let serialized = serde_json::to_value(&response).unwrap();
-
-        assert_eq!(serialized["jsonrpc"], "2.0");
-        assert_eq!(serialized["id"], 1);
-        assert_eq!(serialized["error"]["code"], -32602);
-        assert!(
-            serialized["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("Missing host")
-        );
-        assert!(serialized.get("result").is_none());
-    }
-}
-
-// =============================================================================
-// Error Code Tests
-// =============================================================================
-
-mod error_codes {
-    use super::*;
-
-    const INVALID_PARAMS: i32 = -32602;
-
-    #[test]
-    fn test_invalid_params_has_correct_code() {
-        let error = JsonRpcError::invalid_params("host is required");
-
-        assert_eq!(error.code, INVALID_PARAMS);
-        assert!(error.message.contains("host is required"));
-    }
-}
+use bridge_mcp::mcp::protocol::{ToolCallResult, ToolContent};
+use serde_json::Value;
 
 // =============================================================================
 // Tool Call Result Tests
@@ -146,17 +70,6 @@ mod tool_call_results {
 
 mod roundtrip {
     use super::*;
-
-    #[test]
-    fn test_response_roundtrip() {
-        let original = JsonRpcResponse::success(Some(json!(123)), json!({"key": "value"}));
-        let serialized = serde_json::to_string(&original).unwrap();
-        let deserialized: Value = serde_json::from_str(&serialized).unwrap();
-
-        assert_eq!(deserialized["jsonrpc"], "2.0");
-        assert_eq!(deserialized["id"], 123);
-        assert_eq!(deserialized["result"]["key"], "value");
-    }
 
     #[test]
     fn test_tool_result_roundtrip() {

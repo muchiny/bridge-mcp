@@ -301,11 +301,12 @@ async fn origin_guard(
 }
 
 fn forbidden(message: &str) -> Response {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "error": { "code": -32600, "message": message },
-    });
-    (StatusCode::FORBIDDEN, Json(body)).into_response()
+    let error = rmcp::model::ErrorData::invalid_request(message.to_owned(), None);
+    (
+        StatusCode::FORBIDDEN,
+        Json(rmcp::model::JsonRpcError::new(None, error)),
+    )
+        .into_response()
 }
 
 /// Build the axum Router for the MCP HTTP transport.
@@ -746,8 +747,6 @@ struct MethodProbe<'a> {
     #[serde(borrow, default)]
     method: Option<Cow<'a, str>>,
     #[serde(default)]
-    id: Option<Value>,
-    #[serde(default)]
     params: Option<Value>,
 }
 
@@ -787,7 +786,8 @@ async fn refuse_initialize(
     if let Ok(probe) = serde_json::from_slice::<MethodProbe<'_>>(&bytes)
         && probe.method.as_deref() == Some("initialize")
     {
-        let refusal = McpServer::handle_initialize(probe.id, probe.params.as_ref());
+        let refusal = McpServer::handle_initialize(probe.params.as_ref());
+        let refusal = rmcp::model::JsonRpcError::new(id_of(&bytes), refusal);
         return (StatusCode::NOT_FOUND, Json(refusal)).into_response();
     }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
@@ -4335,6 +4335,77 @@ mod tests {
         assert_eq!(first["host"], crate::security::NO_HOST);
 
         hold.await.expect("the blocking hold must not panic");
+    }
+
+    /// An `initialize` whose id is none the protocol has (a request id is a
+    /// string or an integer) is refused like any other, and the refusal
+    /// names no id: the envelope is the SDK's, which writes the id of an
+    /// error only when there is one to answer. `"id": null` is not a member
+    /// of an MCP error response.
+    #[tokio::test]
+    async fn an_initialize_without_an_id_of_the_protocol_is_refused_without_one() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let params = serde_json::json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "legacy", "version": "1" },
+        });
+        let mut calls = vec![serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": params,
+        })];
+        for id in [
+            serde_json::json!(null),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!({ "n": 1 }),
+            serde_json::json!([7]),
+        ] {
+            calls.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": params,
+            }));
+        }
+
+        for call in calls {
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::from(call.to_string()))
+                        .expect("a request"),
+                )
+                .await
+                .expect("an answer");
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{call}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let json: Value = serde_json::from_slice(&body).expect("a JSON body");
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32601,
+                        "message": "Method not found: initialize was removed in MCP 2026-07-28, the only revision this server speaks; open with server/discover",
+                        "data": { "supported": ["2026-07-28"], "requested": "2025-11-25" },
+                    },
+                }),
+                "{call}"
+            );
+        }
     }
 
     /// The refusals this transport writes itself, in front of the SDK, as

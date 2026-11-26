@@ -491,13 +491,29 @@ mod otel {
 /// The log of this process, read back by a test.
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
-    use tracing::subscriber::DefaultGuard;
+    use tracing::Dispatch;
+    use tracing::subscriber::{DefaultGuard, NoSubscriber};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::Identity;
 
     use super::{Ceiling, stack};
+
+    /// A subscriber that logs nothing and lives as long as the test process.
+    ///
+    /// tracing decides a callsite the first time it is reached, by asking
+    /// every subscriber there is; while there is exactly one it asks, in its
+    /// place, the default of the thread that reached the callsite
+    /// (tracing-core 0.1.36, `callsite.rs`, `Rebuilder::JustOne`). The
+    /// subscriber of a test is the default of its own thread only. So while
+    /// it was the only one of the process, a callsite first reached by
+    /// another test, on another thread, was decided by no subscriber:
+    /// disabled, for this test too, until a subscriber was next created. With
+    /// this second one there are always several, and each callsite is put to
+    /// all of them.
+    static SECOND_SUBSCRIBER: LazyLock<Dispatch> =
+        LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
 
     /// A log written to memory.
     #[derive(Clone, Default)]
@@ -530,8 +546,11 @@ pub(crate) mod testing {
     ///
     /// The subscriber is [`stack`], the one of production. It is the default
     /// of the calling thread only: a test that reads what a task logs runs
-    /// that task on its own thread (`#[tokio::test]` does).
+    /// that task on its own thread (`#[tokio::test]` does). What other
+    /// threads reach meanwhile, with no subscriber of their own, takes
+    /// nothing from this log ([`SECOND_SUBSCRIBER`]).
     pub(crate) fn log_as(directives: &str, ceiling: Ceiling) -> (DefaultGuard, Captured) {
+        LazyLock::force(&SECOND_SUBSCRIBER);
         let captured = Captured::default();
         let sink = captured.clone();
         let subscriber = stack(
@@ -1220,5 +1239,28 @@ mod tests {
         {
             let _timer = SpanDurationGuard::start();
         }
+    }
+
+    /// The log a test reads holds what its own thread logs, whichever thread
+    /// reached the callsite first. A thread with no subscriber does here what
+    /// another test does when it runs beside this one in the same process:
+    /// it reaches the callsite before this thread does.
+    #[test]
+    fn what_another_thread_reached_first_is_still_logged_on_this_one() {
+        const SAID: &str = "REACHED-ON-TWO-THREADS-5c1d";
+
+        fn reach() {
+            tracing::info!("{SAID}");
+        }
+
+        let (logging, log) = testing::log_as("info", Ceiling::of(&[]));
+        std::thread::spawn(reach)
+            .join()
+            .expect("a thread that logs to no subscriber");
+        assert!(!log.text().contains(SAID), "another thread wrote this log");
+
+        reach();
+        drop(logging);
+        assert!(log.text().contains(SAID), "{}", log.text());
     }
 }

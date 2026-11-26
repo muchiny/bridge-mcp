@@ -266,6 +266,24 @@ impl TaskStore {
         Some(entry.info.clone())
     }
 
+    /// A task of `caller` and what it ended with, read together: a task
+    /// that is found is never one whose payload has gone meanwhile, as it can
+    /// when [`Self::get_task`] and [`Self::get_result`] are two readings and
+    /// the task expires between them. The payload is `None` for a task that
+    /// has not ended, and for one that was cancelled.
+    pub async fn get_task_and_result(
+        &self,
+        caller: &Principal,
+        task_id: &str,
+    ) -> Option<(TaskInfo, Option<Value>)> {
+        let tasks = self.tasks.read().await;
+        let entry = tasks
+            .get(task_id)
+            .filter(|entry| entry.is_visible_to(caller))?;
+
+        Some((entry.info.clone(), entry.result.clone()))
+    }
+
     /// Get the result of a terminal task of `caller` (non-blocking).
     pub async fn get_result(&self, caller: &Principal, task_id: &str) -> Option<Value> {
         let tasks = self.tasks.read().await;
@@ -654,6 +672,84 @@ mod tests {
 
         // Cancelled tasks have no result stored
         assert!(store.get_result(&owner(), &id).await.is_none());
+    }
+
+    // ============== A task and its payload, in one reading ==============
+
+    #[tokio::test]
+    async fn a_task_is_read_together_with_what_it_ended_with() {
+        let store = TaskStore::new(10, 60_000, 2_000);
+
+        let (working, _) = store.create_task(&owner()).await.unwrap();
+        let (info, payload) = store
+            .get_task_and_result(&owner(), &working)
+            .await
+            .expect("a task of its owner");
+        assert_eq!(info.task_id, working);
+        assert_eq!(info.status, TaskStatus::Working);
+        assert_eq!(payload, None);
+
+        let (completed, _) = store.create_task(&owner()).await.unwrap();
+        store
+            .complete_task(&completed, test_result())
+            .await
+            .unwrap();
+        let (info, payload) = store
+            .get_task_and_result(&owner(), &completed)
+            .await
+            .expect("a task of its owner");
+        assert_eq!(info.task_id, completed);
+        assert_eq!(info.status, TaskStatus::Completed);
+        assert_eq!(payload, Some(test_result()));
+
+        let (failed, _) = store.create_task(&owner()).await.unwrap();
+        store
+            .fail_task(&failed, "it failed", error_result())
+            .await
+            .unwrap();
+        let (info, payload) = store
+            .get_task_and_result(&owner(), &failed)
+            .await
+            .expect("a task of its owner");
+        assert_eq!(info.status, TaskStatus::Failed);
+        assert_eq!(payload, Some(error_result()));
+
+        let (cancelled, _) = store.create_task(&owner()).await.unwrap();
+        store.cancel_task(&owner(), &cancelled).await.unwrap();
+        let (info, payload) = store
+            .get_task_and_result(&owner(), &cancelled)
+            .await
+            .expect("a task of its owner");
+        assert_eq!(info.status, TaskStatus::Cancelled);
+        assert_eq!(payload, None);
+    }
+
+    /// As every reading of the store: to anybody but its owner a task does
+    /// not exist, and neither does one that has expired or never was.
+    #[tokio::test]
+    async fn a_task_and_its_payload_are_read_by_its_owner_while_it_lives() {
+        let store = TaskStore::new(10, 60_000, 2_000);
+        let (id, _) = store.create_task(&owner()).await.unwrap();
+        store.complete_task(&id, test_result()).await.unwrap();
+
+        assert!(
+            store
+                .get_task_and_result(&somebody_else(), &id)
+                .await
+                .is_none()
+        );
+        assert!(
+            store
+                .get_task_and_result(&owner(), "no-such-task")
+                .await
+                .is_none()
+        );
+        assert!(store.get_task_and_result(&owner(), &id).await.is_some());
+
+        let expiring = TaskStore::new(10, 0, 2_000);
+        let (id, _) = expiring.create_task(&owner()).await.unwrap();
+        expiring.complete_task(&id, test_result()).await.unwrap();
+        assert!(expiring.get_task_and_result(&owner(), &id).await.is_none());
     }
 
     // ============== TTL Edge Cases ==============

@@ -75,9 +75,11 @@ refused over HTTP. What a client sees change is listed under Changed.
   `resources/read` for its URI (unknown scheme, malformed URI, host not
   configured, path not allowed) now carries `data: { "uri": … }`, the URI as
   received.
-- **Library API:** `JsonRpcError::initialize_removed`,
-  `JsonRpcError::resource_not_found`,
-  `request_meta::keys::LOG_LEVEL`, and `mcp::BridgeHandler`, the server as an
+- **Library API:** `mcp::refusals`, the three refusals of this server that
+  say more than a code and a sentence, each an `rmcp::ErrorData`
+  (`initialize_removed`, `resource_refused`, `cancelled`);
+  `TaskStore::get_task_and_result`, a task and what it ended with in one
+  reading; `request_meta::keys::LOG_LEVEL`; and `mcp::BridgeHandler`, the server as an
   `rmcp::ServerHandler` (`new` for a local connection, `answer_only` for
   Streamable HTTP, `serve_stream` to serve a connection).
 
@@ -169,6 +171,11 @@ refused over HTTP. What a client sees change is listed under Changed.
     declares the tasks extension are answered `-32602` (no such task), no
     longer `-32021`: over HTTP no call is turned into a task, so there is
     none to find.
+  - The refusal of an `initialize` POST names the `id` of the request when
+    it is one of the revision: a string, or a whole number that fits a
+    signed 64-bit integer (`7.0` is read as `7`). It has no `id` member
+    otherwise. 8.0.0 wrote `"id": null` for a POST without an id and echoed
+    any other value (`1.5`, `true`).
 
   Unchanged: the `Origin` and `Host` policy, OAuth, CORS, the body limit, the
   30 s timeout, `/health` and the discovery routes, `405` on `GET` and
@@ -248,6 +255,11 @@ refused over HTTP. What a client sees change is listed under Changed.
     8.0.0 wrote `1` and `3`. The value is the same, and the revision types
     both as `number`: a client that reads them into an integer type must
     read a number.
+  - The request for the roots of a client, in the `inputRequests` of a
+    `tools/call` answered `input_required`, is `{ "method": "roots/list" }`.
+    8.0.0 wrote an empty `"params": {}` beside the method: the revision
+    makes the member optional, and the SDK's model does not write one that
+    holds nothing.
 - **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
@@ -339,6 +351,19 @@ refused over HTTP. What a client sees change is listed under Changed.
   - `ProgressReporter::new` takes the token as an
     `rmcp::model::ProgressToken`, which `notifications::progress_token`
     reads from the value of `_meta.progressToken`.
+  - `protocol::JsonRpcResponse` and `protocol::JsonRpcError`, with every
+    constructor of both (`success`, `error`, `success_or_serialize_error`,
+    `tool_result`; `invalid_params`, `internal_error`, `cancelled`,
+    `with_data`): an answer is the SDK's. A handler of the server returns a
+    result of `rmcp::model` or an `rmcp::ErrorData`, and the SDK writes the
+    envelope around it. An error is built with the constructors of
+    `rmcp::ErrorData`, and the three that carry more than a code and a
+    sentence with the new module `mcp::refusals`.
+    `protocol::tool_result_value` still gives the JSON of a `ToolCallResult`
+    as `tools/call` answers it, and `protocol::CANCELLED_ERROR_CODE` stays.
+    Types of `rmcp::model` are now part of the public API of the library
+    (`mcp::refusals`, `mcp::notifications`, `ProgressReporter::new`), so a
+    major release of `rmcp` is a major release of this crate.
   - What nothing called any more: `protocol::InitializeParams` (and its
     re-export at the crate root), `ClientCapabilities` and
     `RootsCapability`, the params of the `initialize` this server refuses.
@@ -392,6 +417,12 @@ refused over HTTP. What a client sees change is listed under Changed.
   connection that held a subscription under the same request id ended.** A
   dead subscription was pruned by its id, which a client chooses, so two
   connections could share one. It is pruned by its channel.
+- **`tasks/get` could answer a completed task without its `result`.** The
+  handler read the task, then its payload, and a task that expired between
+  the two readings was answered `completed` (or `failed`) with neither
+  `result` nor `error`, which the revision requires. The two are read
+  together, and a task that has expired is `-32602` (Task not found), as on
+  the next poll. In 8.0.0 and earlier.
 
 ### Security
 

@@ -251,9 +251,12 @@ const SDK_MACHINERY_FILES: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transp
 /// The files that name the SDK's model of the protocol. A file enters this
 /// list in the change that first makes it name the model, and the rule
 /// fails an entry that no longer does.
-const SDK_MODEL_FILES: [&str; 4] = [
+const SDK_MODEL_FILES: [&str; 7] = [
     "src/mcp/notifications.rs",
     "src/mcp/progress.rs",
+    "src/mcp/refusals.rs",
+    "src/mcp/server.rs",
+    "src/mcp/server/answer.rs",
     "src/mcp/server/sdk.rs",
     "src/mcp/transport/http.rs",
 ];

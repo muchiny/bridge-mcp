@@ -4,6 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::time::Instant;
 
+use rmcp::ErrorData;
+use rmcp::model::{
+    CallToolResponse, CompleteResult, GetPromptResult, GetTaskResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ReadResourceResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore};
@@ -29,12 +34,15 @@ use super::logger::McpLogger;
 use super::notifications::{self, Outbox};
 use super::progress::ProgressReporter;
 use super::protocol::{RootEntry, RootsListResult};
+use super::refusals;
 use super::request_state::{RequestStateSigner, StateError, params_digest};
 use super::session_context::SessionContext;
 use super::subscriptions::{NotificationTopic, SubscriptionRegistry};
 use super::transport::{Session, Transport, stdio::StdioTransport};
 
+mod answer;
 mod sdk;
+use answer::Answer;
 pub(crate) use sdk::LOG_CEILING as SDK_LOG_CEILING;
 #[cfg(feature = "http")]
 pub(crate) use sdk::SUBSCRIPTIONS_PER_CONNECTION;
@@ -43,16 +51,15 @@ pub use sdk::{BridgeHandler, CallerOf};
 use super::history::CommandHistory;
 use super::prompt_registry::{PromptRegistry, create_default_prompt_registry};
 use super::protocol::{
-    BUILD_META_KEY, BUILD_REV, CANCELLED_ERROR_CODE, CacheHints, CacheScope, CompletionRef,
-    CompletionResult, CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult,
-    DISCOVER_TTL_MS, DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon,
-    InputRequiredResult, JsonRpcError, JsonRpcResponse, LoggingCapability, PROTOCOL_VERSION,
-    PromptsCapability, PromptsGetParams, PromptsGetResult, PromptsListResult,
-    ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult, ResourcesReadParams,
-    ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
-    ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams, TaskNotificationParams,
-    TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult, ToolContent, ToolsCapability,
-    ToolsListResult,
+    BUILD_META_KEY, BUILD_REV, CacheHints, CacheScope, CompletionRef, CompletionResult,
+    CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult, DISCOVER_TTL_MS,
+    DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon, InputRequiredResult,
+    LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult,
+    PromptsListResult, ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult,
+    ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams,
+    TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult,
+    ToolContent, ToolsCapability, ToolsListResult,
 };
 use super::registry::{ToolRegistry, create_filtered_registry};
 use super::resource_registry::{ResourceRegistry, create_default_resource_registry};
@@ -834,9 +841,11 @@ impl McpServer {
                 roots = serde_json::from_value::<RootsListResult>(answer.clone())
                     .map_or_default(|r| r.roots);
             } else {
+                // `params` is optional on `roots/list` and this request has
+                // none to give: the SDK's model writes it without the member.
                 pending.insert(
                     Self::ROOTS_KEY.to_string(),
-                    json!({ "method": "roots/list", "params": {} }),
+                    json!({ "method": "roots/list" }),
                 );
             }
         }
@@ -1734,68 +1743,6 @@ impl McpServer {
         &self.task_store
     }
 
-    /// Name this server in the `_meta` of a result.
-    ///
-    /// 2026-07-28: *"Servers **SHOULD** include the following
-    /// `io.modelcontextprotocol/*` field in every result's `_meta`, unless
-    /// specifically configured not to do so, to identify themselves without
-    /// relying on any prior connection state"* — the field being
-    /// `io.modelcontextprotocol/serverInfo`.
-    ///
-    /// "Every result" is the point: the protocol is stateless, a client may
-    /// interleave unrelated requests on one transport, and nothing else on
-    /// the wire says which server answered. So this is applied at the one
-    /// place every result of an application handler goes through on its way
-    /// to the SDK (`sdk::outcome`), rather than at each of the result sites,
-    /// for the same reason `resultType` is stamped in
-    /// `JsonRpcResponse::success`: a universal rule enforced per site is a
-    /// rule one site will miss silently.
-    ///
-    /// The key is inserted into a result that does not already carry it.
-    /// Three deliberate non-actions:
-    ///
-    /// - An ERROR response is untouched. The rule says "every result's
-    ///   `_meta`", and an error carries no `result` member to hold one.
-    /// - `server/discover` is untouched, because its result already sets the
-    ///   key — with the rich form (description, icons, website). `or_insert`
-    ///   never overwrites, so discovery keeps the identity it built.
-    /// - A non-object `result`, or an `_meta` that is somehow not an object,
-    ///   is left alone rather than reshaped.
-    fn stamp_server_info(mut response: JsonRpcResponse) -> JsonRpcResponse {
-        let Some(Value::Object(result)) = response.result.as_mut() else {
-            return response;
-        };
-        let meta = result
-            .entry("_meta")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Value::Object(meta) = meta {
-            meta.entry(super::request_meta::keys::SERVER_INFO)
-                .or_insert_with(Self::result_server_info);
-        }
-        response
-    }
-
-    /// The identity stamped on an ordinary result.
-    ///
-    /// Deliberately the MINIMAL `Implementation`: name, version, and the build
-    /// provenance that distinguishes two binaries of the same version. The
-    /// description, `websiteUrl` and icons that `server/discover` carries are
-    /// display material for a client deciding whether to connect at all —
-    /// repeating them on every `tools/call` result would add a few hundred
-    /// bytes per response to say nothing new.
-    ///
-    /// Built with `json!` rather than by serialising a [`ServerInfo`] so it
-    /// cannot fail and needs no fallback arm;
-    /// `an_ordinary_result_identifies_the_same_server_as_discovery` pins that
-    /// the two agree on name and version.
-    fn result_server_info() -> Value {
-        json!({
-            "name": SERVER_NAME,
-            "version": SERVER_VERSION,
-            "_meta": build_provenance_meta(),
-        })
-    }
-
     /// Build the server extensions map based on current configuration.
     ///
     /// Auto-detects: tasks (always), output-pagination (always, since
@@ -1938,9 +1885,8 @@ impl McpServer {
     /// precondition.
     async fn handle_discover(
         &self,
-        id: Option<Value>,
         session: Option<&SessionContext>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<rmcp::model::DiscoverResult> {
         // Modern carries client identity per request; there is deliberately
         // no server-wide `client_info` to read instead. Shares
         // `SessionContext::request_client_name` with `create_tool_context`
@@ -1965,7 +1911,7 @@ impl McpServer {
             cache_scope: CacheScope::Private,
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
     /// Handle the Legacy `initialize` handshake.
@@ -2020,14 +1966,14 @@ impl McpServer {
     /// merely dislikes the version — the official conformance suite
     /// (`sep-2575-http-server-method-not-found-404-initialize`) fails that.
     /// One code on both transports, and the informative part moved into the
-    /// message and `data` (`JsonRpcError::initialize_removed`), which is where
+    /// message and `data` (`refusals::initialize_removed`), which is where
     /// the SHOULD above puts it.
     ///
     /// The requested version is read straight off the raw `Value`, so a
     /// payload with no `clientInfo` or no `capabilities` is still logged with
     /// the version its client asked for. Nothing here mutates server or
     /// session state.
-    pub(crate) fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
+    pub(crate) fn handle_initialize(params: Option<&Value>) -> ErrorData {
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
@@ -2039,14 +1985,10 @@ impl McpServer {
              (use server/discover)"
         );
 
-        JsonRpcResponse::error(id, JsonRpcError::initialize_removed(requested))
+        refusals::initialize_removed(requested)
     }
 
-    async fn handle_tools_list(
-        &self,
-        id: Option<Value>,
-        params: Option<&Value>,
-    ) -> JsonRpcResponse {
+    async fn handle_tools_list(&self, params: Option<&Value>) -> Answer<ListToolsResult> {
         use crate::config::types::ToolListingMode;
 
         let page_size = 50;
@@ -2078,12 +2020,10 @@ impl McpServer {
             // `unwrap_or(0)` silently turned a garbage cursor into "start
             // over", which is indistinguishable from a legitimate first page.
             let Ok(start) = cursor_val.parse::<usize>() else {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!(
-                        "Invalid pagination cursor: {cursor_val}"
-                    )),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid pagination cursor: {cursor_val}"),
+                    None,
+                ));
             };
             // Saturating: a cursor of `usize::MAX` parses cleanly, and the
             // plain `start + page_size` overflowed before `.min()` could clamp
@@ -2112,28 +2052,27 @@ impl McpServer {
             next_cursor,
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
     #[allow(clippy::too_many_lines)]
     async fn handle_tools_call(
         &self,
-        id: Option<Value>,
         params: Option<Value>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         session: Option<&SessionContext>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<CallToolResponse> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let mut call_params: ToolCallParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -2155,10 +2094,7 @@ impl McpServer {
                     call_params.arguments = inner_args;
                 }
                 Err(msg) => {
-                    return JsonRpcResponse::success_or_serialize_error(
-                        id,
-                        &ToolCallResult::error(msg),
-                    );
+                    return answer::tool_result(&ToolCallResult::error(msg));
                 }
             }
         }
@@ -2174,7 +2110,7 @@ impl McpServer {
                 &self.registry,
             )
             .unwrap_or_else(|| ToolCallResult::error("unreachable: meta-tool dispatch"));
-            return JsonRpcResponse::success_or_serialize_error(id, &result.without_apps());
+            return answer::tool_result(&result.without_apps());
         }
 
         // Create progress reporter if the client sent a progressToken.
@@ -2203,10 +2139,10 @@ impl McpServer {
         match self.resume_sealed_result(&call_params, session) {
             SealedResume::None => {}
             SealedResume::Done(result) => {
-                return JsonRpcResponse::tool_result(id, &result);
+                return answer::tool_result(&result);
             }
             SealedResume::BadState(detail) => {
-                return JsonRpcResponse::error(id, JsonRpcError::invalid_params(detail));
+                return Err(ErrorData::invalid_params(detail, None));
             }
         }
 
@@ -2220,20 +2156,17 @@ impl McpServer {
             // path. `resultType: "input_required"` is what tells the client to
             // gather the input and retry under a new id.
             ConfirmGate::NeedInput(result) => {
-                return JsonRpcResponse::success_or_serialize_error(id, &*result);
+                return answer::input_required(&result);
             }
             ConfirmGate::Refuse(msg) => {
-                return JsonRpcResponse::success_or_serialize_error(
-                    id,
-                    &ToolCallResult::error(msg),
-                );
+                return answer::tool_result(&ToolCallResult::error(msg));
             }
             // A bad `requestState` is a malformed parameter, not a tool that
             // ran and failed, so it is a JSON-RPC error rather than an
             // `isError` result — the same line `tools/call` already draws for
             // an unknown tool name.
             ConfirmGate::BadState(detail) => {
-                return JsonRpcResponse::error(id, JsonRpcError::invalid_params(detail));
+                return Err(ErrorData::invalid_params(detail, None));
             }
         };
 
@@ -2259,7 +2192,7 @@ impl McpServer {
             // part of this call's signature at all. See the context built
             // below.
             return self
-                .handle_tools_call_async(call_params.name, call_params.arguments, id, session)
+                .handle_tools_call_async(call_params.name, call_params.arguments, session)
                 .await;
         }
 
@@ -2410,10 +2343,10 @@ impl McpServer {
                 if let Some(asking) =
                     self.seal_for_input(&ctx, &tool_name, &call_digest, session, &result)
                 {
-                    return JsonRpcResponse::success_or_serialize_error(id, &asking);
+                    return answer::input_required(&asking);
                 }
 
-                JsonRpcResponse::tool_result(id, &result)
+                answer::tool_result(&result)
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -2441,23 +2374,23 @@ impl McpServer {
                 // `-32800` "Request Cancelled" code so clients can tell it
                 // apart from a plain tool failure.
                 if matches!(e, crate::error::BridgeError::Cancelled) {
-                    return JsonRpcResponse::error(id, JsonRpcError::cancelled(None));
+                    return Err(refusals::cancelled());
                 }
 
                 // An unregistered tool name is a bad `name` PARAMETER, not a
                 // tool that ran and failed. The `isError` envelope is
                 // reserved for the latter, so an unknown name gets -32602.
                 if let crate::error::BridgeError::McpUnknownTool { ref tool } = e {
-                    return JsonRpcResponse::error(
-                        id,
-                        JsonRpcError::invalid_params(super::registry::unknown_tool_message(tool)),
-                    );
+                    return Err(ErrorData::invalid_params(
+                        super::registry::unknown_tool_message(tool),
+                        None,
+                    ));
                 }
 
                 // Everything else — a tool that executed and failed — stays
                 // in the tool-result envelope.
                 let error_result = ToolCallResult::error(e.to_string());
-                JsonRpcResponse::success_or_serialize_error(id, &error_result)
+                answer::tool_result(&error_result)
             }
         }
     }
@@ -2494,17 +2427,16 @@ impl McpServer {
         &self,
         tool_name: String,
         arguments: Option<Value>,
-        id: Option<Value>,
         session: &SessionContext,
-    ) -> JsonRpcResponse {
+    ) -> Answer<CallToolResponse> {
         // Get the handler first to validate the tool exists. Must agree with
         // the synchronous path: an unregistered name is -32602, not an
         // isError tool result.
         let Some(handler) = self.registry.get(&tool_name) else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(super::registry::unknown_tool_message(&tool_name)),
-            );
+            return Err(ErrorData::invalid_params(
+                super::registry::unknown_tool_message(&tool_name),
+                None,
+            ));
         };
         let handler = Arc::clone(handler);
 
@@ -2514,18 +2446,18 @@ impl McpServer {
         // capped it; there is no client proposal left to cap.
         let owner = &session.principal;
         let Some((task_id, cancel_token)) = self.task_store.create_task(owner).await else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::internal_error("Task limit reached, try again later"),
-            );
+            return Err(ErrorData::internal_error(
+                "Task limit reached, try again later",
+                None,
+            ));
         };
 
         // Get the initial task info for the response
         let Some(task_info) = self.task_store.get_task(owner, &task_id).await else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::internal_error("Task created but expired immediately (TTL too low)"),
-            );
+            return Err(ErrorData::internal_error(
+                "Task created but expired immediately (TTL too low)",
+                None,
+            ));
         };
 
         // Clone dependencies for the background worker.
@@ -2654,13 +2586,11 @@ impl McpServer {
                 // over there, cannot occur here: the handler was resolved
                 // before the spawn.
                 Err(crate::error::BridgeError::Cancelled) => {
-                    let error_value = serde_json::to_value(JsonRpcError::cancelled(None))
-                        .unwrap_or_else(|_| {
-                            json!({
-                                "code": CANCELLED_ERROR_CODE,
-                                "message": "Request cancelled by client",
-                            })
-                        });
+                    let cancelled = refusals::cancelled();
+                    let error_value = json!({
+                        "code": cancelled.code.0,
+                        "message": cancelled.message,
+                    });
                     (
                         task_store
                             .fail_task(
@@ -2717,34 +2647,30 @@ impl McpServer {
         // The handle is FLAT: `taskId`/`status`/`ttlMs` sit at the root of
         // `result`, not under a nested `task` object.
         let create_result = DetailedTask::handle(task_info);
-        JsonRpcResponse::success_or_serialize_error(id, &create_result)
+        answer::task_handle(&create_result)
     }
 
-    fn handle_prompts_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    fn handle_prompts_list(&self) -> Answer<ListPromptsResult> {
         let result = PromptsListResult {
             cache: CacheHints::CONFIG_DERIVED,
             prompts: self.prompt_registry.list(),
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
-    async fn handle_prompts_get(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    async fn handle_prompts_get(&self, params: Option<Value>) -> Answer<GetPromptResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let get_params: PromptsGetParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -2759,16 +2685,16 @@ impl McpServer {
         {
             Ok(messages) => {
                 let result = PromptsGetResult { messages };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Prompt get failed");
-                JsonRpcResponse::error(id, JsonRpcError::invalid_params(e.to_string()))
+                Err(ErrorData::invalid_params(e.to_string(), None))
             }
         }
     }
 
-    async fn handle_resources_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    async fn handle_resources_list(&self) -> Answer<ListResourcesResult> {
         let ctx = self.create_tool_context(None, None, None).await;
 
         match self.resource_registry.list(&ctx).await {
@@ -2777,31 +2703,27 @@ impl McpServer {
                     cache: CacheHints::CONFIG_DERIVED,
                     resources,
                 };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Resources list failed");
-                JsonRpcResponse::error(id, JsonRpcError::internal_error(e.to_string()))
+                Err(ErrorData::internal_error(e.to_string(), None))
             }
         }
     }
 
-    async fn handle_resources_read(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    async fn handle_resources_read(&self, params: Option<Value>) -> Answer<ReadResourceResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let read_params: ResourcesReadParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -2815,7 +2737,7 @@ impl McpServer {
                     cache: CacheHints::LIVE_REMOTE,
                     contents,
                 };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Resource read failed");
@@ -2840,16 +2762,15 @@ impl McpServer {
                 // Both `-32602` arms carry `data.uri`, the shape of the spec's
                 // example for a resource that does not exist (Resources,
                 // "Error Handling").
-                let error = match &e {
+                Err(match &e {
                     crate::error::BridgeError::McpInvalidRequest(msg) => {
-                        JsonRpcError::resource_not_found(msg.clone(), &read_params.uri)
+                        refusals::resource_refused(msg.clone(), &read_params.uri)
                     }
                     crate::error::BridgeError::UnknownHost { .. } => {
-                        JsonRpcError::resource_not_found(e.to_string(), &read_params.uri)
+                        refusals::resource_refused(e.to_string(), &read_params.uri)
                     }
-                    _ => JsonRpcError::internal_error(e.to_string()),
-                };
-                JsonRpcResponse::error(id, error)
+                    _ => ErrorData::internal_error(e.to_string(), None),
+                })
             }
         }
     }
@@ -2867,17 +2788,14 @@ impl McpServer {
     /// derived from the registry: one per (templated handler x configured
     /// host). Hosts are sorted so the list is stable across processes
     /// (`config.hosts` is a `HashMap`).
-    fn handle_resource_templates_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    fn handle_resource_templates_list(&self) -> Answer<ListResourceTemplatesResult> {
         use super::protocol::ResourceTemplate;
 
         let Ok(config) = self.config.try_read() else {
-            return JsonRpcResponse::success_or_serialize_error(
-                id,
-                &ResourceTemplatesListResult {
-                    cache: CacheHints::CONFIG_DERIVED,
-                    resource_templates: Vec::new(),
-                },
-            );
+            return answer::answer(&ResourceTemplatesListResult {
+                cache: CacheHints::CONFIG_DERIVED,
+                resource_templates: Vec::new(),
+            });
         };
 
         let mut hosts: Vec<&String> = config.hosts.keys().collect();
@@ -2899,13 +2817,10 @@ impl McpServer {
             }
         }
 
-        JsonRpcResponse::success_or_serialize_error(
-            id,
-            &ResourceTemplatesListResult {
-                cache: CacheHints::CONFIG_DERIVED,
-                resource_templates: templates,
-            },
-        )
+        answer::answer(&ResourceTemplatesListResult {
+            cache: CacheHints::CONFIG_DERIVED,
+            resource_templates: templates,
+        })
     }
 
     // =========================================================================
@@ -2929,70 +2844,65 @@ impl McpServer {
     async fn handle_tasks_get(
         &self,
         caller: Option<&Principal>,
-        id: Option<Value>,
         params: Option<Value>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<GetTaskResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let get_params: TaskGetParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // Unknown or TTL-evicted id is -32602, and so is the task of
         // somebody else. This is also where eviction surfaces: as an error
         // from a non-blocking call, never as a hang.
-        let owned = match caller {
-            Some(caller) => self
-                .task_store
-                .get_task(caller, &get_params.task_id)
-                .await
-                .map(|info| (caller, info)),
+        //
+        // The task and what it ended with are one reading of the store. As
+        // two, a task that expired between them was found and then had no
+        // payload: a completed task without its `result`, which is not a
+        // result of this method.
+        let found = match caller {
+            Some(caller) => {
+                self.task_store
+                    .get_task_and_result(caller, &get_params.task_id)
+                    .await
+            }
             None => None,
         };
-        let Some((caller, info)) = owned else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", get_params.task_id)),
-            );
+        let Some((info, payload)) = found else {
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", get_params.task_id),
+                None,
+            ));
         };
 
         let status = info.status;
         let snapshot = DetailedTask::snapshot(info);
-        let snapshot = match status {
-            // `result` MUST be present on a completed task. `get_result`
-            // returning None here would mean the store completed a task
-            // without storing anything, which `complete_task` cannot do.
-            TaskStatus::Completed => match self
-                .task_store
-                .get_result(caller, &get_params.task_id)
-                .await
-            {
-                Some(result) => snapshot.with_result(result),
-                None => snapshot,
-            },
-            TaskStatus::Failed => match self
-                .task_store
-                .get_result(caller, &get_params.task_id)
-                .await
-            {
-                Some(error) => snapshot.with_error(error),
-                None => snapshot,
-            },
+        let snapshot = match (status, payload) {
+            // `result` MUST be present on a completed task, and `error` on a
+            // failed one. The store sets a status and its payload together
+            // (`complete_task`, `fail_task`), so one without the other cannot
+            // be read; if it were, `answer` refuses the snapshot (`-32603`),
+            // which the model of the SDK does not hold.
+            (TaskStatus::Completed, Some(result)) => snapshot.with_result(result),
+            (TaskStatus::Failed, Some(error)) => snapshot.with_error(error),
             // `working` carries no payload; `cancelled` carries none either
             // — `CancelledTask` extends `Task` with no `result` field, so
             // inventing one would be an extension of our own.
-            TaskStatus::Working | TaskStatus::InputRequired | TaskStatus::Cancelled => snapshot,
+            (TaskStatus::Completed | TaskStatus::Failed, None)
+            | (TaskStatus::Working | TaskStatus::InputRequired | TaskStatus::Cancelled, _) => {
+                snapshot
+            }
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &snapshot)
+        answer::answer(&snapshot)
     }
 
     /// `tasks/update` — deliver `inputResponses` for a task waiting on input.
@@ -3036,20 +2946,19 @@ impl McpServer {
     async fn handle_tasks_update(
         &self,
         caller: Option<&Principal>,
-        id: Option<Value>,
         params: Option<Value>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<()> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let update_params: TaskUpdateParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -3066,41 +2975,44 @@ impl McpServer {
             None => false,
         };
         if !known {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", update_params.task_id)),
-            );
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", update_params.task_id),
+                None,
+            ));
         }
 
         // "On success, the server MUST acknowledge the request with an empty
         // result", and "The `resultType` field MUST be set to `"complete"` on
-        // `UpdateTaskResult`".
-        JsonRpcResponse::success(id, json!({ "resultType": "complete" }))
+        // `UpdateTaskResult`". The handler has nothing to answer with: the
+        // SDK writes the empty result and its discriminator
+        // (`sdk::tests::a_task_is_answered_in_these_messages_whatever_its_state`
+        // pins both).
+        Ok(())
     }
 
     async fn handle_tasks_cancel(
         &self,
         caller: Option<&Principal>,
-        id: Option<Value>,
         params: Option<Value>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<()> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let cancel_params: TaskCancelParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // "On success, the server MUST acknowledge the request with an empty
         // result", and `CancelTaskResult = Result` — so the ack carries the
-        // discriminator and nothing else. It deliberately does NOT echo the
+        // discriminator and nothing else, and the SDK writes it: the handler
+        // answers `()`. It deliberately does NOT echo the
         // task: a client reading a status here would be reading a value the
         // spec calls eventually consistent, and `tasks/get` is where status
         // lives.
@@ -3123,53 +3035,46 @@ impl McpServer {
             None => false,
         };
         if !cancelled {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", cancel_params.task_id)),
-            );
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", cancel_params.task_id),
+                None,
+            ));
         }
 
-        JsonRpcResponse::success(id, json!({ "resultType": "complete" }))
+        Ok(())
     }
 
     // ========================================================================
     // Completions
     // ========================================================================
 
-    fn handle_completions_complete(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    fn handle_completions_complete(&self, params: Option<Value>) -> Answer<CompleteResult> {
         use crate::ports::CompletionProvider;
 
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let complete_params: CompletionsCompleteParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // We need a sync config snapshot for completion. Use try_read to avoid
         // blocking; if the config lock is held, return empty completions.
         let Ok(config) = self.config.try_read() else {
-            return JsonRpcResponse::success_or_serialize_error(
-                id,
-                &CompletionsCompleteResult {
-                    completion: CompletionResult {
-                        values: Vec::new(),
-                        total: None,
-                        has_more: None,
-                    },
+            return answer::answer(&CompletionsCompleteResult {
+                completion: CompletionResult {
+                    values: Vec::new(),
+                    total: None,
+                    has_more: None,
                 },
-            );
+            });
         };
 
         // Build a minimal ToolContext with just the config for completion lookups.
@@ -3218,16 +3123,13 @@ impl McpServer {
         let has_more = total > MAX_COMPLETIONS;
         let values: Vec<String> = values.into_iter().take(MAX_COMPLETIONS).collect();
 
-        JsonRpcResponse::success_or_serialize_error(
-            id,
-            &CompletionsCompleteResult {
-                completion: CompletionResult {
-                    values,
-                    total: Some(total),
-                    has_more: if has_more { Some(true) } else { None },
-                },
+        answer::answer(&CompletionsCompleteResult {
+            completion: CompletionResult {
+                values,
+                total: Some(total),
+                has_more: if has_more { Some(true) } else { None },
             },
-        )
+        })
     }
 }
 
@@ -3276,9 +3178,37 @@ mod tests {
     use crate::mcp::request_meta::RequestMeta;
     use crate::mcp::subscriptions::SubscriptionFilter;
 
+    use rmcp::model::ServerResult;
     use serde_json::json;
     use std::collections::HashMap;
     use tokio::sync::mpsc;
+
+    /// What a handler answered, as its client reads it: the JSON of its
+    /// result, or the error it refused the request with.
+    #[derive(Debug, Clone)]
+    struct Answered {
+        result: Option<Value>,
+        error: Option<ErrorData>,
+    }
+
+    fn answered<T: Serialize>(answer: Answer<T>) -> Answered {
+        match answer {
+            Ok(result) => Answered {
+                result: Some(serde_json::to_value(result).expect("a result is JSON")),
+                error: None,
+            },
+            Err(error) => Answered {
+                result: None,
+                error: Some(error),
+            },
+        }
+    }
+
+    /// As [`answered`], for a `tools/call`: its answer is one of three
+    /// results, and is read as the SDK writes whichever it is.
+    fn called(answer: Answer<CallToolResponse>) -> Answered {
+        answered(answer.map(ServerResult::from))
+    }
 
     /// Build the `Config` used by `create_test_server()`.
     ///
@@ -3433,7 +3363,7 @@ mod tests {
     #[tokio::test]
     async fn test_resources_capability_advertises_subscribe() {
         let server = create_test_server();
-        let response = server.handle_discover(Some(json!(1)), None).await;
+        let response = answered(server.handle_discover(None).await);
 
         assert!(response.error.is_none());
         let result = response.result.expect("server/discover result");
@@ -3489,12 +3419,9 @@ mod tests {
     #[tokio::test]
     async fn test_server_discover_full_wire_shape() {
         let server = create_test_server();
-        let response = server
-            .handle_discover(Some(json!("discover-1")), None)
-            .await;
+        let response = answered(server.handle_discover(None).await);
 
         assert!(response.error.is_none(), "server/discover must not error");
-        assert_eq!(response.id, Some(json!("discover-1")));
         let result = response
             .result
             .expect("server/discover must return a result");
@@ -3597,9 +3524,7 @@ mod tests {
         );
 
         // Reason 1, continued: the actual wire value really is "private".
-        let result = server
-            .handle_discover(Some(json!(1)), None)
-            .await
+        let result = answered(server.handle_discover(None).await)
             .result
             .expect("server/discover must return a result");
         assert_eq!(result["cacheScope"], "private");
@@ -3652,7 +3577,7 @@ rbac:
     async fn test_handle_tools_list_returns_all_registered_tools() {
         let server = create_test_server();
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -3672,7 +3597,7 @@ rbac:
     async fn test_handle_tools_list_tools_have_required_fields() {
         let server = create_test_server();
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
@@ -3688,13 +3613,11 @@ rbac:
     async fn test_handle_tools_call_missing_params() {
         let server = create_test_server();
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), None, None, None)
-            .await;
+        let response = called(server.handle_tools_call(None, None, None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
         assert!(error.message.contains("Missing"));
     }
 
@@ -3705,13 +3628,11 @@ rbac:
             "invalid": "structure"
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
     }
 
     #[tokio::test]
@@ -3722,9 +3643,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // A name that is not in the registry is an invalid `name` PARAMETER,
         // so it is a JSON-RPC error, not a tool result. The previous comment
@@ -3733,7 +3652,7 @@ rbac:
         let error = response
             .error
             .expect("an unknown tool must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("nonexistent_tool"),
             "error must name the unknown tool, got: {}",
@@ -3775,9 +3694,11 @@ rbac:
             "name": "ssh_cron_remove",
             "arguments": {"host": "prod", "name": "backup"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -3792,7 +3713,7 @@ rbac:
     #[tokio::test]
     async fn test_tools_list_surfaces_meta_tools() {
         let server = create_test_server();
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
         let tools = response.result.unwrap()["tools"]
             .as_array()
             .cloned()
@@ -3814,7 +3735,7 @@ rbac:
         config.tool_groups.listing = crate::config::types::ToolListingMode::Progressive;
         let (server, _audit) = McpServer::new(config);
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
         let tools = response.result.unwrap()["tools"]
             .as_array()
             .cloned()
@@ -3839,9 +3760,7 @@ rbac:
             "name": super::super::meta_tools::LIST_TOOL_GROUPS,
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -3856,9 +3775,7 @@ rbac:
             "name": super::super::meta_tools::SEARCH_TOOLS,
             "arguments": {"query": "docker", "limit": 3}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -3871,7 +3788,7 @@ rbac:
     async fn test_tools_call_dispatches_describe_tool() {
         let server = create_test_server();
         // First find a real tool via list
-        let list_response = server.handle_tools_list(Some(json!(1)), None).await;
+        let list_response = answered(server.handle_tools_list(None).await);
         let first_real = list_response.result.unwrap()["tools"]
             .as_array()
             .unwrap()
@@ -3892,9 +3809,7 @@ rbac:
             "name": super::super::meta_tools::DESCRIBE_TOOL,
             "arguments": {"name": first_real}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -3910,9 +3825,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": super::super::meta_tools::LIST_TOOL_GROUPS}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -3946,9 +3859,11 @@ rbac:
                 "arguments": {"host": "nowhere"}
             }
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(promoted), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(promoted), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.expect("task handle");
         assert_eq!(result["resultType"], "task");
@@ -3958,9 +3873,11 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": "ssh_status", "arguments": {}}
         });
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(plain), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(plain), None, Some(&session))
+                .await,
+        );
         let result = response.result.expect("synchronous result");
         assert_eq!(
             result["resultType"], "complete",
@@ -3977,9 +3894,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         let result = response.result.unwrap();
         assert!(result["isError"].as_bool().unwrap_or(false));
@@ -3994,9 +3909,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": "ssh_does_not_exist"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Normal unknown-tool error path — proves the rewrite fell through
         // to the registry rather than being swallowed by a meta branch. Since
@@ -4007,7 +3920,7 @@ rbac:
         // reach the registry with `mcp_call_tool` as the name and still
         // fail with -32602, but wouldn't mention `ssh_does_not_exist`.
         let error = response.error.expect("unknown inner tool must be -32602");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("ssh_does_not_exist"),
             "must name the inner tool the rewrite dispatched to, got: {}",
@@ -4027,9 +3940,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": super::super::meta_tools::CALL_TOOL}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Since G-22, an unknown tool (including this self-reference falling
         // through to the registry) is a JSON-RPC error, not an isError
@@ -4037,7 +3948,7 @@ rbac:
         let error = response
             .error
             .expect("self-reference must not recurse, must fail as unknown tool");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.to_lowercase().contains("unknown tool"),
             "got: {}",
@@ -4061,9 +3972,11 @@ rbac:
             "name": "ssh_cron_remove",
             "arguments": {"host": "nonexistent", "name": "x"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
         let result = response.result.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
@@ -4130,7 +4043,7 @@ rbac:
             // the timeout is the "did not panic" success path.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(300),
-                server.handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx)),
+                server.handle_tools_call(Some(params), None, Some(&session_ctx)),
             )
             .await;
         }
@@ -4206,6 +4119,57 @@ rbac:
 
     fn somebody_else() -> Principal {
         Principal::Peer { uid: 1001 }
+    }
+
+    /// What a summary asks of its client is answered as it was recorded:
+    /// the request to sample is one the model of the SDK holds whole
+    /// (`answer` fails otherwise, where tests run) and writes unchanged.
+    #[tokio::test]
+    async fn a_lifted_summary_request_is_answered_as_it_was_recorded() {
+        let server = create_test_server();
+        let mut ctx = server.create_tool_context_for_test(None).await;
+        ctx.client_supports_sampling = true;
+        ctx.request_summary("Summarise", "disk 91% full", 128);
+
+        let call = summarising_call();
+        let digest = params_digest(&json!({
+            "name": call.name, "arguments": call.arguments
+        }));
+        let session = session_of(the_caller());
+        let asking = server
+            .seal_for_input(
+                &ctx,
+                &call.name,
+                &digest,
+                Some(&session),
+                &finished_result(),
+            )
+            .expect("a recorded request must be lifted");
+        let state = asking.request_state.clone().expect("the sealed result");
+
+        let result = called(answer::input_required(&asking))
+            .result
+            .expect("a result");
+
+        assert_eq!(result["resultType"], "input_required", "{result}");
+        assert_eq!(result["requestState"], json!(state), "{result}");
+        assert_eq!(
+            result["inputRequests"],
+            json!({
+                "sample_0": {
+                    "method": "sampling/createMessage",
+                    "params": {
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": "disk 91% full" },
+                        }],
+                        "systemPrompt": "Summarise",
+                        "maxTokens": 128,
+                    },
+                },
+            }),
+            "{result}"
+        );
     }
 
     /// A recorded request is lifted into an `input_required` carrying the
@@ -4559,11 +4523,13 @@ rbac:
             "arguments": { "host": "no-such-host-xyz", "path": "/etc/shadow" }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(call), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(call), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         assert_eq!(
@@ -4596,16 +4562,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         assert_eq!(
@@ -4624,16 +4587,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({}));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_ne!(result["resultType"], "input_required", "{result}");
     }
@@ -4646,16 +4606,17 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(json!({ "name": "ssh_status", "arguments": {} })),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(
+                    Some(json!({ "name": "ssh_status", "arguments": {} })),
+                    None,
+                    Some(&session),
+                )
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_ne!(result["resultType"], "input_required", "{result}");
     }
@@ -4667,11 +4628,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let state = server
-            .handle_tools_call(Some(json!(1)), Some(ls_call("/etc")), None, Some(&session))
-            .await
-            .result
-            .expect("a result")["requestState"]
+        let state = called(
+            server
+                .handle_tools_call(Some(ls_call("/etc")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result")["requestState"]
             .as_str()
             .expect("a requestState")
             .to_string();
@@ -4682,11 +4645,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///srv/app" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.contains("outside declared workspace roots"),
@@ -4701,16 +4666,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let state = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app/logs")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result")["requestState"]
+        let state = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app/logs")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result")["requestState"]
             .as_str()
             .expect("a requestState")
             .to_string();
@@ -4721,11 +4683,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///srv/app" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             !text.contains("outside declared workspace roots"),
@@ -4746,11 +4710,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(forged), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(forged), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert_eq!(
             result["resultType"], "input_required",
             "an unsigned root set must be ignored and the client asked: {result}"
@@ -4764,17 +4730,10 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {}, "elicitation": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(json!({
+        let result = called(server.handle_tools_call(Some(json!({
                     "name": "ssh_file_write",
                     "arguments": { "host": "no-such-host-xyz", "path": "/srv/app/x", "content": "hi" }
-                })),
-                None,
-                Some(&session),
-            )
-            .await
+                })), None, Some(&session)).await)
             .result
             .expect("a result");
 
@@ -4795,16 +4754,13 @@ rbac:
     }
 
     async fn first_pass(server: &McpServer, session: &SessionContext) -> Value {
-        server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(destructive_call()),
-                None,
-                Some(session),
-            )
-            .await
-            .result
-            .expect("an input_required result")
+        called(
+            server
+                .handle_tools_call(Some(destructive_call()), None, Some(session))
+                .await,
+        )
+        .result
+        .expect("an input_required result")
     }
 
     /// THE round trip, end to end. First call asks; the retry carrying the
@@ -4828,9 +4784,11 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.expect("a result");
         assert_ne!(
@@ -4862,11 +4820,13 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(forged), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(forged), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert_eq!(
             result["resultType"], "input_required",
             "an unsigned acceptance must be ignored and the user asked: {result}"
@@ -4887,12 +4847,14 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let error = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .error
-            .expect("a forged state must be refused");
-        assert_eq!(error.code, -32602, "{error:?}");
+        let error = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .error
+        .expect("a forged state must be refused");
+        assert_eq!(error.code.0, -32602, "{error:?}");
         assert!(error.message.contains("requestState"), "{}", error.message);
     }
 
@@ -4920,12 +4882,14 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let error = server
-            .handle_tools_call(Some(json!(2)), Some(elsewhere), None, Some(&session))
-            .await
-            .error
-            .expect("a state presented on another call must be refused");
-        assert_eq!(error.code, -32602, "{error:?}");
+        let error = called(
+            server
+                .handle_tools_call(Some(elsewhere), None, Some(&session))
+                .await,
+        )
+        .error
+        .expect("a state presented on another call must be refused");
+        assert_eq!(error.code.0, -32602, "{error:?}");
     }
 
     /// An ACCEPTED form with the box left unticked is not consent. Reading only
@@ -4946,11 +4910,13 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": false } }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert!(result["isError"].as_bool().unwrap_or(false), "{result}");
     }
 
@@ -4969,11 +4935,13 @@ rbac:
         retry["requestState"] = json!(state);
         retry["inputResponses"] = json!({ "confirm_destructive": { "action": "decline" } });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert!(result["isError"].as_bool().unwrap_or(false), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("declined"), "{text}");
@@ -4998,9 +4966,11 @@ rbac:
         // Valid state, and answers for a key we never asked about.
         retry["inputResponses"] = json!({ "something_else": { "action": "accept" } });
 
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         assert_eq!(
             response.result.expect("a result")["resultType"],
@@ -5053,11 +5023,13 @@ rbac:
                 "command": "a".repeat(50_000),
             }
         });
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await
-            .result
-            .expect("an input_required result");
+        let result = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        )
+        .result
+        .expect("an input_required result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         let message = result["inputRequests"]["confirm_destructive"]["params"]["message"]
@@ -5089,9 +5061,11 @@ rbac:
                 "arguments": {"host": "nonexistent", "name": "x"}
             }
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
         let result = response.result.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
@@ -5108,9 +5082,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5123,7 +5095,7 @@ rbac:
     #[test]
     fn test_handle_prompts_list_returns_all_prompts() {
         let server = create_test_server();
-        let response = server.handle_prompts_list(Some(json!(1)));
+        let response = answered(server.handle_prompts_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5147,7 +5119,7 @@ rbac:
     #[test]
     fn test_handle_prompts_list_prompts_have_required_fields() {
         let server = create_test_server();
-        let response = server.handle_prompts_list(Some(json!(1)));
+        let response = answered(server.handle_prompts_list());
 
         let result = response.result.unwrap();
         let prompts = result["prompts"].as_array().unwrap();
@@ -5171,9 +5143,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5197,47 +5167,32 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
         assert!(error.message.contains("nonexistent-prompt"));
     }
 
     #[tokio::test]
     async fn test_handle_prompts_get_missing_params() {
         let server = create_test_server();
-        let response = server.handle_prompts_get(Some(json!(1)), None).await;
+        let response = answered(server.handle_prompts_get(None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     // ============== Additional Tools Tests ==============
 
     #[tokio::test]
-    async fn test_tools_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_tools_list(None, None).await;
-
-        assert!(response.error.is_none());
-        // G-3: id-less messages never reach here from stdio any more; the
-        // response must still serialize `"id": null` rather than omit it.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    #[tokio::test]
     async fn test_tools_list_multiple_times() {
         let server = create_test_server();
 
-        let response1 = server.handle_tools_list(Some(json!(1)), None).await;
-        let response2 = server.handle_tools_list(Some(json!(2)), None).await;
+        let response1 = answered(server.handle_tools_list(None).await);
+        let response2 = answered(server.handle_tools_list(None).await);
 
         assert!(response1.error.is_none());
         assert!(response2.error.is_none());
@@ -5254,9 +5209,7 @@ rbac:
             "arguments": null
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Should succeed (null arguments treated as empty)
         assert!(response.error.is_none());
@@ -5270,9 +5223,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Empty name should result in tool not found. Since G-22, that is a
         // JSON-RPC -32602 error, not an isError tool result. -32602 alone
@@ -5280,7 +5231,7 @@ rbac:
         // an earlier param-shape rejection (also -32602) — the message
         // must say "Unknown tool" to prove it took the registry path.
         let error = response.error.expect("empty name must be -32602");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("Unknown tool"),
             "must reach the registry as an unknown tool, not an earlier param rejection, got: {}",
@@ -5309,14 +5260,12 @@ rbac:
             "name": "ssh_ad_domain_info",
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         let error = response
             .error
             .expect("a disabled-group tool must still be -32602, not an isError result");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("active_directory"),
             "must name the group that gates it, got: {}",
@@ -5342,9 +5291,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5362,9 +5309,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
     }
@@ -5374,9 +5319,7 @@ rbac:
         let server = create_test_server();
         let params = json!([1, 2, 3]); // Array instead of object
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_some());
     }
@@ -5386,7 +5329,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_returns_array() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5396,11 +5339,11 @@ rbac:
     #[tokio::test]
     async fn test_resources_read_missing_params() {
         let server = create_test_server();
-        let response = server.handle_resources_read(Some(json!(1)), None).await;
+        let response = answered(server.handle_resources_read(None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     #[tokio::test]
@@ -5410,9 +5353,7 @@ rbac:
             "uri": "invalid://not-a-resource"
         });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         // Should return error for unknown resource type
         assert!(response.error.is_some());
@@ -5476,7 +5417,7 @@ rbac:
     #[tokio::test]
     async fn tools_list_never_advertises_task_support() {
         let server = create_test_server();
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().expect("a tools array");
@@ -6966,9 +6907,11 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6992,9 +6935,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7033,9 +6978,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7062,9 +7009,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7121,14 +7070,16 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         let error = response
             .error
             .expect("a tool that is not registered must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(error.message.contains("ssh_vuln_scan"));
     }
 
@@ -7142,9 +7093,11 @@ rbac:
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
         });
-        let call_response = server
-            .handle_tools_call(Some(json!(1)), Some(call_params), None, Some(&session))
-            .await;
+        let call_response = called(
+            server
+                .handle_tools_call(Some(call_params), None, Some(&session))
+                .await,
+        );
         let task_id = call_response.result.unwrap()["taskId"]
             .as_str()
             .unwrap()
@@ -7154,9 +7107,11 @@ rbac:
         let get_params = json!({"taskId": task_id});
         // Small delay to let the worker potentially finish
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let response = server
-            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(2)), Some(get_params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(get_params))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7170,12 +7125,14 @@ rbac:
         let server = create_test_server();
         let params = json!({"taskId": "nonexistent-id"});
 
-        let response = server
-            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     #[tokio::test]
@@ -7188,24 +7145,20 @@ rbac:
             .unwrap();
 
         let params = json!({"taskId": task_id});
-        let response = server
-            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        // EMPTY ack plus the discriminator, and nothing else: `CancelTaskResult
-        // = Result`. The pre-3.0.0 handler echoed the whole `TaskInfo`, which
-        // invited clients to read a status the spec calls eventually
-        // consistent from the one response that cannot carry a fresh one.
-        assert_eq!(result["resultType"], "complete");
-        assert!(result.get("taskId").is_none(), "{result}");
-        assert!(result.get("status").is_none(), "{result}");
-        assert_eq!(
-            result.as_object().map(serde_json::Map::len),
-            Some(1),
-            "the ack carries exactly one key: {result}"
-        );
+        // EMPTY ack: `CancelTaskResult = Result`, so the handler answers
+        // nothing and the SDK writes the empty result (the discriminator and
+        // the name of the server; `sdk::tests` pins it on the wire). The
+        // pre-3.0.0 handler echoed the whole `TaskInfo`, which invited
+        // clients to read a status the spec calls eventually consistent from
+        // the one response that cannot carry a fresh one.
+        assert_eq!(response.result, Some(Value::Null));
 
         // The intent still took effect where it belongs.
         assert_eq!(
@@ -7224,15 +7177,17 @@ rbac:
         let server = create_test_server();
         let params = json!({"taskId": "no-such-task"});
 
-        let response = server
-            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         // The only case that is still an error, now that a terminal task is
         // acknowledged. `assert_eq!` on the code: `is_some()` would keep
         // passing if every cancel started erroring again.
         let error = response.error.expect("an unknown taskId is an error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(error.message.contains("no-such-task"), "{}", error.message);
     }
 
@@ -7241,14 +7196,12 @@ rbac:
         let server = create_test_server();
         let params = json!({ "cursor": "not-a-number" });
 
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         let error = response
             .error
             .expect("a non-numeric tools/list cursor must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("not-a-number"),
             "error must name the offending cursor, got: {}",
@@ -7265,9 +7218,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let call_response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let call_response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         // FLAT: taskId at the root of `result`, no nested `task` object.
         let task_id = call_response.result.unwrap()["taskId"]
             .as_str()
@@ -7277,13 +7232,11 @@ rbac:
         // Each call answers immediately; the CLIENT loops, not the server.
         let mut terminal = json!(null);
         for _ in 0..200 {
-            let response = server
-                .handle_tasks_get(
-                    Some(&Principal::Stdio),
-                    Some(json!(2)),
-                    Some(json!({"taskId": task_id})),
-                )
-                .await;
+            let response = answered(
+                server
+                    .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                    .await,
+            );
             assert!(response.error.is_none());
             let body = response.result.unwrap();
             // "complete" on EVERY turn, including while still `working`:
@@ -7304,8 +7257,13 @@ rbac:
             "worker never reached a terminal state within 2s"
         );
         assert_eq!(terminal["resultType"], "complete");
-        // `related-task` is gone: it was emitted only by `tasks/result`.
-        assert!(terminal.get("_meta").is_none());
+        // `related-task` is gone: it was emitted only by `tasks/result`. What
+        // `_meta` holds is the name of the server, as on every result.
+        let meta = terminal["_meta"].as_object().expect("a `_meta`");
+        assert_eq!(
+            meta.keys().collect::<Vec<_>>(),
+            [crate::mcp::request_meta::keys::SERVER_INFO]
+        );
 
         // The payload folded in from the deleted `tasks/result` — and the
         // correspondence the five `tasks/get` MUSTs demand: a completed task
@@ -7346,20 +7304,20 @@ rbac:
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
         });
-        let call = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let call = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         let task_id = call.result.unwrap()["taskId"].as_str().unwrap().to_string();
 
         let mut body = json!(null);
         for _ in 0..200 {
-            let response = server
-                .handle_tasks_get(
-                    Some(&Principal::Stdio),
-                    Some(json!(2)),
-                    Some(json!({"taskId": task_id})),
-                )
-                .await;
+            let response = answered(
+                server
+                    .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                    .await,
+            );
             let snapshot = response.result.expect("tasks/get always answers");
             if snapshot["status"] != "working" {
                 body = snapshot;
@@ -7402,9 +7360,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         let task_id = response.result.unwrap()["taskId"]
             .as_str()
             .unwrap()
@@ -7460,16 +7420,14 @@ rbac:
             .await
             .unwrap();
 
-        let response = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            server.handle_tasks_get(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": task_id})),
-            ),
-        )
-        .await
-        .expect("tasks/get must not block on a working task");
+        let response = answered(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                server.handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id}))),
+            )
+            .await
+            .expect("tasks/get must not block on a working task"),
+        );
 
         assert!(response.error.is_none());
         let body = response.result.unwrap();
@@ -7511,26 +7469,22 @@ rbac:
             )
             .await;
 
-        let response = server
-            .handle_tasks_cancel(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": task_id})),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none(), "{:?}", response.error);
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
+        assert_eq!(response.result, Some(Value::Null), "an empty ack");
 
-        let snapshot = server
-            .handle_tasks_get(
-                Some(&Principal::Stdio),
-                Some(json!(2)),
-                Some(json!({"taskId": task_id})),
-            )
-            .await
-            .result
-            .expect("the task is still readable");
+        let snapshot = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        )
+        .result
+        .expect("the task is still readable");
         assert_eq!(
             snapshot["status"], "completed",
             "a late cancellation must not rewrite a finished task: {snapshot}"
@@ -7554,16 +7508,14 @@ rbac:
             .await
             .unwrap();
 
-        let response = server
-            .handle_tasks_cancel(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": task_id})),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none(), "{:?}", response.error);
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
+        assert_eq!(response.result, Some(Value::Null), "an empty ack");
         assert_eq!(
             server
                 .task_store
@@ -7592,9 +7544,11 @@ rbac:
             .await;
 
         let params = json!({"taskId": task_id});
-        let response = server
-            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7626,13 +7580,11 @@ rbac:
             .await
             .unwrap();
 
-        let response = server
-            .handle_tasks_get(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": task_id})),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         // A cancelled task is reported, not errored on.
         assert!(response.error.is_none());
@@ -7652,16 +7604,17 @@ rbac:
     #[tokio::test]
     async fn tasks_get_unknown_id_still_says_not_found() {
         let server = create_test_server();
-        let response = server
-            .handle_tasks_get(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": "no-such-task"})),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(
+                    Some(&Principal::Stdio),
+                    Some(json!({"taskId": "no-such-task"})),
+                )
+                .await,
+        );
 
         let error = response.error.expect("unknown task is an error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("Task not found"),
             "got: {}",
@@ -7700,16 +7653,18 @@ rbac:
         // `handle_tools_call`), it is never spawned itself. Wrap it in a
         // timeout so that misplacement fails as a readable assertion
         // instead of hanging the test (and CI) forever.
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            server.handle_tools_call(Some(json!(1)), Some(params), None, Some(&session)),
-        )
-        .await
-        .expect(
-            "handle_tools_call never returned — the concurrency permit is \
-             likely being acquired before tokio::spawn (in the dispatch \
-             path) instead of inside the spawned worker, so the enclosing \
-             request itself blocked on the permits this test is holding",
+        let response = called(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                server.handle_tools_call(Some(params), None, Some(&session)),
+            )
+            .await
+            .expect(
+                "handle_tools_call never returned — the concurrency permit is \
+                 likely being acquired before tokio::spawn (in the dispatch \
+                 path) instead of inside the spawned worker, so the enclosing \
+                 request itself blocked on the permits this test is holding",
+            ),
         );
         let task_id = response.result.unwrap()["taskId"]
             .as_str()
@@ -7774,13 +7729,11 @@ rbac:
             )
             .await;
 
-        let response = server
-            .handle_tasks_get(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({"taskId": task_id})),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let body = response.result.unwrap();
@@ -7801,24 +7754,24 @@ rbac:
     async fn test_tasks_get_missing_params() {
         let server = create_test_server();
 
-        let response = server
-            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), None)
-            .await;
+        let response = answered(server.handle_tasks_get(Some(&Principal::Stdio), None).await);
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     #[tokio::test]
     async fn test_tasks_cancel_missing_params() {
         let server = create_test_server();
 
-        let response = server
-            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), None)
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), None)
+                .await,
+        );
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     // ============== Resources List/Read Tests ==============
@@ -7826,7 +7779,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_contains_expected_resources() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7844,7 +7797,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_resources_have_required_fields() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         let result = response.result.unwrap();
         let resources = result["resources"].as_array().unwrap();
@@ -7856,25 +7809,11 @@ rbac:
     }
 
     #[tokio::test]
-    async fn test_resources_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_resources_list(None).await;
-
-        assert!(response.error.is_none());
-        // G-3: `"id": null` must be present, not omitted.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    #[tokio::test]
     async fn test_resources_read_valid_history_uri() {
         let server = create_test_server();
         let params = json!({ "uri": "history://recent" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7886,9 +7825,7 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "health://server" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7905,15 +7842,13 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "ftp://server/file" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
         assert!(error.message.contains("ftp"));
         assert_eq!(
-            error.code, -32602,
+            error.code.0, -32602,
             "an unroutable scheme is Invalid params, not Internal error"
         );
     }
@@ -7925,12 +7860,10 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "health://wrong-target" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("health://wrong-target must fail");
-        assert_eq!(error.code, -32602, "message was: {}", error.message);
+        assert_eq!(error.code.0, -32602, "message was: {}", error.message);
     }
 
     /// Fix round 1 (audit 2026-08-19, task 33 follow-up): `UnknownHost` is a
@@ -7941,12 +7874,10 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "file://nosuchhost/etc/passwd" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("unknown host must fail");
-        assert_eq!(error.code, -32602, "message was: {}", error.message);
+        assert_eq!(error.code.0, -32602, "message was: {}", error.message);
         assert!(error.message.contains("nosuchhost"), "{}", error.message);
     }
 
@@ -8028,13 +7959,11 @@ rbac:
         );
 
         // The next call must hit the exhausted bucket.
-        let response = server
-            .handle_resources_read(Some(json!(2)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("exhausted rate limit must fail");
         assert_eq!(
-            error.code, -32603,
+            error.code.0, -32603,
             "a rate limit is not a caller mistake, message was: {}",
             error.message
         );
@@ -8050,13 +7979,11 @@ rbac:
         let server = create_test_server();
         let params = json!([1, 2, 3]); // Array instead of object
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     // ============== Resource Templates Tests ==============
@@ -8064,25 +7991,13 @@ rbac:
     #[test]
     fn test_resource_templates_list_empty_hosts() {
         let server = create_test_server();
-        let response = server.handle_resource_templates_list(Some(json!(1)));
+        let response = answered(server.handle_resource_templates_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
         let templates = result["resourceTemplates"].as_array().unwrap();
         // No hosts configured, so no templates
         assert_eq!(templates.first(), None);
-    }
-
-    #[test]
-    fn test_resource_templates_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_resource_templates_list(None);
-
-        assert!(response.error.is_none());
-        // G-3: `"id": null` must be present, not omitted.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
     }
 
     /// Build a server whose config has exactly one host, so the
@@ -8153,7 +8068,7 @@ rbac:
     #[tokio::test]
     async fn test_published_resource_templates_all_have_a_handler() {
         let server = create_test_server_with_host("prod");
-        let response = server.handle_resource_templates_list(Some(json!(1)));
+        let response = answered(server.handle_resource_templates_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8204,17 +8119,16 @@ rbac:
         // (`-32602`, "unroutable scheme"). Any other failure proves the URI
         // was recognized and dispatched to the file handler, which is what
         // "the template resolves" means.
-        let read_response = server
-            .handle_resources_read(
-                Some(json!(2)),
-                Some(json!({ "uri": "file://prod/etc/hosts" })),
-            )
-            .await;
+        let read_response = answered(
+            server
+                .handle_resources_read(Some(json!({ "uri": "file://prod/etc/hosts" })))
+                .await,
+        );
         let error = read_response
             .error
             .expect("no real SSH backend in this test, so the read itself must fail");
         assert_ne!(
-            error.code, -32602,
+            error.code.0, -32602,
             "a -32602 here would mean the URI was rejected as unroutable, \
              exactly like the old phantom ssh:// template -- got: {}",
             error.message
@@ -8549,11 +8463,8 @@ rbac:
             "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
         });
 
-        let response = McpServer::handle_initialize(Some(json!(1)), Some(&params));
-
-        assert!(response.result.is_none(), "initialize must not succeed");
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
+        let error = McpServer::handle_initialize(Some(&params));
+        assert_eq!(error.code.0, -32601);
         assert!(
             error.message.starts_with("Method not found: initialize"),
             "{}",
@@ -8578,20 +8489,16 @@ rbac:
     fn test_legacy_initialize_malformed_params_still_echoes_version() {
         let params = json!({"protocolVersion": "2024-11-05"});
 
-        let response = McpServer::handle_initialize(Some(json!(2)), Some(&params));
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
+        let error = McpServer::handle_initialize(Some(&params));
+        assert_eq!(error.code.0, -32601);
         assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
     }
 
     /// No params at all: still `-32601`, with an empty `requested`.
     #[test]
     fn test_legacy_initialize_without_params() {
-        let response = McpServer::handle_initialize(Some(json!(3)), None);
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32601);
+        let error = McpServer::handle_initialize(None);
+        assert_eq!(error.code.0, -32601);
         assert_eq!(error.data.unwrap()["requested"], json!(""));
     }
 
@@ -8608,36 +8515,30 @@ rbac:
             .await
             .unwrap();
 
-        let response = server
-            .handle_tasks_update(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({
-                    "taskId": task_id,
-                    "inputResponses": {
-                        "never-issued": { "action": "accept", "content": { "input": "Luca" } }
-                    }
-                })),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_update(
+                    Some(&Principal::Stdio),
+                    Some(json!({
+                        "taskId": task_id,
+                        "inputResponses": {
+                            "never-issued": { "action": "accept", "content": { "input": "Luca" } }
+                        }
+                    })),
+                )
+                .await,
+        );
 
         assert!(response.error.is_none(), "{:?}", response.error);
-        let result = response.result.expect("an ack");
-        // An empty acknowledgement carries no PAYLOAD: the discriminator is
-        // its only member here. On the wire it gains the `_meta` that names
-        // the server, which `sdk::tests::every_result_names_the_server` pins.
-        let keys: Vec<&str> = result
-            .as_object()
-            .expect("an object result")
-            .keys()
-            .map(String::as_str)
-            .collect();
+        // An empty acknowledgement carries no PAYLOAD: the handler answers
+        // nothing. On the wire the SDK writes the discriminator and the
+        // `_meta` that names the server, which
+        // `sdk::tests::every_result_names_the_server` pins.
         assert_eq!(
-            keys,
-            ["resultType"],
-            "UpdateTaskResult is an empty acknowledgement: {result}"
+            response.result,
+            Some(Value::Null),
+            "UpdateTaskResult is an empty acknowledgement"
         );
-        assert_eq!(result["resultType"], "complete");
 
         // A no-op is a no-op: the task must be exactly where it was.
         let info = server
@@ -8654,16 +8555,17 @@ rbac:
     async fn tasks_update_on_an_unknown_task_is_invalid_params() {
         let server = create_test_server();
 
-        let response = server
-            .handle_tasks_update(
-                Some(&Principal::Stdio),
-                Some(json!(1)),
-                Some(json!({ "taskId": "no-such-task", "inputResponses": {} })),
-            )
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_update(
+                    Some(&Principal::Stdio),
+                    Some(json!({ "taskId": "no-such-task", "inputResponses": {} })),
+                )
+                .await,
+        );
 
         let error = response.error.expect("unknown taskId is an error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(error.message.contains("no-such-task"), "{}", error.message);
     }
 
@@ -8681,13 +8583,15 @@ rbac:
             "test://nonexistent-resource-for-conformance-testing",
             "file://no-such-host/etc/hostname",
         ] {
-            let response = server
-                .handle_resources_read(Some(json!(1)), Some(json!({ "uri": uri })))
-                .await;
+            let response = answered(
+                server
+                    .handle_resources_read(Some(json!({ "uri": uri })))
+                    .await,
+            );
 
             assert!(response.result.is_none(), "{uri}: {:?}", response.result);
             let error = response.error.expect("a refusal");
-            assert_eq!(error.code, -32602, "{uri}: {error:?}");
+            assert_eq!(error.code.0, -32602, "{uri}: {error:?}");
             assert_eq!(
                 error.data.expect("data.uri")["uri"],
                 json!(uri),
@@ -8707,13 +8611,10 @@ rbac:
     fn test_completion_complete_returns_the_providers_values() {
         let server = create_test_server();
 
-        let response = server.handle_completions_complete(
-            Some(json!(1)),
-            Some(json!({
-                "ref": { "type": "ref/prompt", "name": "diagnose_host" },
-                "argument": { "name": "environment", "value": "" }
-            })),
-        );
+        let response = answered(server.handle_completions_complete(Some(json!({
+            "ref": { "type": "ref/prompt", "name": "diagnose_host" },
+            "argument": { "name": "environment", "value": "" }
+        }))));
 
         assert!(response.error.is_none(), "error: {:?}", response.error);
         let result = response.result.unwrap();
@@ -8734,13 +8635,10 @@ rbac:
     /// The `completion` member of the answer to a `host` completion for
     /// `prefix`, asked through `reference`.
     fn host_completion(server: &McpServer, reference: &Value, prefix: &str) -> Value {
-        let response = server.handle_completions_complete(
-            Some(json!(1)),
-            Some(json!({
-                "ref": reference,
-                "argument": { "name": "host", "value": prefix }
-            })),
-        );
+        let response = answered(server.handle_completions_complete(Some(json!({
+            "ref": reference,
+            "argument": { "name": "host", "value": prefix }
+        }))));
         assert!(response.error.is_none(), "error: {:?}", response.error);
         response.result.expect("a result")["completion"].clone()
     }
@@ -8857,22 +8755,22 @@ rbac:
     #[test]
     fn test_completions_complete_missing_params() {
         let server = create_test_server();
-        let response = server.handle_completions_complete(Some(json!(1)), None);
+        let response = answered(server.handle_completions_complete(None));
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     #[test]
     fn test_completions_complete_invalid_params() {
         let server = create_test_server();
         let params = json!({ "invalid": "structure" });
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
+        let response = answered(server.handle_completions_complete(Some(params)));
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     #[test]
@@ -8889,7 +8787,7 @@ rbac:
             }
         });
 
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
+        let response = answered(server.handle_completions_complete(Some(params)));
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8912,7 +8810,7 @@ rbac:
             }
         });
 
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
+        let response = answered(server.handle_completions_complete(Some(params)));
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8927,9 +8825,7 @@ rbac:
 
         // First page with cursor "0"
         let params = json!({ "cursor": "0" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8944,9 +8840,7 @@ rbac:
 
         // Cursor way past the end
         let params = json!({ "cursor": "999999" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8965,9 +8859,7 @@ rbac:
         let server = create_test_server();
 
         let params = json!({ "cursor": usize::MAX.to_string() });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         assert!(response.error.is_none(), "got: {:?}", response.error);
         let result = response.result.unwrap();
@@ -8979,7 +8871,7 @@ rbac:
     async fn test_tools_list_no_cursor_returns_all() {
         let server = create_test_server();
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
 

@@ -8,10 +8,11 @@
 //! The SDK's model of the protocol (`rmcp::model`: data, which runs nothing)
 //! is named by a closed list of files besides, and
 //! `tests/architecture_rules.rs` holds the crate to both. This module
-//! implements the SDK's
-//! `ServerHandler` by handing each request to the application handler
-//! `McpServer` already has for it (`handle_tools_call`, `handle_discover`, …)
-//! and translating what comes back into the SDK's model.
+//! implements the SDK's `ServerHandler` by handing each request to the
+//! application handler `McpServer` has for it (`handle_tools_call`,
+//! `handle_discover`, …). What comes back is already the SDK's: the result
+//! of the method in its model, or its `ErrorData` (see `answer.rs`, where a
+//! result enters that model). Nothing is translated here.
 //!
 //! It is a child module of `server` because those handlers are private to it.
 //!
@@ -42,16 +43,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-    CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
-    CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
-    DiscoverResult, ErrorCode, Extensions, GetExtensions, GetMeta, GetPromptRequestParams,
-    GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult, Implementation,
-    InitializeRequestParams, InitializeResult, InputRequiredResult, JsonRpcMessage,
+    CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelledNotification,
+    CancelledNotificationParam, ClientNotification, ClientRequest, CompleteRequestParams,
+    CompleteResult, CustomRequest, CustomResult, DiscoverResult, ErrorCode, Extensions,
+    GetExtensions, GetMeta, GetPromptRequestParams, GetPromptResponse, GetTaskParams,
+    GetTaskResult, Implementation, InitializeRequestParams, InitializeResult, JsonRpcMessage,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, RequestId, ServerCapabilities, ServerConfig, ServerNotification,
-    ServerResult, SubscriptionFilter, UpdateTaskParams,
+    RequestId, ServerCapabilities, ServerConfig, ServerNotification, ServerResult,
+    SubscriptionFilter, UpdateTaskParams,
 };
 use rmcp::service::{
     MaybeSendFuture, NotificationContext, Peer, RequestContext, RoleServer, RxJsonRpcMessage,
@@ -61,7 +61,6 @@ use rmcp::transport::Transport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, ServerHandler, Service};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, SemaphorePermit, mpsc};
@@ -70,9 +69,11 @@ use tracing::level_filters::LevelFilter;
 use tracing::{Instrument, Span, debug, error, warn};
 
 use super::McpServer;
+use super::answer;
 use crate::domain::Principal;
 use crate::mcp::notifications::{Inbox, Outbox};
-use crate::mcp::protocol::{JsonRpcError, JsonRpcResponse, SERVER_NAME, SERVER_VERSION};
+use crate::mcp::protocol::{SERVER_NAME, SERVER_VERSION};
+use crate::mcp::refusals;
 use crate::mcp::request_meta::{RequestMeta, keys};
 use crate::mcp::session_context::SessionContext;
 use crate::mcp::subscriptions::{SubscriptionFilter as RegistryFilter, SubscriptionRegistry};
@@ -316,7 +317,7 @@ impl BridgeHandler {
     ) -> Result<SemaphorePermit<'_>, ErrorData> {
         tokio::select! {
             biased;
-            () = context.ct.cancelled() => Err(error_data(JsonRpcError::cancelled(None))),
+            () = context.ct.cancelled() => Err(refusals::cancelled()),
             permit = self.server.concurrent_limit.acquire() => permit
                 .map_err(|_| ErrorData::internal_error("the server is shutting down", None)),
         }
@@ -422,7 +423,7 @@ impl Service<RoleServer> for OnAStream {
                 .get_or_insert_default()
                 .0
                 .entry(keys::SERVER_INFO)
-                .or_insert_with(McpServer::result_server_info);
+                .or_insert_with(answer::server_info);
         }
         Ok(result)
     }
@@ -792,11 +793,6 @@ fn client_id(context: &RequestContext<RoleServer>) -> &RequestId {
         .map_or(&context.id, |admission| &admission.client)
 }
 
-/// The JSON-RPC id of the request, in the form the application handlers take.
-fn request_id(context: &RequestContext<RoleServer>) -> Option<Value> {
-    serde_json::to_value(client_id(context)).ok()
-}
-
 fn request_span(context: &RequestContext<RoleServer>, method: &'static str) -> Span {
     tracing::info_span!("mcp.request", id = ?LoggedId(client_id(context)), method)
 }
@@ -823,12 +819,6 @@ impl std::fmt::Debug for LoggedId<'_> {
     }
 }
 
-/// Re-encode a value of one model as a value of the other. Both models
-/// describe the same wire format, so the JSON form is the common ground.
-fn recode<T: Serialize, U: DeserializeOwned>(value: &T) -> Result<U, serde_json::Error> {
-    serde_json::from_value(serde_json::to_value(value)?)
-}
-
 /// The `params` object an application handler expects, rebuilt from the
 /// SDK's typed params. `_meta` is taken from the request context: that is
 /// where the SDK keeps the envelope it validated.
@@ -848,53 +838,6 @@ fn params_of<T: Serialize>(
         map.insert("_meta".to_owned(), meta);
     }
     Ok(params)
-}
-
-fn error_data(error: JsonRpcError) -> ErrorData {
-    ErrorData::new(ErrorCode(error.code), error.message, error.data)
-}
-
-fn invalid_result(error: &serde_json::Error) -> ErrorData {
-    ErrorData::internal_error(
-        format!("the result does not fit the protocol model: {error}"),
-        None,
-    )
-}
-
-/// The outcome of an application handler, split into the JSON of its result
-/// or its error. Server identity is stamped on the result first, as it is on
-/// every result this server returns.
-fn outcome(response: JsonRpcResponse) -> Result<Value, ErrorData> {
-    let response = McpServer::stamp_server_info(response);
-    match response.error {
-        Some(error) => Err(error_data(error)),
-        None => Ok(response.result.unwrap_or(Value::Null)),
-    }
-}
-
-/// The result of an application handler, in the SDK's model.
-fn into_result<T: DeserializeOwned>(response: JsonRpcResponse) -> Result<T, ErrorData> {
-    serde_json::from_value(outcome(response)?).map_err(|error| invalid_result(&error))
-}
-
-/// For the methods whose result is empty in the SDK's model.
-fn into_empty(response: JsonRpcResponse) -> Result<(), ErrorData> {
-    outcome(response).map(|_| ())
-}
-
-/// A `tools/call` answers one of three results, told apart by `resultType`.
-fn into_call_tool_response(response: JsonRpcResponse) -> Result<CallToolResponse, ErrorData> {
-    let result = outcome(response)?;
-    let decoded = match result.get("resultType").and_then(Value::as_str) {
-        Some("input_required") => {
-            serde_json::from_value::<InputRequiredResult>(result).map(CallToolResponse::from)
-        }
-        Some("task") => {
-            serde_json::from_value::<CreateTaskResult>(result).map(CallToolResponse::from)
-        }
-        _ => serde_json::from_value::<CallToolResult>(result).map(CallToolResponse::from),
-    };
-    decoded.map_err(|error| invalid_result(&error))
 }
 
 /// Hand one notification of a request's channel to the SDK peer. A peer
@@ -991,10 +934,11 @@ impl ServerHandler for BridgeHandler {
             .try_read()
             .map_or(0, |config| config.hosts.len());
         let declared = McpServer::capabilities(Some(McpServer::server_extensions(host_count)));
-        let capabilities = recode::<_, ServerCapabilities>(&declared).unwrap_or_else(|error| {
-            warn!(%error, "declared capabilities do not fit the protocol model");
-            ServerCapabilities::default()
-        });
+        let capabilities =
+            answer::recode::<_, ServerCapabilities>(&declared).unwrap_or_else(|error| {
+                warn!(%error, "declared capabilities do not fit the protocol model");
+                ServerCapabilities::default()
+            });
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(SERVER_NAME, SERVER_VERSION))
             .with_protocol_version(ProtocolVersion::V_2026_07_28)
@@ -1009,13 +953,10 @@ impl ServerHandler for BridgeHandler {
     fn initialize(
         &self,
         request: InitializeRequestParams,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<InitializeResult, ErrorData>> + MaybeSendFuture + '_ {
         let params = json!({ "protocolVersion": request.protocol_version.as_str() });
-        std::future::ready(into_result(McpServer::handle_initialize(
-            request_id(&context),
-            Some(&params),
-        )))
+        std::future::ready(Err(McpServer::handle_initialize(Some(&params))))
     }
 
     /// A request the SDK could not read as one of the methods it knows. Its
@@ -1033,23 +974,20 @@ impl ServerHandler for BridgeHandler {
     fn on_custom_request(
         &self,
         request: CustomRequest,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CustomResult, ErrorData>> + MaybeSendFuture + '_ {
         let CustomRequest { method, params, .. } = request;
         let refusal = if method == INITIALIZE_METHOD {
-            into_result(McpServer::handle_initialize(
-                request_id(&context),
-                params.as_ref(),
-            ))
+            McpServer::handle_initialize(params.as_ref())
         } else if METHODS_WITH_PARAMS.contains(&method.as_str()) {
-            Err(ErrorData::invalid_params(
+            ErrorData::invalid_params(
                 format!("the params of this request do not fit {method}"),
                 None,
-            ))
+            )
         } else {
-            Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method, None))
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method, None)
         };
-        std::future::ready(refusal)
+        std::future::ready(Err(refusal))
     }
 
     async fn discover(
@@ -1063,11 +1001,7 @@ impl ServerHandler for BridgeHandler {
                 Exchange::Full { caller } => Some(self.quiet_session(caller, &context)),
                 Exchange::AnswerOnly { .. } => None,
             };
-            let response = self
-                .server
-                .handle_discover(request_id(&context), session.as_ref())
-                .await;
-            into_result(response)
+            self.server.handle_discover(session.as_ref()).await
         }
         .instrument(span)
         .await
@@ -1084,11 +1018,7 @@ impl ServerHandler for BridgeHandler {
             let params = request
                 .and_then(|params| params.cursor)
                 .map(|cursor| json!({ "cursor": cursor }));
-            let response = self
-                .server
-                .handle_tools_list(request_id(&context), params.as_ref())
-                .await;
-            into_result(response)
+            self.server.handle_tools_list(params.as_ref()).await
         }
         .instrument(span)
         .await
@@ -1110,16 +1040,10 @@ impl ServerHandler for BridgeHandler {
                     // no way to notify. The token still ends the call when
                     // its caller goes away, which over Streamable HTTP is how
                     // a request is cancelled.
-                    let response = self
+                    return self
                         .server
-                        .handle_tools_call(
-                            request_id(&context),
-                            Some(params),
-                            Some(context.ct.clone()),
-                            None,
-                        )
+                        .handle_tools_call(Some(params), Some(context.ct.clone()), None)
                         .await;
-                    return into_call_tool_response(response);
                 }
             };
             let (notification_tx, notifications) = mpsc::channel(NOTIFICATION_BUFFER);
@@ -1132,12 +1056,7 @@ impl ServerHandler for BridgeHandler {
             let call = async {
                 let response = self
                     .server
-                    .handle_tools_call(
-                        request_id(&context),
-                        Some(params),
-                        Some(context.ct.clone()),
-                        Some(&session),
-                    )
+                    .handle_tools_call(Some(params), Some(context.ct.clone()), Some(&session))
                     .await;
                 // The command is over, and its slot goes back now: what is
                 // left is waiting for the client to read, and no other
@@ -1166,7 +1085,7 @@ impl ServerHandler for BridgeHandler {
                 });
             }
 
-            into_call_tool_response(response)
+            response
         }
         .instrument(span)
         .await
@@ -1180,7 +1099,7 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "prompts/list");
         async {
             let _permit = self.permit(&context).await?;
-            into_result(self.server.handle_prompts_list(request_id(&context)))
+            self.server.handle_prompts_list()
         }
         .instrument(span)
         .await
@@ -1195,11 +1114,10 @@ impl ServerHandler for BridgeHandler {
         async {
             let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
-            let response = self
-                .server
-                .handle_prompts_get(request_id(&context), Some(params))
-                .await;
-            into_result::<GetPromptResult>(response).map(GetPromptResponse::from)
+            self.server
+                .handle_prompts_get(Some(params))
+                .await
+                .map(GetPromptResponse::from)
         }
         .instrument(span)
         .await
@@ -1213,11 +1131,7 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "resources/list");
         async {
             let _permit = self.permit(&context).await?;
-            into_result(
-                self.server
-                    .handle_resources_list(request_id(&context))
-                    .await,
-            )
+            self.server.handle_resources_list().await
         }
         .instrument(span)
         .await
@@ -1231,10 +1145,7 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "resources/templates/list");
         async {
             let _permit = self.permit(&context).await?;
-            into_result(
-                self.server
-                    .handle_resource_templates_list(request_id(&context)),
-            )
+            self.server.handle_resource_templates_list()
         }
         .instrument(span)
         .await
@@ -1249,11 +1160,10 @@ impl ServerHandler for BridgeHandler {
         async {
             let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
-            let response = self
-                .server
-                .handle_resources_read(request_id(&context), Some(params))
-                .await;
-            into_result::<ReadResourceResult>(response).map(ReadResourceResponse::from)
+            self.server
+                .handle_resources_read(Some(params))
+                .await
+                .map(ReadResourceResponse::from)
         }
         .instrument(span)
         .await
@@ -1268,10 +1178,7 @@ impl ServerHandler for BridgeHandler {
         async {
             let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
-            into_result(
-                self.server
-                    .handle_completions_complete(request_id(&context), Some(params)),
-            )
+            self.server.handle_completions_complete(Some(params))
         }
         .instrument(span)
         .await
@@ -1290,15 +1197,9 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "tasks/get");
         async {
             let params = params_of(&request, &context)?;
-            let response = self
-                .server
-                .handle_tasks_get(
-                    self.caller(&context).as_ref(),
-                    request_id(&context),
-                    Some(params),
-                )
-                .await;
-            into_result(response)
+            self.server
+                .handle_tasks_get(self.caller(&context).as_ref(), Some(params))
+                .await
         }
         .instrument(span)
         .await
@@ -1312,15 +1213,9 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "tasks/update");
         async {
             let params = params_of(&request, &context)?;
-            let response = self
-                .server
-                .handle_tasks_update(
-                    self.caller(&context).as_ref(),
-                    request_id(&context),
-                    Some(params),
-                )
-                .await;
-            into_empty(response)
+            self.server
+                .handle_tasks_update(self.caller(&context).as_ref(), Some(params))
+                .await
         }
         .instrument(span)
         .await
@@ -1334,15 +1229,9 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "tasks/cancel");
         async {
             let params = params_of(&request, &context)?;
-            let response = self
-                .server
-                .handle_tasks_cancel(
-                    self.caller(&context).as_ref(),
-                    request_id(&context),
-                    Some(params),
-                )
-                .await;
-            into_empty(response)
+            self.server
+                .handle_tasks_cancel(self.caller(&context).as_ref(), Some(params))
+                .await
         }
         .instrument(span)
         .await
@@ -1410,6 +1299,7 @@ mod tests {
         AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
     };
 
+    use super::super::answer::{Answer, first_difference};
     use super::super::tests::{create_test_server, test_config};
     use super::*;
     use crate::mcp::notifications;
@@ -1647,61 +1537,25 @@ mod tests {
             .with_request_meta(RequestMeta::from_params(Some(params)))
     }
 
-    /// Where two JSON values first differ, as a path and the two values
-    /// there; `None` when they are equal. A whole `tools/list` page printed
-    /// twice by `assert_eq!` says nothing readable.
-    fn first_difference(path: &str, wire: &Value, direct: &Value) -> Option<String> {
-        match (wire, direct) {
-            (Value::Object(wire), Value::Object(direct)) => {
-                for (key, expected) in direct {
-                    let here = format!("{path}/{key}");
-                    match wire.get(key) {
-                        Some(actual) => {
-                            if let Some(found) = first_difference(&here, actual, expected) {
-                                return Some(found);
-                            }
-                        }
-                        None => return Some(format!("{here}: dropped, was {expected}")),
-                    }
-                }
-                wire.iter()
-                    .find(|(key, _)| !direct.contains_key(*key))
-                    .map(|(key, added)| format!("{path}/{key}: added, is {added}"))
-            }
-            (Value::Array(wire), Value::Array(direct)) => {
-                if wire.len() != direct.len() {
-                    return Some(format!(
-                        "{path}: {} items, were {}",
-                        wire.len(),
-                        direct.len()
-                    ));
-                }
-                wire.iter()
-                    .zip(direct)
-                    .enumerate()
-                    .find_map(|(index, (actual, expected))| {
-                        first_difference(&format!("{path}/{index}"), actual, expected)
-                    })
-            }
-            _ if wire == direct => None,
-            _ => Some(format!("{path}: is {wire}, was {direct}")),
-        }
-    }
-
-    /// The result on the wire must be the one the application handler built:
-    /// the SDK's typed model in between may neither drop nor alter a field.
+    /// The result on the wire must be the one the application handler
+    /// answered: the SDK may neither drop nor alter a member on its way out.
+    /// That the SDK's model holds all of what the handler computed is checked
+    /// where the result enters it (`answer::answer`, in every build the
+    /// tests run). A whole `tools/list` page printed twice by `assert_eq!`
+    /// says nothing readable, hence the path of the first difference.
     #[track_caller]
     fn assert_unchanged(wire: &Value, direct: &Value) {
         if let Some(difference) = first_difference("result", wire, direct) {
-            panic!("the SDK model changed the result at {difference}");
+            panic!("the SDK changed the result at {difference}");
         }
     }
 
-    /// The JSON an application handler's result has on the wire.
-    fn direct_result(response: JsonRpcResponse) -> Value {
-        let response = McpServer::stamp_server_info(response);
-        assert!(response.error.is_none(), "{:?}", response.error);
-        response.result.expect("a result")
+    /// The JSON of what an application handler answered.
+    fn direct_result<T: Serialize>(answer: Answer<T>) -> Value {
+        match answer {
+            Ok(result) => serde_json::to_value(result).expect("a result is JSON"),
+            Err(error) => panic!("a result was expected: {error:?}"),
+        }
     }
 
     /// The caller of a transport that identifies nobody: Streamable HTTP
@@ -1742,7 +1596,7 @@ mod tests {
         let server = shared_server();
         let params = with_envelope(json!({}));
         let session = direct_session(&params);
-        let expected = direct_result(server.handle_discover(None, Some(&session)).await);
+        let expected = direct_result(server.handle_discover(Some(&session)).await);
 
         let mut wire = Wire::open(server);
         let reply = wire.request("server/discover", params).await;
@@ -1761,8 +1615,7 @@ mod tests {
         let mut tools = 0_usize;
         loop {
             let direct_params = cursor.as_ref().map(|cursor| json!({ "cursor": cursor }));
-            let expected =
-                direct_result(server.handle_tools_list(None, direct_params.as_ref()).await);
+            let expected = direct_result(server.handle_tools_list(direct_params.as_ref()).await);
 
             let mut params = with_envelope(json!({}));
             if let Some(cursor) = &cursor {
@@ -1788,17 +1641,17 @@ mod tests {
         let server = shared_server();
         let mut wire = Wire::open(Arc::clone(&server));
 
-        let expected = direct_result(server.handle_prompts_list(None));
+        let expected = direct_result(server.handle_prompts_list());
         let reply = wire.request("prompts/list", with_envelope(json!({}))).await;
         assert_unchanged(&reply["result"], &expected);
 
-        let expected = direct_result(server.handle_resources_list(None).await);
+        let expected = direct_result(server.handle_resources_list().await);
         let reply = wire
             .request("resources/list", with_envelope(json!({})))
             .await;
         assert_unchanged(&reply["result"], &expected);
 
-        let expected = direct_result(server.handle_resource_templates_list(None));
+        let expected = direct_result(server.handle_resource_templates_list());
         let reply = wire
             .request("resources/templates/list", with_envelope(json!({})))
             .await;
@@ -1815,8 +1668,9 @@ mod tests {
         let session = direct_session(&params);
         let expected = direct_result(
             server
-                .handle_tools_call(None, Some(params.clone()), None, Some(&session))
-                .await,
+                .handle_tools_call(Some(params.clone()), None, Some(&session))
+                .await
+                .map(ServerResult::from),
         );
 
         let mut wire = Wire::open(server);
@@ -1827,19 +1681,19 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_and_a_completion_cross_the_sdk_model_unchanged() {
         let server = shared_server();
-        let listed = direct_result(server.handle_prompts_list(None));
+        let listed = direct_result(server.handle_prompts_list());
         let name = listed["prompts"][0]["name"]
             .as_str()
             .expect("the server ships prompts")
             .to_owned();
 
         let params = with_envelope(json!({ "name": name, "arguments": { "host": "web1" } }));
-        let direct = server.handle_prompts_get(None, Some(params.clone())).await;
+        let direct = server.handle_prompts_get(Some(params.clone())).await;
         let mut wire = Wire::open(Arc::clone(&server));
         let reply = wire.request("prompts/get", params).await;
-        match direct.error {
-            None => assert_unchanged(&reply["result"], &direct_result(direct)),
-            Some(error) => {
+        match direct {
+            Ok(result) => assert_unchanged(&reply["result"], &direct_result(Ok(result))),
+            Err(error) => {
                 assert_eq!(reply["error"]["code"], json!(error.code));
                 assert_eq!(reply["error"]["message"], json!(error.message));
             }
@@ -1849,8 +1703,7 @@ mod tests {
             "ref": { "type": "ref/prompt", "name": name },
             "argument": { "name": "host", "value": "" },
         }));
-        let expected =
-            direct_result(server.handle_completions_complete(None, Some(params.clone())));
+        let expected = direct_result(server.handle_completions_complete(Some(params.clone())));
         let reply = wire.request("completion/complete", params).await;
         assert_unchanged(&reply["result"], &expected);
     }
@@ -1863,20 +1716,18 @@ mod tests {
         let params = with_envelope(json!({ "name": "no_such_tool", "arguments": {} }));
         let session = direct_session(&params);
         let direct = server
-            .handle_tools_call(None, Some(params.clone()), None, Some(&session))
+            .handle_tools_call(Some(params.clone()), None, Some(&session))
             .await
-            .error
-            .expect("an unknown tool is a protocol error");
+            .expect_err("an unknown tool is a protocol error");
         let reply = wire.request("tools/call", params).await;
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert_eq!(reply["error"]["message"], json!(direct.message));
 
         let params = with_envelope(json!({ "uri": "test://nothing" }));
         let direct = server
-            .handle_resources_read(None, Some(params.clone()))
+            .handle_resources_read(Some(params.clone()))
             .await
-            .error
-            .expect("an unserved scheme is a protocol error");
+            .expect_err("an unserved scheme is a protocol error");
         let reply = wire.request("resources/read", params).await;
         assert_eq!(reply["error"]["code"], json!(direct.code));
         assert_eq!(reply["error"]["message"], json!(direct.message));
@@ -2227,10 +2078,9 @@ mod tests {
         params["_meta"][keys::CLIENT_CAPABILITIES] =
             json!({ "extensions": { crate::mcp::protocol::extensions::TASKS: {} } });
         let direct = server
-            .handle_tasks_get(Some(&Principal::Stdio), None, Some(params.clone()))
+            .handle_tasks_get(Some(&Principal::Stdio), Some(params.clone()))
             .await
-            .error
-            .expect("an unknown task is an error");
+            .expect_err("an unknown task is an error");
         let reply = wire.request("tasks/get", params).await;
         assert_eq!(reply["error"]["code"], json!(direct.code), "{reply}");
         assert_eq!(reply["error"]["message"], json!(direct.message));
@@ -2276,6 +2126,40 @@ mod tests {
                 keys::CLIENT_CAPABILITIES: { "elicitation": {} },
             },
         })
+    }
+
+    /// What a tool scoped to the roots of its client asks for, whole: the
+    /// request for them carries no `params`, having none to give.
+    #[tokio::test]
+    async fn a_tool_scoped_to_roots_asks_for_them_in_this_message() {
+        let mut wire = Wire::open(shared_server());
+        let mut reply = wire
+            .request(
+                "tools/call",
+                json!({
+                    "name": "ssh_file_read",
+                    "arguments": { "host": "no-such-host", "path": "/etc/hostname" },
+                    "_meta": {
+                        keys::PROTOCOL_VERSION: "2026-07-28",
+                        keys::CLIENT_CAPABILITIES: { "roots": {} },
+                    },
+                }),
+            )
+            .await;
+        let state = reply["result"]["requestState"].take();
+        assert!(
+            state.as_str().is_some_and(|state| !state.is_empty()),
+            "{state}"
+        );
+        assert_eq!(
+            reply["result"],
+            json!({
+                "_meta": names_the_server(),
+                "resultType": "input_required",
+                "requestState": null,
+                "inputRequests": { "client_roots": { "method": "roots/list" } },
+            })
+        );
     }
 
     /// The security property of [`BridgeHandler::answer_only`], next to its

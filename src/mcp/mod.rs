@@ -12,6 +12,7 @@ pub mod progress;
 pub mod prompt_registry;
 pub mod prompts;
 pub mod protocol;
+pub mod refusals;
 pub mod registry;
 pub mod request_meta;
 pub mod request_state;

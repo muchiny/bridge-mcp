@@ -5843,9 +5843,9 @@ mod tests {
     /// The daemon path now reads the remote exit code from
     /// `_meta[REMOTE_EXIT_CODE_META_KEY]`, so a bridge-side refusal (no code,
     /// `isError`) is 1 and a remote failure that the tool also calls an error
-    /// is 6 — the same two numbers the direct path gives. Responses are built
-    /// by the real producer, `JsonRpcResponse::tool_result`, not hand-written
-    /// JSON, so a rename of the key breaks the test.
+    /// is 6 — the same two numbers the direct path gives. Results are built
+    /// by the real producer, `tool_result_value`, not hand-written JSON, so a
+    /// rename of the key breaks the test.
     #[test]
     fn the_daemon_path_distinguishes_a_remote_failure_from_a_bridge_refusal() {
         let remote =
@@ -5914,8 +5914,11 @@ mod tests {
     /// What a daemon would hand back for `result`: the real server
     /// serializer, wrapped as a JSON-RPC response and round-tripped as text.
     fn daemon_response_for(result: &crate::mcp::protocol::ToolCallResult) -> serde_json::Value {
-        let response =
-            crate::mcp::protocol::JsonRpcResponse::tool_result(Some(serde_json::json!(1)), result);
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": crate::mcp::protocol::tool_result_value(result).unwrap(),
+        });
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap()
     }
 

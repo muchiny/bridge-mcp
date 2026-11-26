@@ -1,9 +1,11 @@
 //! Benchmarks for what the application handlers do with a request the SDK
-//! has read: extracting the params of a call, serializing a result.
+//! has read: extracting the params of a call, writing a result or a refusal
+//! as the JSON the SDK then frames.
 //!
 //! Run with: `cargo bench --bench protocol_bench`
 
-use bridge_mcp::mcp::protocol::{JsonRpcResponse, ToolCallParams};
+use bridge_mcp::mcp::protocol::{ToolCallParams, ToolCallResult, tool_result_value};
+use bridge_mcp::mcp::refusals;
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use std::hint::black_box;
@@ -18,17 +20,11 @@ fn tools_call_params() -> Value {
     })
 }
 
-fn create_success_response() -> JsonRpcResponse {
-    JsonRpcResponse::success(
-        Some(Value::Number(42.into())),
-        json!({
-            "content": [{
-                "type": "text",
-                "text": "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   PORTS   NAMES\nabc123   nginx   \"nginx -g 'daemon off;'\"   2 hours ago   Up 2 hours   80/tcp   web"
-            }],
-            "isError": false
-        }),
+fn finished_tool_result() -> ToolCallResult {
+    ToolCallResult::text(
+        "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   PORTS   NAMES\nabc123   nginx   \"nginx -g 'daemon off;'\"   2 hours ago   Up 2 hours   80/tcp   web",
     )
+    .with_remote_exit_code(0)
 }
 
 fn benchmark_params_extraction(c: &mut Criterion) {
@@ -39,26 +35,23 @@ fn benchmark_params_extraction(c: &mut Criterion) {
     });
 }
 
-fn benchmark_response_serialization(c: &mut Criterion) {
-    let response = create_success_response();
+fn benchmark_answer_serialization(c: &mut Criterion) {
+    let result = finished_tool_result();
 
-    c.bench_function("protocol: serialize success response", |b| {
-        b.iter(|| serde_json::to_string(black_box(&response)).unwrap());
+    c.bench_function("protocol: write a tool result", |b| {
+        b.iter(|| tool_result_value(black_box(&result)).unwrap());
     });
 
-    let error_response = JsonRpcResponse::error(
-        Some(Value::Number(1.into())),
-        bridge_mcp::mcp::protocol::JsonRpcError::internal_error("Connection refused"),
-    );
+    let refusal = refusals::initialize_removed("2025-11-25");
 
-    c.bench_function("protocol: serialize error response", |b| {
-        b.iter(|| serde_json::to_string(black_box(&error_response)).unwrap());
+    c.bench_function("protocol: write a refusal", |b| {
+        b.iter(|| serde_json::to_string(black_box(&refusal)).unwrap());
     });
 }
 
 criterion_group!(
     benches,
     benchmark_params_extraction,
-    benchmark_response_serialization,
+    benchmark_answer_serialization,
 );
 criterion_main!(benches);
