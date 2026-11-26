@@ -15,10 +15,12 @@ where this server did not follow revision 2026-07-28: a request with no
 revision asks for `404` with `-32601`. The three are corrected, and each
 correction is a breaking change on the wire.
 
-The Streamable HTTP transport is now served by the official Rust SDK
-(`rmcp`), in place of the `POST /mcp` handler this project wrote. What a
-client sees change is listed under Changed; what the transport lets a request
-do is as in 8.0.0, and a destructive tool is still refused over HTTP.
+The three transports are now served by the official Rust SDK (`rmcp`), in
+place of the JSON-RPC layer this project wrote: reading and framing of
+messages, the per-request `_meta` envelope, the revision check, the dispatch
+of each method, cancellation. The tools, the security policy and what each
+transport lets a request do are as in 8.0.0, and a destructive tool is still
+refused over HTTP. What a client sees change is listed under Changed.
 
 ### Added
 
@@ -44,7 +46,7 @@ do is as in 8.0.0, and a destructive tool is still refused over HTTP.
   `request_meta::VERSION_SUPPORT_EXEMPT_METHODS`,
   `request_meta::keys::LOG_LEVEL`, and `mcp::BridgeHandler`, the server as an
   `rmcp::ServerHandler` (`new` for a local connection, `answer_only` for
-  Streamable HTTP).
+  Streamable HTTP, `serve_stream` to serve a connection).
 
 ### Changed
 
@@ -80,11 +82,10 @@ do is as in 8.0.0, and a destructive tool is still refused over HTTP.
   `-32602`** (HTTP `400`), like every other request. In 8.0.0 and earlier a discover
   with no `_meta`, no `protocolVersion` or no `clientCapabilities` was
   answered with a result. Migration: send the two required keys, as the
-  revision's own example does. On stdio and the daemon socket, a discover
-  whose envelope declares a revision the server does not speak is still
-  answered, since its result is where a client reads `supportedVersions`.
-  Over HTTP the `MCP-Protocol-Version` header is validated first and such a
-  request is `400` with `-32022`, as in 8.0.0.
+  revision's own example does. A discover whose envelope declares a revision
+  the server does not speak is refused `-32022` on every transport, and
+  `data.supported` lists the revisions it does speak. In 8.0.0 it was
+  answered with a result on stdio and the daemon socket.
 - **Breaking: `initialize` is answered `-32601` (Method not found), no longer
   `-32022`.** Over HTTP the status is `404`, where 8.0.0 answered `200`. The
   refusal still names what to use: the message says that `initialize` was
@@ -135,10 +136,6 @@ do is as in 8.0.0, and a destructive tool is still refused over HTTP.
     declares the tasks extension are answered `-32602` (no such task), no
     longer `-32021`: over HTTP no call is turned into a task, so there is
     none to find.
-  - `tools/list` no longer reads `readOnlyHint`, `destructiveHint` and
-    `group` in its params, three filters outside the protocol that were
-    never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover
-    the need.
 
   Unchanged: the `Origin` and `Host` policy, OAuth, CORS, the body limit, the
   30 s timeout, `/health` and the discovery routes, `405` on `GET` and
@@ -146,9 +143,46 @@ do is as in 8.0.0, and a destructive tool is still refused over HTTP.
   nothing else: no progress or log notification and no task over HTTP, and a
   destructive tool is still refused outright while
   `security.require_elicitation_on_destructive` is on.
+- **Breaking: stdio and the daemon socket are served by the official Rust
+  SDK (`rmcp` 3.11.0).** A client that sends well-formed requests of revision
+  2026-07-28 sees the same answers. What changes:
+  - A line that is not JSON is ignored, as the other official SDKs do; 8.0.0
+    answered `-32700` with `id: null`. A line that is JSON but not one
+    JSON-RPC message (an array, an object that is neither a request, a
+    notification nor a response, an object with a member given twice) is
+    answered `-32600` without an `id` member, which the revision makes
+    optional when the id cannot be read, and nothing it names is run. 8.0.0
+    answered the array `-32600` and the two others `-32700`, each with
+    `id: null`.
+  - A line longer than 16 MiB is dropped and logged, without an answer.
+    8.0.0 set no limit.
+  - Requests are read while every slot of `limits.max_concurrent_commands`
+    is taken. 8.0.0 stopped reading the connection until a slot was free, so
+    a `notifications/cancelled` or a `tasks/cancel` sent meanwhile waited
+    behind the request it was meant to stop. A request cancelled while it
+    waits for a slot never starts.
+  - When the client closes its side, the calls in flight have 5 s to answer
+    (2 s in 8.0.0), then they are cancelled; 8.0.0 left them running until
+    the process ended. Subscriptions end at once and are not answered.
+  - The message of a `-32601` for an unknown method is the method's name,
+    and the message of a `-32602` for a missing envelope is the SDK's
+    (`request _meta is missing or has malformed required fields: …`).
+- **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
+  and `group` in its params**, three filters outside the protocol that were
+  never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
+  need.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
+- **Breaking (lib API):** a transport hands over the two byte streams of a
+  connection and reads no message itself. `mcp::transport::Session` holds
+  `reader: Box<dyn AsyncRead + Send + Unpin>` and
+  `writer: Box<dyn AsyncWrite + Send + Unpin>`; the traits `SessionReader`
+  and `SessionWriter` are removed, with `StdioSessionReader`,
+  `StdioSessionWriter`, `UnixSessionReader` and `UnixSessionWriter`. A
+  `Transport` written against 8.0.0 returns its streams from `accept` in
+  place of its own reader and writer. `BridgeHandler::serve_stream` serves
+  one such connection.
 - **Breaking (lib API):** `request_meta::missing_required_envelope_field`
   now reports the missing field for `server/discover` too, where it returned
   `None`: `request_meta::ENVELOPE_EXEMPT_METHODS` no longer lists that method.

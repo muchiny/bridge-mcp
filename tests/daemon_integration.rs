@@ -198,8 +198,8 @@ fn test_daemon_status_reports_stale_for_dead_pid() {
 /// Supersedes `test_daemon_batch_requests_are_dispatched`, which sent three
 /// requests as a JSON array and asserted three responses came back.
 ///
-/// The daemon socket shares `serve_session()` with stdio, so it inherited
-/// batching from it — and 3.0.0 removes it from both. JSON-RPC batching was
+/// The daemon socket is served like stdio, so it inherited batching from
+/// it — and 3.0.0 removes it from both. JSON-RPC batching was
 /// dropped in revision 2025-06-18 and 2026-07-28 does not restore it:
 /// `JSONRPCMessage` has three object forms and no array form. Until now the
 /// HTTP transport refused an array while these two accepted one, so the
@@ -253,17 +253,15 @@ async fn a_json_array_is_refused_on_the_daemon_socket() {
     );
     // `-32600 Invalid Request`, not `-32700 Parse error`: the frame was
     // well-formed JSON. Telling the client its JSON was malformed would send
-    // it looking in the wrong place.
+    // it looking in the wrong place. The refusal is the SDK's, and it carries
+    // no `id`: none of the three could be the one it answers.
     assert_eq!(
         response["error"]["code"], -32600,
         "expected Invalid Request: {response}"
     );
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("batching"),
-        "the refusal must say what was wrong: {response}"
+        response.get("id").is_none(),
+        "one refusal for the frame, answering none of its ids: {response}"
     );
 
     // THE POSITIVE TWIN. Same connection, an ordinary single request. The
@@ -296,14 +294,16 @@ async fn a_json_array_is_refused_on_the_daemon_socket() {
     let _ = std::fs::remove_file(&pid_file);
 }
 
-/// **Sprint 3 Phase B.2:** malformed JSON on the daemon wire must not
-/// crash the session — it should receive a JSON-RPC `parse_error`
-/// (code -32700) and keep processing subsequent requests.
+/// A line that is not JSON does not end the connection, and is not answered:
+/// the next request is served, and its answer is the first thing written.
 ///
-/// Before A.5 the daemon silently dropped malformed lines. After the
-/// transport unification it reuses stdio's `parse_error` response path.
+/// Until 8.0.0 the line was answered `-32700` with `id: null`. The official
+/// SDK, which reads the socket now, ignores a line it cannot parse, as the
+/// other official SDKs do: there is no id to answer to, and a peer that
+/// echoes what it is sent would turn the answer into a storm (rmcp 3.11.0,
+/// `transport/async_rw.rs`).
 #[tokio::test(flavor = "multi_thread")]
-async fn test_daemon_parse_error_response_sent_for_bad_json() {
+async fn a_line_that_is_not_json_is_ignored_on_the_daemon_socket() {
     let tmp = TempDir::new().expect("create tempdir");
     let socket = tmp.path().join("parse.sock");
 
@@ -342,21 +342,8 @@ async fn test_daemon_parse_error_response_sent_for_bad_json() {
     let (r, _w) = client.split();
     let mut reader = BufReader::new(r);
 
-    // First response should be a parse_error (id = null).
-    let mut err_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut err_line))
-        .await
-        .expect("read timeout")
-        .expect("read ok");
-    let err_resp: serde_json::Value =
-        serde_json::from_str(err_line.trim()).expect("valid parse error json");
-    assert_eq!(
-        err_resp["error"]["code"].as_i64(),
-        Some(-32700),
-        "expected parse_error code, got: {err_line}"
-    );
-
-    // Second response should be the successful probe with id=99.
+    // The first thing written is the answer to the request: the line that
+    // was not JSON drew none.
     let mut ok_line = String::new();
     tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ok_line))
         .await

@@ -14,14 +14,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, unix::OwnedWriteHalf};
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
-use super::{Session, SessionReader, SessionWriter, Transport};
-use crate::mcp::protocol::{JsonRpcError, JsonRpcMessage, WriterMessage};
-use crate::mcp::server::McpServer;
+use super::{Session, Transport};
 
 /// Multi-session Unix socket transport.
 pub struct UnixSocketTransport {
@@ -108,13 +105,9 @@ impl Transport for UnixSocketTransport {
                         Ok((stream, _addr)) => {
                             if peer_is_allowed(&stream, self.owner_uid) {
                                 let (reader, writer) = stream.into_split();
-                                let session_reader: Box<dyn SessionReader> =
-                                    Box::new(UnixSessionReader::new(reader));
-                                let session_writer: Box<dyn SessionWriter> =
-                                    Box::new(UnixSessionWriter::new(writer));
                                 return Some(Session {
-                                    reader: session_reader,
-                                    writer: session_writer,
+                                    reader: Box::new(reader),
+                                    writer: Box::new(writer),
                                 });
                             }
                             // Dropped: `stream` closes here, and the loop
@@ -144,95 +137,6 @@ impl Transport for UnixSocketTransport {
     /// fired. So reading the token IS reading "was I asked to stop".
     fn shutdown_requested(&self) -> bool {
         self.shutdown.is_cancelled()
-    }
-}
-
-/// Reader half of a Unix socket session: line-delimited JSON-RPC.
-pub struct UnixSessionReader {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-}
-
-impl UnixSessionReader {
-    fn new(reader: tokio::net::unix::OwnedReadHalf) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-        }
-    }
-}
-
-#[async_trait]
-impl SessionReader for UnixSessionReader {
-    async fn recv(&mut self) -> Option<std::result::Result<JsonRpcMessage, JsonRpcError>> {
-        loop {
-            let mut line = String::new();
-
-            let bytes_read = match self.reader.read_line(&mut line).await {
-                Ok(n) => n,
-                Err(e) => {
-                    debug!(error = %e, "Unix session read failed");
-                    return None;
-                }
-            };
-            if bytes_read == 0 {
-                return None; // client closed the write side
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            debug!(request = %trimmed, "Unix session received message");
-
-            return match McpServer::parse_incoming(trimmed) {
-                Ok(msg) => Some(Ok(msg)),
-                Err(e) => {
-                    warn!(code = e.code, reason = %e.message, line = %trimmed, "Unix session rejected a line");
-                    Some(Err(e))
-                }
-            };
-        }
-    }
-}
-
-/// Writer half of a Unix socket session.
-pub struct UnixSessionWriter {
-    writer: OwnedWriteHalf,
-}
-
-impl UnixSessionWriter {
-    fn new(writer: OwnedWriteHalf) -> Self {
-        Self { writer }
-    }
-}
-
-#[async_trait]
-impl SessionWriter for UnixSessionWriter {
-    async fn send(&mut self, msg: WriterMessage) -> crate::error::Result<()> {
-        let json_str = match &msg {
-            WriterMessage::Response(r) => serde_json::to_string(r),
-            WriterMessage::Notification(n) => serde_json::to_string(n),
-        };
-        let Ok(json_str) = json_str else {
-            error!("Failed to serialize Unix session message");
-            return Ok(());
-        };
-
-        debug!(payload = %json_str, "Unix session sending message");
-
-        self.writer
-            .write_all(json_str.as_bytes())
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        self.writer
-            .write_all(b"\n")
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        self.writer
-            .flush()
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        Ok(())
     }
 }
 

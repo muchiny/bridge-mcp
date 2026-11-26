@@ -21,29 +21,36 @@
 //!   registry delivers.
 //! - **The concurrency bound** (`limits.max_concurrent_commands`), taken here
 //!   for every request except `tasks/*`.
+//! - **The envelope of every request on a byte stream.** See [`Enveloped`].
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
     CompleteRequestParams, CompleteResult, CreateTaskResult, DiscoverResult, ErrorCode,
     GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult,
-    Implementation, InitializeRequestParams, InitializeResult, InputRequiredResult,
+    Implementation, InitializeRequestParams, InitializeResult, InputRequiredResult, JsonRpcMessage,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, ServerCapabilities, ServerConfig, ServerNotification, SubscriptionFilter,
-    UpdateTaskParams,
+    ReadResourceResult, RequestId, ServerCapabilities, ServerConfig, ServerNotification,
+    ServerResult, SubscriptionFilter, UpdateTaskParams,
 };
 use rmcp::service::{
-    MaybeSendFuture, Peer, RequestContext, RoleServer, SubscriptionContext, SubscriptionSink,
+    MaybeSendFuture, NotificationContext, Peer, RequestContext, RoleServer, RxJsonRpcMessage,
+    SubscriptionContext, SubscriptionSink, TxJsonRpcMessage, serve_directly_with_ct,
 };
-use rmcp::{ErrorData, ServerHandler};
+use rmcp::transport::Transport;
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::{ErrorData, ServerHandler, Service};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{RwLock, SemaphorePermit, mpsc};
-use tracing::{Instrument, Span, debug, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span, debug, error, warn};
 
 use super::{ActiveRequests, McpServer};
 use crate::mcp::protocol::{
@@ -131,6 +138,39 @@ impl BridgeHandler {
         }
     }
 
+    /// Serve one byte-stream connection (stdio, a connection of the daemon
+    /// socket), one JSON-RPC message per line, until its input ends or
+    /// `shutdown` is cancelled.
+    ///
+    /// The SDK reads, frames and dispatches. When the input ends it lets the
+    /// calls in flight answer for a few seconds, then cancels what is left.
+    ///
+    /// `shutdown` may be shared by every connection of a listener: this
+    /// connection ending does not cancel it.
+    pub async fn serve_stream<R, W>(self, reader: R, writer: W, shutdown: &CancellationToken)
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let transport = EndingWithInput {
+            lines: AsyncRwTransport::new_server(reader, writer),
+            listening: Vec::new(),
+            input_ended: false,
+        };
+        // A child, because the SDK cancels the token it is given when the
+        // connection it serves ends.
+        let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
+            Enveloped(self),
+            transport,
+            None,
+            shutdown.child_token(),
+        );
+        match running.waiting().await {
+            Ok(reason) => debug!(?reason, "connection ended"),
+            Err(error) => error!(%error, "the task serving a connection failed"),
+        }
+    }
+
     /// The per-request bundle the application handlers read: the `_meta`
     /// envelope of this request and where its notifications go.
     fn session(
@@ -158,12 +198,173 @@ impl BridgeHandler {
     }
 
     /// One slot of `limits.max_concurrent_commands`, held for the request.
-    async fn permit(&self) -> Result<SemaphorePermit<'_>, ErrorData> {
-        self.server
-            .concurrent_limit
-            .acquire()
-            .await
-            .map_err(|_| ErrorData::internal_error("the server is shutting down", None))
+    ///
+    /// A request waits here while every slot is taken. If it is cancelled
+    /// while it waits (by its client, or because its connection ended) it
+    /// gives up its place and never starts.
+    async fn permit(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<SemaphorePermit<'_>, ErrorData> {
+        tokio::select! {
+            biased;
+            () = context.ct.cancelled() => Err(error_data(JsonRpcError::cancelled(None))),
+            permit = self.server.concurrent_limit.acquire() => permit
+                .map_err(|_| ErrorData::internal_error("the server is shutting down", None)),
+        }
+    }
+}
+
+/// The SDK service of a byte-stream connection: [`BridgeHandler`], with the
+/// rule that every request carries its envelope.
+///
+/// Why this is not left to the SDK. Over HTTP its transport refuses a request
+/// without the envelope. On a byte stream the SDK knows two ways to open a
+/// connection, and neither fits a server that speaks 2026-07-28 only:
+///
+/// - `serve`, whose opening loop is written for clients that may begin with
+///   `initialize`: until a first valid request arrives it answers a `ping`
+///   with a result, ends the connection on an `initialize` it refuses, and
+///   ends it on a first message that is a notification;
+/// - `serve_directly`, which has no opening loop, and takes a request whose
+///   `_meta` names no revision for a request of a session opened by
+///   `initialize`: it serves it, without the envelope.
+///
+/// So the connection is served directly, and the one check the SDK then
+/// leaves out is made here: a request missing a required key of the envelope
+/// is malformed, `-32602`, in the SDK's own wording. With it, every request
+/// reaches the SDK naming its revision, and the SDK applies the rules of
+/// 2026-07-28 to it: `ping` does not exist, another revision is `-32022`.
+/// `initialize` is exempt, as it has no envelope by construction; it reaches
+/// [`BridgeHandler::initialize`], which refuses it, and the connection goes
+/// on.
+struct Enveloped(BridgeHandler);
+
+impl Service<RoleServer> for Enveloped {
+    async fn handle_request(
+        &self,
+        request: ClientRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ServerResult, ErrorData> {
+        if !matches!(request, ClientRequest::InitializeRequest(_)) {
+            let missing = context
+                .meta
+                .missing_required_keys(&ProtocolVersion::V_2026_07_28);
+            if !missing.is_empty() {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "request _meta is missing or has malformed required fields: {}",
+                        missing.join(", ")
+                    ),
+                    None,
+                ));
+            }
+        }
+        Service::handle_request(&self.0, request, context).await
+    }
+
+    async fn handle_notification(
+        &self,
+        notification: ClientNotification,
+        context: NotificationContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        Service::handle_notification(&self.0, notification, context).await
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        ServerHandler::get_info(&self.0)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        ServerHandler::supported_protocol_versions(&self.0)
+    }
+}
+
+/// The SDK's line transport, with one rule added: when the input of a
+/// connection ends, the subscriptions open on it are cancelled, as
+/// `notifications/cancelled` from their client would cancel them.
+///
+/// The revision says a subscription ends when its transport closes, and that
+/// such an end "carries no response": the completion result is for a
+/// subscription the SERVER ends. The SDK, when the input ends, keeps the
+/// connection open for the calls in flight, up to a few seconds, so that a
+/// client which wrote its requests and closed its end still reads their
+/// answers. A `subscriptions/listen` is in flight for as long as its client
+/// wants it, so an idle connection with one subscription open would take
+/// those seconds to end, and a stdio server would outlive its client by as
+/// much. Cancelling the subscription is what the SDK already knows how to do
+/// without answering it.
+struct EndingWithInput<T> {
+    lines: T,
+    /// Ids of the `subscriptions/listen` requests read from this connection
+    /// and neither cancelled by its client nor answered since.
+    listening: Vec<RequestId>,
+    input_ended: bool,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for EndingWithInput<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let answered = match &item {
+            JsonRpcMessage::Response(response) => Some(&response.id),
+            JsonRpcMessage::Error(error) => error.id.as_ref(),
+            JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => None,
+        };
+        if let Some(answered) = answered {
+            self.listening.retain(|id| id != answered);
+        }
+        self.lines.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        if !self.input_ended {
+            let Some(message) = self.lines.receive().await else {
+                self.input_ended = true;
+                return self.cancel_next_subscription();
+            };
+            match &message {
+                JsonRpcMessage::Request(request)
+                    if matches!(
+                        request.request,
+                        ClientRequest::SubscriptionsListenRequest(_)
+                    ) =>
+                {
+                    self.listening.push(request.id.clone());
+                }
+                JsonRpcMessage::Notification(notification) => {
+                    if let ClientNotification::CancelledNotification(cancelled) =
+                        &notification.notification
+                        && let Some(cancelled) = &cancelled.params.request_id
+                    {
+                        self.listening.retain(|id| id != cancelled);
+                    }
+                }
+                _ => {}
+            }
+            return Some(message);
+        }
+        self.cancel_next_subscription()
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.lines.close()
+    }
+}
+
+impl<T> EndingWithInput<T> {
+    /// The cancellation of one subscription still open, or `None` once there
+    /// is none left: the end of the input, as the SDK reads it.
+    fn cancel_next_subscription(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let id = self.listening.pop()?;
+        Some(JsonRpcMessage::notification(
+            ClientNotification::CancelledNotification(CancelledNotification::new(
+                CancelledNotificationParam::new(Some(id), Some("the connection ended".to_owned())),
+            )),
+        ))
     }
 }
 
@@ -377,7 +578,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<DiscoverResult, ErrorData> {
         let span = request_span(&context, "server/discover");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let session = (self.exchange == Exchange::Full).then(|| self.quiet_session(&context));
             let response = self
                 .server
@@ -396,7 +597,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<ListToolsResult, ErrorData> {
         let span = request_span(&context, "tools/list");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let params = request
                 .and_then(|params| params.cursor)
                 .map(|cursor| json!({ "cursor": cursor }));
@@ -417,7 +618,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<CallToolResponse, ErrorData> {
         let span = request_span(&context, "tools/call");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
             if self.exchange == Exchange::AnswerOnly {
                 // No session: the tool is given no client capability and no
@@ -488,7 +689,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<ListPromptsResult, ErrorData> {
         let span = request_span(&context, "prompts/list");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             into_result(self.server.handle_prompts_list(request_id(&context)))
         }
         .instrument(span)
@@ -502,7 +703,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<GetPromptResponse, ErrorData> {
         let span = request_span(&context, "prompts/get");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
             let response = self
                 .server
@@ -521,7 +722,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<ListResourcesResult, ErrorData> {
         let span = request_span(&context, "resources/list");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             into_result(
                 self.server
                     .handle_resources_list(request_id(&context))
@@ -539,7 +740,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         let span = request_span(&context, "resources/templates/list");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             into_result(
                 self.server
                     .handle_resource_templates_list(request_id(&context)),
@@ -556,7 +757,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let span = request_span(&context, "resources/read");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
             let response = self
                 .server
@@ -575,7 +776,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<CompleteResult, ErrorData> {
         let span = request_span(&context, "completion/complete");
         async {
-            let _permit = self.permit().await?;
+            let _permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
             into_result(
                 self.server
@@ -701,7 +902,6 @@ impl ServerHandler for BridgeHandler {
 mod tests {
     use std::time::Duration;
 
-    use rmcp::ServiceExt;
     use tokio::io::{
         AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
     };
@@ -713,12 +913,18 @@ mod tests {
 
     const WIRE_TIMEOUT: Duration = Duration::from_secs(20);
 
+    /// How long a test waits before it concludes that nothing is coming.
+    const SILENCE: Duration = Duration::from_millis(300);
+
     /// A client on an in-memory pipe, speaking raw JSON-RPC lines to a
-    /// [`BridgeHandler`] served by the SDK: what goes through it is what a
+    /// [`BridgeHandler`] served the way production serves a connection
+    /// ([`BridgeHandler::serve_stream`]): what goes through it is what a
     /// real client reads on stdio, with no process and no network.
     struct Wire {
         lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
         writer: WriteHalf<DuplexStream>,
+        /// The task serving the connection: it ends when the connection does.
+        served: tokio::task::JoinHandle<()>,
         next_id: u64,
     }
 
@@ -728,16 +934,23 @@ mod tests {
         }
 
         fn serve(handler: BridgeHandler) -> Self {
+            Self::serve_until(handler, CancellationToken::new())
+        }
+
+        /// A connection of a listener whose shutdown token is `shutdown`.
+        fn serve_until(handler: BridgeHandler, shutdown: CancellationToken) -> Self {
             let (client_io, server_io) = tokio::io::duplex(1 << 20);
-            tokio::spawn(async move {
-                if let Ok(running) = handler.serve(server_io).await {
-                    let _ = running.waiting().await;
-                }
+            let (server_reader, server_writer) = tokio::io::split(server_io);
+            let served = tokio::spawn(async move {
+                handler
+                    .serve_stream(server_reader, server_writer, &shutdown)
+                    .await;
             });
             let (reader, writer) = tokio::io::split(client_io);
             Self {
                 lines: BufReader::new(reader).lines(),
                 writer,
+                served,
                 next_id: 0,
             }
         }
@@ -751,6 +964,20 @@ mod tests {
                 .expect("the server should still be reading");
         }
 
+        /// Send a request without waiting for its answer; return its id.
+        async fn ask(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = json!(self.next_id);
+            self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+                .await;
+            id
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+                .await;
+        }
+
         async fn next(&mut self) -> Value {
             let line = tokio::time::timeout(WIRE_TIMEOUT, self.lines.next_line())
                 .await
@@ -760,13 +987,59 @@ mod tests {
             serde_json::from_str(&line).expect("the server should write one JSON value per line")
         }
 
+        /// What the server writes within [`SILENCE`], if anything.
+        async fn next_if_any(&mut self) -> Option<Value> {
+            let line = tokio::time::timeout(SILENCE, self.lines.next_line())
+                .await
+                .ok()?
+                .expect("the server output should be readable")?;
+            Some(serde_json::from_str(&line).expect("one JSON value per line"))
+        }
+
+        /// The answer to request `id`, skipping the notifications before it.
+        async fn answer_to(&mut self, id: &Value) -> Value {
+            loop {
+                let message = self.next().await;
+                if message.get("id") == Some(id) && message.get("method").is_none() {
+                    return message;
+                }
+            }
+        }
+
+        /// End the client's side of the connection, as a client that exits
+        /// does. Returns how long the server took to end the connection, and
+        /// everything it wrote in the meantime.
+        async fn end(mut self) -> (Duration, Vec<Value>) {
+            let started = std::time::Instant::now();
+            self.writer
+                .shutdown()
+                .await
+                .expect("the client should be able to close its side");
+            // Read while waiting: an answer larger than the pipe would
+            // otherwise never finish being written.
+            let mut written = Vec::new();
+            tokio::time::timeout(WIRE_TIMEOUT, async {
+                while let Some(line) = self
+                    .lines
+                    .next_line()
+                    .await
+                    .expect("the server output should be readable")
+                {
+                    written.push(serde_json::from_str(&line).expect("one JSON value per line"));
+                }
+                (&mut self.served)
+                    .await
+                    .expect("the task serving the connection should not panic");
+            })
+            .await
+            .expect("the connection should end once its input has");
+            (started.elapsed(), written)
+        }
+
         /// Send a request; return the notifications written before its
         /// response, then the response.
         async fn exchange(&mut self, method: &str, params: Value) -> (Vec<Value>, Value) {
-            self.next_id += 1;
-            let id = json!(self.next_id);
-            self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-                .await;
+            let id = self.ask(method, params).await;
             let mut notifications = Vec::new();
             loop {
                 let message = self.next().await;
@@ -887,7 +1160,7 @@ mod tests {
             server.build_server_extensions().await,
         ))
         .unwrap();
-        let info = handler.get_info();
+        let info = ServerHandler::get_info(&handler);
         assert_eq!(serde_json::to_value(&info.capabilities).unwrap(), declared);
         assert!(info.capabilities.supports_tasks());
         assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
@@ -1058,7 +1331,16 @@ mod tests {
 
         let mut params = with_envelope(json!({}));
         params["_meta"][keys::PROTOCOL_VERSION] = json!("2025-11-25");
-        let reply = wire.request("tools/list", params).await;
+        let reply = wire.request("tools/list", params.clone()).await;
+        assert_eq!(reply["error"]["code"], json!(-32022), "{reply}");
+        assert_eq!(
+            reply["error"]["data"]["supported"],
+            json!(SUPPORTED_PROTOCOL_VERSIONS)
+        );
+
+        // Discovery is no exception: the refusal is where such a client
+        // reads the revisions it may use.
+        let reply = wire.request("server/discover", params).await;
         assert_eq!(reply["error"]["code"], json!(-32022), "{reply}");
         assert_eq!(
             reply["error"]["data"]["supported"],
@@ -1291,5 +1573,501 @@ mod tests {
         })
         .await
         .expect("the registration should end with the connection");
+    }
+    fn with_tasks_envelope(mut params: Value) -> Value {
+        params["_meta"] = envelope();
+        params["_meta"][keys::CLIENT_CAPABILITIES] =
+            json!({ "extensions": { crate::mcp::protocol::extensions::TASKS: {} } });
+        params
+    }
+
+    fn listening_to_tools() -> Value {
+        with_envelope(json!({ "notifications": { "toolsListChanged": true } }))
+    }
+
+    /// Every slot of `limits.max_concurrent_commands`, held until dropped.
+    async fn every_slot(server: &Arc<McpServer>) -> tokio::sync::OwnedSemaphorePermit {
+        let slots = u32::try_from(server.concurrent_limit.available_permits())
+            .expect("the bound of the test configuration is small");
+        assert!(slots > 0, "the fixture must leave slots to take");
+        Arc::clone(&server.concurrent_limit)
+            .acquire_many_owned(slots)
+            .await
+            .expect("the semaphore is never closed")
+    }
+
+    /// What the opening of a connection must not be: the SDK's own opening
+    /// loop, written for clients that may start with `initialize`. Whatever
+    /// comes first, the connection is that of a 2026-07-28 server, and it
+    /// stays open.
+    #[tokio::test]
+    async fn a_connection_has_no_opening_handshake() {
+        let mut wire = Wire::open(shared_server());
+
+        // A notification first is ignored; the SDK's opening loop would end
+        // the connection on it.
+        wire.notify("notifications/initialized", json!({})).await;
+        // `ping` does not exist in this revision, first request or not. The
+        // message of the refusal is the SDK's: the name of the method.
+        let reply = wire.request("ping", with_envelope(json!({}))).await;
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        assert_eq!(reply["error"]["message"], json!("ping"), "{reply}");
+        // A refused `initialize` does not end the connection.
+        let reply = wire
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy", "version": "1" },
+                }),
+            )
+            .await;
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        // Discovery carries its envelope like any other request.
+        let reply = wire.request("server/discover", json!({})).await;
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        let reply = wire
+            .request("server/discover", with_envelope(json!({})))
+            .await;
+        assert_eq!(
+            reply["result"]["supportedVersions"],
+            json!(SUPPORTED_PROTOCOL_VERSIONS),
+            "{reply}"
+        );
+    }
+
+    /// What a line that is not a message gets. It is the SDK's doing, and it
+    /// is what the CHANGELOG tells clients: a line that is not JSON draws no
+    /// answer; JSON that is not one message (an array, since the revision has
+    /// no batching, an object that is none of the three kinds of message, an
+    /// object with a member given twice) is an invalid request, answered once
+    /// and without an `id`. None of them ends the connection, and nothing
+    /// they name is run.
+    #[tokio::test]
+    async fn a_line_that_is_not_a_message_runs_nothing() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        wire.writer
+            .write_all(b"not json{{{\n")
+            .await
+            .expect("the server should still be reading");
+        assert_eq!(wire.next_if_any().await, None);
+
+        wire.send(&json!([{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": with_envelope(json!({ "name": "ssh_status", "arguments": {} })),
+        }]))
+        .await;
+        let refusal = wire.next().await;
+        assert_eq!(refusal["error"]["code"], json!(-32600), "{refusal}");
+        assert!(refusal.get("id").is_none(), "{refusal}");
+        assert_eq!(wire.next_if_any().await, None);
+        assert_eq!(
+            server
+                .metrics
+                .tool_calls_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the call inside the array must not have run"
+        );
+
+        // An object that is no message at all.
+        wire.send(&json!({ "jsonrpc": "2.0", "nothing": true }))
+            .await;
+        let refusal = wire.next().await;
+        assert_eq!(refusal["error"]["code"], json!(-32600), "{refusal}");
+        assert!(refusal.get("id").is_none(), "{refusal}");
+
+        // A member given twice: the line names two methods. A reader that
+        // kept the last one would run a call that a proxy or an audit log
+        // reading the first one took for a listing.
+        let twice = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","method":"tools/call","params":{}}}"#,
+            with_envelope(json!({ "name": "ssh_status", "arguments": {} }))
+        );
+        wire.writer
+            .write_all(format!("{twice}\n").as_bytes())
+            .await
+            .expect("the server should still be reading");
+        let refusal = wire.next().await;
+        assert_eq!(refusal["error"]["code"], json!(-32600), "{refusal}");
+        assert!(refusal.get("id").is_none(), "{refusal}");
+        assert_eq!(wire.next_if_any().await, None);
+        assert_eq!(
+            server
+                .metrics
+                .tool_calls_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "neither of the two methods must have run"
+        );
+
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// A notification is never answered, whatever it is: one the revision
+    /// removed, one this server has no use for, a cancellation that names
+    /// nothing or a request that is not in flight. The connection goes on.
+    #[tokio::test]
+    async fn a_notification_is_never_answered() {
+        let mut wire = Wire::open(shared_server());
+        wire.notify("notifications/initialized", json!({})).await;
+        wire.notify("notifications/roots/list_changed", json!({}))
+            .await;
+        wire.notify(
+            "notifications/progress",
+            json!({ "progressToken": "token", "progress": 1 }),
+        )
+        .await;
+        wire.notify("notifications/cancelled", json!({})).await;
+        wire.notify(
+            "notifications/cancelled",
+            json!({ "requestId": "not-in-flight" }),
+        )
+        .await;
+        assert_eq!(wire.next_if_any().await, None);
+
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// With every slot of the concurrency bound taken (the normal busy
+    /// state: the workers of running tasks hold them) a client must still be
+    /// able to poll and cancel its tasks, or nothing could ever release a
+    /// slot. Any other request waits for one.
+    #[tokio::test]
+    async fn tasks_are_polled_and_cancelled_while_every_slot_is_taken() {
+        let server = shared_server();
+        let slots = every_slot(&server).await;
+        let mut wire = Wire::open(Arc::clone(&server));
+
+        let mut asked = Vec::new();
+        let mut first_task = None;
+        for _ in 0..6 {
+            let (task_id, _cancel) = server
+                .task_store
+                .create_task()
+                .await
+                .expect("the task store has room");
+            asked.push(
+                wire.ask(
+                    "tasks/get",
+                    with_tasks_envelope(json!({ "taskId": task_id })),
+                )
+                .await,
+            );
+            first_task.get_or_insert(task_id);
+        }
+        asked.push(
+            wire.ask(
+                "tasks/cancel",
+                with_tasks_envelope(json!({ "taskId": first_task })),
+            )
+            .await,
+        );
+        let mut answered = Vec::new();
+        while answered.len() < asked.len() {
+            let reply = wire.next().await;
+            assert!(reply["result"].is_object(), "{reply}");
+            answered.push(reply["id"].clone());
+        }
+        for id in &asked {
+            assert!(answered.contains(id), "{id} was not answered: {answered:?}");
+        }
+
+        // The control: a request that is not about a task does wait, and is
+        // served as soon as a slot is free.
+        let listed = wire.ask("tools/list", with_envelope(json!({}))).await;
+        assert_eq!(wire.next_if_any().await, None, "tools/list must wait");
+        drop(slots);
+        let reply = wire.answer_to(&listed).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// A call cancelled while it waits for a slot gives up its place: the
+    /// tool never runs. And a request its client cancelled is not answered.
+    #[tokio::test]
+    async fn a_call_cancelled_while_it_waits_for_a_slot_never_runs() {
+        let server = shared_server();
+        // A tool of the registry: its calls are counted when they run.
+        let call = || {
+            with_envelope(json!({
+                "name": "ssh_status",
+                "arguments": {},
+            }))
+        };
+        let slots = every_slot(&server).await;
+        let mut wire = Wire::open(Arc::clone(&server));
+
+        let cancelled = wire.ask("tools/call", call()).await;
+        let kept = wire.ask("tools/call", call()).await;
+        wire.notify(
+            "notifications/cancelled",
+            json!({ "requestId": cancelled, "reason": "no longer needed" }),
+        )
+        .await;
+        // Both calls wait: the cancellation is read while they do.
+        assert_eq!(wire.next_if_any().await, None);
+        drop(slots);
+
+        let reply = wire.next().await;
+        assert_eq!(reply["id"], kept, "{reply}");
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(
+            wire.next_if_any().await,
+            None,
+            "nothing for the cancelled call"
+        );
+        assert_eq!(
+            server
+                .metrics
+                .tool_calls_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the call that was kept ran, and only that one"
+        );
+    }
+
+    /// A request id is chosen by its client, so two connections may use the
+    /// same one. A cancellation names a request of the connection it
+    /// arrives on, never one of another connection.
+    #[tokio::test]
+    async fn a_cancellation_reaches_only_the_connection_it_arrives_on() {
+        let server = shared_server();
+        let slots = every_slot(&server).await;
+        let mut ours = Wire::open(Arc::clone(&server));
+        let mut theirs = Wire::open(Arc::clone(&server));
+        let our_id = ours.ask("tools/list", with_envelope(json!({}))).await;
+        let their_id = theirs.ask("tools/list", with_envelope(json!({}))).await;
+        assert_eq!(our_id, their_id, "both connections use the same id");
+
+        theirs
+            .notify("notifications/cancelled", json!({ "requestId": their_id }))
+            .await;
+        assert_eq!(theirs.next_if_any().await, None);
+        drop(slots);
+
+        let reply = ours.answer_to(&our_id).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+        assert_eq!(theirs.next_if_any().await, None, "theirs was cancelled");
+    }
+
+    /// A client ends a subscription by cancelling its request. The stream is
+    /// not answered while it is open, nor when it is cancelled, and the
+    /// connection serves other requests throughout.
+    #[tokio::test]
+    async fn a_cancelled_subscription_is_dropped_without_an_answer() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let listening = wire.ask("subscriptions/listen", listening_to_tools()).await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["method"],
+            json!("notifications/subscriptions/acknowledged"),
+            "{acknowledged}"
+        );
+
+        let (before, reply) = wire.exchange("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+        assert!(before.is_empty(), "{before:?}");
+        assert_eq!(server.subscriptions.len(), 1);
+
+        wire.notify("notifications/cancelled", json!({ "requestId": listening }))
+            .await;
+        assert_eq!(wire.next_if_any().await, None);
+        assert!(server.subscriptions.is_empty());
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// A client that exits closes its side, and the connection ends at once:
+    /// on stdio the server does not outlive its client.
+    #[tokio::test]
+    async fn a_connection_ends_with_its_input() {
+        let mut wire = Wire::open(shared_server());
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+
+        let (elapsed, written) = wire.end().await;
+        assert!(elapsed < Duration::from_secs(1), "it took {elapsed:?}");
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    /// The transport closing is its client ending the subscriptions open on
+    /// it. They end at once, and none is answered: the completion result is
+    /// for a subscription the SERVER ends, and a client that reconnects after
+    /// an unclean close must not be told this one was clean.
+    #[tokio::test]
+    async fn the_end_of_a_connection_ends_its_subscriptions_without_answering_them() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        wire.ask("subscriptions/listen", listening_to_tools()).await;
+        wire.ask(
+            "subscriptions/listen",
+            with_envelope(json!({ "notifications": { "promptsListChanged": true } })),
+        )
+        .await;
+        for _ in 0..2 {
+            let acknowledged = wire.next().await;
+            assert_eq!(
+                acknowledged["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "{acknowledged}"
+            );
+        }
+        assert_eq!(server.subscriptions.len(), 2);
+
+        let (elapsed, written) = wire.end().await;
+        assert!(elapsed < Duration::from_secs(1), "it took {elapsed:?}");
+        assert!(written.is_empty(), "{written:?}");
+        assert!(server.subscriptions.is_empty());
+    }
+
+    /// A client may write its requests and close its side straight away, as
+    /// a script piping one request in does. What it asked is still answered.
+    #[tokio::test]
+    async fn a_request_is_answered_after_the_input_has_ended() {
+        let server = shared_server();
+        let slots = every_slot(&server).await;
+        let mut wire = Wire::open(Arc::clone(&server));
+        let asked = wire.ask("tools/list", with_envelope(json!({}))).await;
+        // The request waits for a slot, and the input ends while it does.
+        tokio::spawn(async move {
+            tokio::time::sleep(SILENCE).await;
+            drop(slots);
+        });
+
+        let (_elapsed, written) = wire.end().await;
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0]["id"], asked);
+        assert!(written[0]["result"]["tools"].is_array(), "{written:?}");
+    }
+
+    /// Every connection of a listener is handed the listener's shutdown
+    /// token, and the SDK cancels the token it is given when its connection
+    /// ends. One client leaving must not end the others.
+    #[tokio::test]
+    async fn a_connection_that_ends_leaves_the_others_open() {
+        let server = shared_server();
+        let shutdown = CancellationToken::new();
+        let first = Wire::serve_until(BridgeHandler::new(Arc::clone(&server)), shutdown.clone());
+        let mut second =
+            Wire::serve_until(BridgeHandler::new(Arc::clone(&server)), shutdown.clone());
+
+        first.end().await;
+        assert!(!shutdown.is_cancelled());
+        let reply = second.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+
+        // Cancelled by the listener, the token does end what is left.
+        shutdown.cancel();
+        tokio::time::timeout(WIRE_TIMEOUT, &mut second.served)
+            .await
+            .expect("a cancelled listener should end its connections")
+            .expect("the task serving the connection should not panic");
+    }
+
+    /// A scripted line transport: hands out `incoming`, then reports the end
+    /// of its input for good.
+    struct Scripted {
+        incoming: std::collections::VecDeque<RxJsonRpcMessage<RoleServer>>,
+    }
+
+    impl Transport<RoleServer> for Scripted {
+        type Error = std::io::Error;
+
+        fn send(
+            &mut self,
+            _item: TxJsonRpcMessage<RoleServer>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            std::future::ready(Ok(()))
+        }
+
+        fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleServer>>> + Send {
+            std::future::ready(self.incoming.pop_front())
+        }
+
+        fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn incoming(message: Value) -> RxJsonRpcMessage<RoleServer> {
+        serde_json::from_value(message).expect("a message a client may send")
+    }
+
+    /// At the end of the input, exactly the subscriptions still open are
+    /// cancelled: not one its client cancelled, not one that was answered,
+    /// not an ordinary request. And a subscription that ended is forgotten,
+    /// so a long connection does not accumulate them.
+    #[tokio::test]
+    async fn only_the_subscriptions_still_open_are_cancelled_at_the_end_of_the_input() {
+        let listen = |id: u32| {
+            incoming(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "subscriptions/listen",
+                "params": listening_to_tools(),
+            }))
+        };
+        let mut transport = EndingWithInput {
+            lines: Scripted {
+                incoming: [
+                    listen(1),
+                    listen(2),
+                    incoming(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": 1 },
+                    })),
+                    incoming(json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/list",
+                        "params": with_envelope(json!({})),
+                    })),
+                    listen(4),
+                ]
+                .into(),
+            },
+            listening: Vec::new(),
+            input_ended: false,
+        };
+
+        for _ in 0..5 {
+            transport
+                .receive()
+                .await
+                .expect("the script has five messages");
+        }
+        assert_eq!(
+            transport.listening,
+            [RequestId::Number(2), RequestId::Number(4)]
+        );
+
+        // The server ends subscription 2 itself: it is answered.
+        transport
+            .send(JsonRpcMessage::error(
+                ErrorData::internal_error("ended by the server", None),
+                Some(RequestId::Number(2)),
+            ))
+            .await
+            .expect("the script accepts everything");
+        assert_eq!(transport.listening, [RequestId::Number(4)]);
+
+        let cancellation = transport
+            .receive()
+            .await
+            .expect("subscription 4 is still open");
+        assert_eq!(
+            serde_json::to_value(&cancellation).expect("a message")["params"]["requestId"],
+            json!(4)
+        );
+        assert!(transport.receive().await.is_none());
+        assert!(transport.receive().await.is_none());
     }
 }

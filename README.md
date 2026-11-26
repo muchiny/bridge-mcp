@@ -970,8 +970,12 @@ revision. This section is for client implementers; using the server needs none o
 ### Transports
 
 **stdio** (default, `bridge-mcp serve`) — one JSON-RPC message per line on
-stdin/stdout. The `_meta` envelope is the only place the protocol revision
-appears; there are no headers here.
+stdin/stdout, read and written by the official Rust SDK (`rmcp`), like the
+daemon socket. The `_meta` envelope is the only place the protocol revision
+appears; there are no headers here. A line that is not JSON is ignored, and a
+line longer than 16 MiB is dropped. When stdin closes, the calls in flight
+have 5 s to answer before they are cancelled, and open subscriptions end at
+once.
 
 **Streamable HTTP** (`bridge-mcp serve-http`, requires the `http` feature) —
 `POST /mcp` only, served by the official Rust SDK (`rmcp`). A request names

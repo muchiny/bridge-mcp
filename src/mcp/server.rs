@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, Semaphore, mpsc};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
-use tracing::{Instrument, debug, error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, ConfigWatcher};
 use crate::domain::output_truncator::truncate_chars;
@@ -123,22 +123,14 @@ const SESSION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(
 /// anything slower is exactly what must not hold the process.
 const RESOURCE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long [`McpServer::serve`] then waits after cancelling the sessions'
-/// reader loops, before aborting the tasks outright.
+/// How long [`McpServer::serve`] then waits after cancelling the sessions,
+/// before aborting their tasks outright.
 ///
-/// Longer than [`SESSION_DRAIN_GRACE`] on purpose: a cancelled reader loop
-/// still runs the session's OWN bounded teardown, which is 2 s for the
-/// natural drain of its writer plus 1 s after cancelling it (see
-/// `serve_session_with_context`). A shorter bound here would abort sessions
-/// that were about to finish flushing.
-///
-/// **And one arm of that loop never sees the token at all**, which is the
-/// other thing this second bound is for: a reader parked on
-/// `concurrent_limit.acquire_owned()` is inside the loop BODY, not in its
-/// `select!`, so a cancellation is invisible to it. Only the `abort` at the
-/// end of `McpServer::drain_sessions_bounded` ends that one. That arm has no
-/// test — reaching it needs `limits.max_concurrent_commands` requests in
-/// flight at the instant of the shutdown.
+/// Longer than [`SESSION_DRAIN_GRACE`] on purpose: a cancelled connection
+/// still gets the SDK's own bounded end, which gives the calls in flight
+/// 2 s to answer before it cancels them and closes the connection (rmcp
+/// 3.11.0, `serve_inner`). A shorter bound here would abort connections that
+/// were about to finish writing.
 const SESSION_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Decide which subscribed URIs get `notifications/resources/updated` on
@@ -367,9 +359,9 @@ pub struct McpServer {
     ///
     /// A notification type is delivered only to the subscriptions that
     /// named it; a session that never sent `subscriptions/listen`
-    /// receives nothing. Entries are dropped when the session ends
-    /// (`serve_session`) or when their channel closes (publish-time
-    /// pruning).
+    /// receives nothing. An entry is dropped when its stream ends (the
+    /// client cancels it, or its connection ends) or when its channel
+    /// closes (publish-time pruning).
     subscriptions: SubscriptionRegistry,
     /// Completion provider for argument auto-completion.
     completion_provider: DefaultCompletionProvider,
@@ -385,10 +377,9 @@ pub struct McpServer {
     /// Tool calls dispatched and not yet finished, so the shutdown can say so.
     ///
     /// On the server and not on `SessionContext`, because the shutdown is the
-    /// reader and it has only `self: Arc<Self>`: `serve_session_with_context`
-    /// has dropped every `SessionContext` before [`Self::serve`] reaches the
-    /// close steps, and the tasks worker outlives its session anyway. See
-    /// [`InFlightCalls`].
+    /// reader and it has only `self: Arc<Self>`: every `SessionContext` is
+    /// gone before [`Self::serve`] reaches the close steps, and the tasks
+    /// worker outlives its session anyway. See [`InFlightCalls`].
     in_flight: InFlightCalls,
 }
 
@@ -1237,7 +1228,7 @@ impl McpServer {
     /// shutdown signal, which today means the daemon socket. Stdio ends on
     /// EOF and its session drain stays open-ended by design, because for it
     /// "nobody is talking any more" is the normal state and not a shutdown.
-    /// The steps: the sessions (2 s, then their reader loops are
+    /// The steps: the sessions (2 s, then their connections are
     /// cancelled, then 4 s, then aborted), the cleanup loops (aborted),
     /// `close_all` on the tunnel / session / connection managers (2 s each,
     /// see `RESOURCE_CLOSE_GRACE`), the transport, and last the audit
@@ -1268,15 +1259,15 @@ impl McpServer {
     /// trap from the first test that drove the block to its end.
     ///
     /// **What can still be lost, and it is not any of the above:** every
-    /// dispatched request runs in a bare `tokio::spawn` — the per-request
-    /// task in `serve_session_with_context` and the
-    /// `io.modelcontextprotocol/tasks` worker in `handle_tools_call_async`
-    /// alike. Neither is in a vec or a `JoinSet`, both hold a
+    /// dispatched request runs in a task of its own — the per-request task
+    /// the SDK spawns and the `io.modelcontextprotocol/tasks` worker in
+    /// `handle_tools_call_async` alike. Neither is joined here, both hold a
     /// `ToolContext` and therefore a clone of the `Arc<AuditLogger>`, and
     /// one still running when this function closes the channel logs to
-    /// `tracing` and not to the file. The request task is covered for about
-    /// the 2 s + 4 s of the session drain (its `Sender` clone is what the
-    /// session waits on); the tasks worker is not waited on at all.
+    /// `tracing` and not to the file. A request task is given the few
+    /// seconds the SDK waits for calls in flight when a connection ends,
+    /// then its token is cancelled; the tasks worker is not waited on at
+    /// all.
     ///
     /// Which leaves an asymmetry worth stating rather than discovering:
     /// **`ssh_exec command='sleep 20'` is abandoned after a few seconds,
@@ -1333,7 +1324,7 @@ impl McpServer {
         // the spawned `serve_session` task before it has read a single
         // byte from stdin.
         let mut sessions: JoinSet<()> = JoinSet::new();
-        // Backstop for the session reader loops. Not a cancellation of the
+        // Backstop for the sessions. Not a cancellation of the
         // sessions: nothing fires it unless the bounded drain below gives up.
         let session_shutdown = tokio_util::sync::CancellationToken::new();
         while let Some(session) = transport.accept().await {
@@ -1351,8 +1342,8 @@ impl McpServer {
         // the other.
         //
         // On the daemon socket it means "you were asked to stop", and a
-        // session whose client is connected and silent parks on
-        // `reader.recv()` for ever — so an unbounded join here let
+        // session whose client is connected and silent waits for its
+        // next line for ever — so an unbounded join here let
         // `daemon stop` leave a daemon that NO signal could then kill:
         // measured on the real binary, `Daemon stopped.` printed, the log
         // stopping at the line above, the process still alive 16 s later, a
@@ -1438,12 +1429,10 @@ impl McpServer {
     /// [`Self::drain_sessions`] with a bound, for a transport that said it
     /// was asked to stop.
     ///
-    /// Same three steps, same reasoning and in the same order as the
-    /// per-session writer backstop in [`Self::serve_session_with_context`]:
-    /// wait for the natural drain FIRST, because a client that is still
-    /// reading its replies should get them; only then cancel the reader
-    /// loops; and bound that too, because a session must not be able to hang
-    /// teardown by ignoring the cancellation either.
+    /// Three steps. Wait for the natural drain FIRST, because a client that
+    /// is still reading its replies should get them; only then cancel the
+    /// connections; and bound that too, because a session must not be able
+    /// to hang teardown by ignoring the cancellation either.
     ///
     /// `JoinSet::shutdown` is the last resort, and it is an `abort` — which
     /// is acceptable here and nowhere near the audit writer: a session task
@@ -1462,7 +1451,7 @@ impl McpServer {
 
         warn!(
             grace_s = SESSION_DRAIN_GRACE.as_secs(),
-            "Sessions did not end on their own; cancelling their reader loops"
+            "Sessions did not end on their own; cancelling them"
         );
         backstop.cancel();
 
@@ -1814,356 +1803,30 @@ impl McpServer {
         .ok()
     }
 
-    /// Methods that must never queue behind the command-concurrency
-    /// semaphore.
+    /// Serve one client connection until its input ends, or until `backstop`
+    /// is cancelled.
     ///
-    /// G-1 (audit 2026-08-19): `limits.max_concurrent_commands` exists to
-    /// cap concurrent *command execution*. Applying it to every method
-    /// froze whole sessions, because the reader loop acquires the permit
-    /// BEFORE it spawns the handler — so N parked `tasks/result` long polls
-    /// (N = the limit, 5 by default) meant the client's next message was
-    /// never read at all. Measured: N=4 still answered a control-plane
-    /// probe; N=5 answered neither the probe nor `tasks/cancel` — the one
-    /// request that could have released the parked polls — and was still
-    /// dead after 208 s. (The audit's probe was `ping`; 2026-07-28 deleted
-    /// that method, so the exemption is now `tasks/*` only. The freeze it
-    /// prevents is unchanged.)
-    ///
-    /// `tasks/result` was deleted in 3.0.0, so that exact scenario is no
-    /// longer reachable; the measurement is recorded as the historical
-    /// reason the exemption exists, not as a description of any method
-    /// this server still dispatches. The exemption itself still earns its
-    /// keep: task WORKERS legitimately hold all N permits during normal
-    /// operation, and the control plane must stay answerable through it.
-    ///
-    /// No `tasks/*` method does remote work, so exempting them costs no
-    /// concurrency budget. Task-augmented `tools/call` work is governed
-    /// instead by the permit the task worker itself takes in
-    /// `handle_tools_call_async`.
-    fn is_concurrency_exempt(method: &str) -> bool {
-        method.starts_with("tasks/")
-    }
-
-    /// Drive one full client session: spawn a per-session writer task,
-    /// then run the reader loop dispatching JSON-RPC requests.
-    ///
-    /// The writer is moved into its own `tokio::spawn` so it can run
-    /// concurrently with the reader; notifications and responses are
-    /// multiplexed through the `mpsc::Sender<WriterMessage>` that
-    /// [`Self::notification_tx`] caches for this session.
-    ///
-    /// Allocates the per-session bundle — pending-requests map (Vuln 8),
-    /// active-requests map (FIND-038), notification tx, runtime override slot
-    /// (FIND-033), roots vec (FIND-037) — and hands it to
-    /// [`Self::serve_session_with_context`], which is the whole of the
-    /// behaviour. The split exists so a test can hold a handle on that bundle;
-    /// see that function's docs.
+    /// The official SDK does the serving: it reads one JSON-RPC message per
+    /// line, checks it, dispatches each request to its own task, handles
+    /// `notifications/cancelled` for the requests of this connection only,
+    /// and writes the answers ([`BridgeHandler::serve_stream`]). Each
+    /// connection gets a handler of its own, so what a connection sets
+    /// (the output limit of `ssh_config_set`) and what it subscribes to stay
+    /// its own.
     ///
     /// `backstop` is [`Self::serve`]'s session-shutdown token: it is only
-    /// cancelled if the bounded drain there gives up, and it is the ONLY way
-    /// out of the reader loop other than the client closing its end.
+    /// cancelled if the bounded drain there gives up, and it is the only way
+    /// out other than the client closing its end.
     async fn serve_session(
         self: Arc<Self>,
         session: Session,
         backstop: tokio_util::sync::CancellationToken,
     ) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(100);
-        let session_ctx = SessionContext::new(tx);
-        self.serve_session_with_context(session, session_ctx, rx, backstop)
-            .await;
-    }
-
-    /// [`Self::serve_session`] with the per-session bundle supplied by the
-    /// caller.
-    ///
-    /// THE SEAM EXISTS FOR ONE GUARANTEE THAT HAD NO OTHER WITNESS. An
-    /// accepted `subscriptions/listen` must keep its request `id` registered
-    /// in `active_requests` for the lifetime of the subscription — that is
-    /// what lets `notifications/cancelled` find and close it. `serve_session`
-    /// built the bundle internally and never exposed it, so no test could
-    /// name the map, and the obligation sat unpinned. Not for want of trying:
-    /// there is nothing to assert on from the outside, because the guarantee
-    /// is precisely that something INVISIBLE stays present.
-    ///
-    /// Same shape and same remedy as `live_subscription_count`, added so a
-    /// test could prove the HTTP stream guard actually fires.
-    ///
-    /// Taking the `Receiver` too, rather than creating the channel here, keeps
-    /// `notification_tx` and the writer's `rx` two halves of ONE channel — a
-    /// seam that let a caller pass a bundle wired to a different channel would
-    /// be a way to build a session whose notifications go nowhere.
-    ///
-    /// A test that keeps a whole `SessionContext` clone also keeps a
-    /// `notification_tx` clone, which is a sender the teardown census counts:
-    /// the writer will not see `None` and teardown takes its bounded 2s path.
-    /// Clone the one field under test (`ActiveRequests` is `Clone` and holds
-    /// no sender) rather than the bundle.
-    #[allow(clippy::too_many_lines)]
-    async fn serve_session_with_context(
-        self: Arc<Self>,
-        session: Session,
-        session_ctx: SessionContext,
-        mut rx: mpsc::Receiver<WriterMessage>,
-        backstop: tokio_util::sync::CancellationToken,
-    ) {
-        let tx = session_ctx.notification_tx.clone();
-
-        // Writer task: consume the channel, forward every message to
-        // the session's writer half. The writer is moved in here; it
-        // cannot be shared (SessionWriter is Send but not Sync).
-        let mut session_writer = session.writer;
-        // The writer had exactly two exits: `rx.recv()` yielding `None`, and a
-        // send error. Neither is under the server's control. A sink that never
-        // fails a send — which is every long-lived stream whose peer has
-        // stopped reading without closing, and both test writers — leaves the
-        // task alive for as long as any `Sender` clone survives, and the
-        // teardown below could only DETACH it.
-        //
-        // The token is a third exit, used only as a backstop: teardown still
-        // waits for the natural drain first, because cancelling immediately
-        // would discard messages already queued for a client that is still
-        // reading them.
-        let writer_shutdown = tokio_util::sync::CancellationToken::new();
-        let writer_token = writer_shutdown.clone();
-        let writer_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = writer_token.cancelled() => break,
-                    msg = rx.recv() => match msg {
-                        Some(msg) => {
-                            if let Err(e) = session_writer.send(msg).await {
-                                error!(error = %e, "Session writer failed, closing");
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                }
-            }
-        });
-
-        // Reader loop: pull parsed messages from the session reader
-        // and dispatch them exactly like the legacy stdin loop.
-        let mut reader = session.reader;
         info!("MCP session started");
-
-        // `reader.recv()` had exactly ONE exit: the client closing its end.
-        // A client that stays connected and says nothing parks this loop for
-        // ever, and `serve`'s drain waits on it — which is how `daemon stop`
-        // could leave a daemon alive that no signal would then kill. The
-        // token is a second exit, used only as a backstop: `serve` waits for
-        // the natural end first, exactly as this function's own writer
-        // teardown does, and cancels only if that wait runs out.
-        //
-        // `biased;` with the token first: once teardown has decided to stop,
-        // a client that keeps writing must not be able to keep the loop
-        // alive by starving the other branch.
-        while let Some(msg_result) = tokio::select! {
-            biased;
-            () = backstop.cancelled() => {
-                info!("Session reader cancelled by shutdown backstop");
-                None
-            }
-            msg = reader.recv() => msg,
-        } {
-            let message = match msg_result {
-                Ok(m) => m,
-                Err(e) => {
-                    // The reader hands back the JSON-RPC error to answer with,
-                    // already discriminated: `-32700` for malformed JSON,
-                    // `-32600` for an array body. Re-deriving it here would
-                    // flatten both into a parse error again.
-                    error!(code = e.code, reason = %e.message, "Rejecting incoming line");
-                    let response = JsonRpcResponse::error(None, e);
-                    let _ = tx.send(WriterMessage::Response(Box::new(response))).await;
-                    continue;
-                }
-            };
-
-            let Some(request) = Self::route_incoming_message(message, &session_ctx) else {
-                continue;
-            };
-
-            // Acquire permit (blocks if at concurrency limit).
-            // Control-plane methods are exempt — see
-            // `is_concurrency_exempt` for why blocking here is a
-            // whole-session freeze and not just a queue.
-            let permit = if Self::is_concurrency_exempt(&request.method) {
-                None
-            } else if let Ok(permit) = self.concurrent_limit.clone().acquire_owned().await {
-                Some(permit)
-            } else {
-                error!("Semaphore closed unexpectedly");
-                break;
-            };
-
-            let server = Arc::clone(&self);
-            let tx = tx.clone();
-
-            // Register the request so `notifications/cancelled`
-            // can find its `CancellationToken`. We normalize
-            // the id to a String the same way
-            // `route_incoming_message` does.
-            let request_id: Option<String> = request.id.as_ref().map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
-            let cancel_token = request_id
-                .as_ref()
-                .map(|id| session_ctx.active_requests.register(id.clone()));
-            // Kept alongside the token moved into the handler below
-            // so the send site can confirm the token ACTUALLY fired
-            // — see `should_write_back`.
-            let cancel_token_for_suppression = cancel_token.clone();
-            let rid_cleanup = request_id;
-            let session_ctx_for_task = session_ctx.clone();
-
-            // Attach request-scoped tracing fields. `.instrument()`
-            // (not `.entered()`) because `EnteredSpan` is not
-            // `Send` and can't cross await points in a spawned
-            // task.
-            let span = tracing::info_span!(
-                "mcp.request",
-                id = ?rid_cleanup,
-                method = %request.method,
-            );
-            tokio::spawn(
-                async move {
-                    let Some(response) = server
-                        .handle_request_with_cancel(
-                            request,
-                            cancel_token,
-                            Some(&session_ctx_for_task),
-                        )
-                        .await
-                    else {
-                        // A live `subscriptions/listen`: MCP
-                        // 2026-07-28 requires the request `id` to
-                        // stay alive for the lifetime of the
-                        // subscription and to be answered only at
-                        // graceful teardown, so nothing is written
-                        // now. The id is deliberately left
-                        // registered in `active_requests` too —
-                        // unregistering it is exactly the "keep the
-                        // id alive" rule inverted, and keeping it
-                        // is what lets `notifications/cancelled`
-                        // close the subscription.
-                        drop(permit);
-                        return;
-                    };
-                    let token_was_cancelled = cancel_token_for_suppression
-                        .as_ref()
-                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
-                    if McpServer::should_write_back(&response, token_was_cancelled) {
-                        let _ = tx.send(WriterMessage::Response(Box::new(response))).await;
-                    } else {
-                        debug!(
-                            id = ?rid_cleanup,
-                            "Suppressing response for a cancelled request"
-                        );
-                    }
-                    if let Some(rid) = rid_cleanup {
-                        session_ctx_for_task.active_requests.unregister(&rid);
-                    }
-                    drop(permit);
-                }
-                .instrument(span),
-            );
-        }
-
-        info!("Client disconnected, session ending");
-
-        // Drop every subscription this session opened. This is also the
-        // first step of the G-15 teardown below: a live subscription holds
-        // its own clone of `tx`, so the channel cannot close while any
-        // remain. The spec's "never deliver an unrequested notification
-        // type" invariant is only maintainable if dead subscriptions cannot
-        // linger behind a reused channel.
-        //
-        // NO GRACEFUL-CLOSURE RESPONSE IS SENT HERE, AND THAT IS THE
-        // CONFORMANT CHOICE — not an omission, which is what it looks like.
-        //
-        // Subscriptions says a server that ends a subscription "on its own
-        // initiative (for example, during shutdown)" SHOULD answer the
-        // original `subscriptions/listen` with `{"resultType": "complete",
-        // "_meta": {"io.modelcontextprotocol/subscriptionId": <id>}}` before
-        // closing the stream. That response is what distinguishes a clean end
-        // from a drop: "a transport that closes without it indicates an
-        // unexpected disconnect, which the client MAY treat as a trigger to
-        // reconnect."
-        //
-        // This line is reached when `reader.recv()` returned `None` — stdin
-        // EOF, socket closed, client gone. That is the spec's THIRD ending,
-        // "the underlying transport closes", of which it says outright: "an
-        // abrupt transport drop, which carries no response". Emitting here
-        // would tell a client that reconnects on an unclean close that the
-        // close was clean, which is the one thing this response exists to
-        // discriminate — and it would write to a channel whose reader has
-        // already gone.
-        //
-        // The server has no path of its OWN today: `serve()` ends its accept
-        // loop and then blocks draining live sessions, so a session only ever
-        // ends because its client ended it, and on the HTTP side the SDK
-        // ends `listen` when the response body is dropped, which is the same
-        // event. The SHOULD has no site to apply to. When
-        // one is added — a shutdown signal that closes live sessions — that is
-        // where the completion result belongs, and `remove_for_tx` will need
-        // to return the ids it removed rather than a count.
-        //
-        // `a_transport_drop_closes_a_subscription_without_a_response` pins
-        // this, so a future graceful-closure implementation cannot quietly
-        // acquire the abrupt-drop case as well.
-        self.subscriptions.remove_for_tx(&tx);
-
-        // G-15: the writer task's `rx.recv()` yields `None` only when EVERY
-        // sender clone is gone. The audit counted three — the local `tx`,
-        // the clone inside `session_ctx`, and the clone owned by
-        // `FanoutGuard`. The fanout was deleted with the subscriptions work,
-        // so two remain here, plus any the registry held until the sweep
-        // above.
-        //
-        // The census is larger than "three clones", and the difference
-        // matters: `SessionContext::notification_tx` is a bare `Sender`, not
-        // an `Arc`, and `SessionContext` derives `Clone` — so EVERY clone of
-        // the bundle mints another sender. Per-request scoping
-        // (`with_request_meta`), each dispatched request's
-        // `session_ctx_for_task`, each batch task, each request's
-        // `ProgressReporter` and `McpLogger`, and the detached task worker in
-        // `handle_tools_call_async` all hold one. (This list named
-        // `spawn_fetch_roots` until the audit-honesty wave; that function was
-        // deleted with the MRTR cut and `grep -rn spawn_fetch_roots src/`
-        // returned this comment and nothing else.)
-        // The last of those is the longest-lived by far — it parks on
-        // `concurrent_limit.acquire_owned()` BEFORE running the tool, so it
-        // can outlive the client by the length of the queue ahead of it. It
-        // is the concrete reason the bounded wait below exists.
-        drop(tx);
-        drop(session_ctx);
-
-        // Wait for the natural drain first: the writer should see `None` once
-        // the last straggler drops its clone, and flush whatever is queued on
-        // the way out.
-        let mut writer_handle = writer_handle;
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_handle)
-            .await
-            .is_ok()
-        {
-            return;
-        }
-
-        // It did not. Previously this branch just logged and ABANDONED the
-        // task, which is how a writer whose sink never fails outlives its
-        // session indefinitely. Tell it to stop, then bound that too — a
-        // wedged sink must not be able to hang teardown either.
-        warn!("Session writer did not drain within 2s, cancelling it");
-        writer_shutdown.cancel();
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_handle)
-            .await
-            .is_err()
-        {
-            warn!("Session writer ignored cancellation, aborting");
-            writer_handle.abort();
-        }
+        BridgeHandler::new(self)
+            .serve_stream(session.reader, session.writer, &backstop)
+            .await;
+        info!("MCP session ended");
     }
 
     /// How many subscriptions are live, across all sessions.
@@ -2173,40 +1836,12 @@ impl McpServer {
     /// without a count the only way to "test" it would be to assert the guard
     /// exists, which asserts nothing about whether it runs.
     ///
-    /// `feature = "http"` as well as `test`, for the same reason as
-    /// `remove_subscriptions_for_tx` below: that HTTP test is the only caller,
-    /// so a default-feature test build compiled this with nobody calling it.
+    /// `feature = "http"` as well as `test`: that HTTP test is the only
+    /// caller, so a default-feature test build compiled this with nobody
+    /// calling it.
     #[cfg(all(test, feature = "http"))]
     pub(crate) fn live_subscription_count(&self) -> usize {
         self.subscriptions.len()
-    }
-
-    /// Whether a finished request's response should be written back.
-    ///
-    /// MCP: after a `notifications/cancelled`, the receiver SHOULD NOT send
-    /// a result or an error for the cancelled request id. Returning the
-    /// -32800 envelope violated that. The envelope is still built inside
-    /// `handle_tools_call` — the HTTP transport has no cancellation
-    /// notification path and needs a terminal answer — so the suppression
-    /// lives here, at the stdio write site.
-    fn should_send_response(response: &JsonRpcResponse) -> bool {
-        response
-            .error
-            .as_ref()
-            .is_none_or(|e| e.code != CANCELLED_ERROR_CODE)
-    }
-
-    /// Whether a finished request's response should be written back, given
-    /// whether its own per-request `CancellationToken` actually fired.
-    ///
-    /// `should_send_response` alone keys on the error CODE. That is correct
-    /// today only because `CANCELLED_ERROR_CODE` has exactly one producer:
-    /// the token registered for this request id, fired by
-    /// `notifications/cancelled` (see `handle_cancellation_notification`).
-    /// Requiring `token_was_cancelled` too means a future -32800 producer
-    /// unrelated to a real cancellation cannot silently vanish here.
-    fn should_write_back(response: &JsonRpcResponse, token_was_cancelled: bool) -> bool {
-        Self::should_send_response(response) || !token_was_cancelled
     }
 
     /// Parse one line as a single JSON-RPC message.
@@ -2237,82 +1872,6 @@ impl McpServer {
             .map_err(|e| JsonRpcError::parse_error(format!("Invalid JSON: {e}")))
     }
 
-    /// Route a single incoming message: client response or client request.
-    ///
-    /// Returns `Some(JsonRpcRequest)` if it's a request to be dispatched,
-    /// or `None` if it was handled inline (e.g., a client response or notification).
-    ///
-    /// The `session_pending` argument is the per-session pending-requests
-    /// map (Vuln 8 audit 2026-05-09). Client responses to server-initiated
-    /// requests are resolved against THIS session's map only — a different
-    /// client on the same daemon cannot resolve a request another session
-    /// initiated.
-    ///
-    /// The `session_active_requests` argument is the per-session
-    /// active-requests map (FIND-038 audit 2026-05-09). Client cancel
-    /// notifications are dispatched against THIS session's map only — a
-    /// different client cannot cancel a request another session is
-    /// running.
-    /// Synchronous by design (audit 2026-08-02): this runs inside
-    /// `serve_session`'s reader loop, so anything awaited here stalls the
-    /// only task able to read the client's next message. Work that needs
-    /// to await — including the `roots/list` round-trip — is spawned.
-    fn route_incoming_message(
-        message: JsonRpcMessage,
-        session: &SessionContext,
-    ) -> Option<JsonRpcRequest> {
-        // A message with no method is a RESPONSE, and this server no longer
-        // issues anything for a client to respond to.
-        //
-        // It used to be routed to the pending-requests map that resolved
-        // server-initiated `elicitation/create`, `sampling/createMessage` and
-        // `roots/list` calls. 2026-07-28 deleted that pattern — server-to-client
-        // requests travel as `inputRequests` inside an `InputRequiredResult`
-        // now, and their answers come back as `inputResponses` on the client's
-        // RETRY of its own request, which is an ordinary request with a method.
-        //
-        // Dropped rather than answered: JSON-RPC 2.0 has no reply to a
-        // Response, and a client sending one is either speaking an older
-        // revision or confused.
-        if message.method.is_none() {
-            debug!(
-                id = ?message.id,
-                "Ignoring a JSON-RPC response: this server initiates no requests"
-            );
-            return None;
-        }
-
-        // Handle client notifications (no response needed per JSON-RPC 2.0)
-        if message.method.as_deref() == Some("notifications/cancelled") {
-            Self::handle_cancellation_notification(
-                &session.active_requests,
-                message.params.as_ref(),
-            );
-            return None;
-        }
-
-        // Anything still here with no `id` is a JSON-RPC Notification we do
-        // not act on — `notifications/progress` against a server-issued
-        // progressToken is the reachable case. JSON-RPC 2.0 §4.1 forbids
-        // replying to a Notification; the old code fell through and built a
-        // request whose response carried no id at all.
-        if message.id.is_none() {
-            debug!(
-                method = message.method.as_deref().unwrap_or("<none>"),
-                "Ignoring unhandled JSON-RPC notification (no id, no response sent)"
-            );
-            return None;
-        }
-
-        // It's a client request — convert to JsonRpcRequest
-        Some(JsonRpcRequest {
-            jsonrpc: message.jsonrpc,
-            id: message.id,
-            method: message.method.unwrap_or_default(),
-            params: message.params,
-        })
-    }
-
     /// Handle a single JSON-RPC request and return the response.
     ///
     /// This is the public stable API — it always calls the dispatch with
@@ -2331,10 +1890,8 @@ impl McpServer {
     /// Named methods, never the `tasks/` PREFIX. `tasks/list` and
     /// `tasks/result` were deleted in 3.0.0 and must keep answering `-32601`
     /// to everyone: a prefix gate would tell a non-declaring client to declare
-    /// a capability that would not make those methods exist. The prefix is
-    /// right for `is_concurrency_exempt`, which is about scheduling; it is
-    /// wrong here, where the answer has to distinguish "you may not" from
-    /// "there is no such thing".
+    /// a capability that would not make those methods exist. The answer has
+    /// to distinguish "you may not" from "there is no such thing".
     const TASK_METHODS_REQUIRING_EXTENSION: [&'static str; 3] =
         ["tasks/get", "tasks/update", "tasks/cancel"];
 
@@ -3416,7 +2973,7 @@ impl McpServer {
         // permit instead.
         //
         // This is only safe because every `tasks/*` method is exempt from
-        // that same semaphore (see `is_concurrency_exempt`):
+        // that same semaphore (see the `tasks/*` handlers in `sdk.rs`):
         // workers legitimately holding all five permits is now the normal
         // busy state, and the control plane must stay answerable through it.
         let concurrent_limit = Arc::clone(&self.concurrent_limit);
@@ -3889,70 +3446,6 @@ impl McpServer {
     }
 
     // =========================================================================
-    // Cancellation notification handler
-    // =========================================================================
-
-    /// Handle a `notifications/cancelled` notification from the client.
-    ///
-    /// Looks up the `requestId` in the **session-local** [`ActiveRequests`]
-    /// map and fires the associated `CancellationToken`. Long-running tool
-    /// handlers see the fired token and bail out cleanly via their
-    /// `tokio::select!` branch (see
-    /// [`crate::mcp::standard_tool::StandardToolHandler::execute`]).
-    ///
-    /// FIND-038 (audit 2026-05-09): the previous implementation looked up
-    /// the request in a server-singleton map, allowing a concurrent client
-    /// to cancel any other client's in-flight request by guessing or
-    /// observing the JSON-RPC `id`. The lookup is now scoped to
-    /// `session_active_requests`, the per-session map allocated in
-    /// `serve_session()`.
-    ///
-    /// Silently ignores:
-    /// - Notifications with no `requestId` (malformed).
-    /// - Notifications for unknown request IDs (already completed, the
-    ///   request belongs to a different session, or the caller mistakenly
-    ///   used a task `taskId` — tasks are cancelled via the separate
-    ///   `tasks/cancel` request).
-    ///
-    /// This follows MCP 2025-11-25 spec guidance:
-    /// *"Invalid cancellation notifications SHOULD be ignored by the
-    ///  receiver."*
-    fn handle_cancellation_notification(
-        session_active_requests: &ActiveRequests,
-        params: Option<&Value>,
-    ) {
-        let Some(request_id_val) = params.and_then(|p| p.get("requestId")) else {
-            debug!("notifications/cancelled with no requestId, ignoring");
-            return;
-        };
-
-        // JSON-RPC ids can be strings or numbers; normalize to String.
-        let request_id: String = match request_id_val {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-
-        // Optional reason for logs.
-        let reason = params
-            .and_then(|p| p.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        if session_active_requests.cancel(&request_id) {
-            info!(
-                request_id = %request_id,
-                reason = %reason,
-                "Cancelled in-flight request"
-            );
-        } else {
-            debug!(
-                request_id = %request_id,
-                "Cancellation for unknown or already-completed request"
-            );
-        }
-    }
-
-    // =========================================================================
     // Task handlers (MCP 2025-11-25+)
     // =========================================================================
 
@@ -4293,9 +3786,9 @@ mod tests {
         McpServer::parse_incoming(&format!("  \n\t{ARRAY}"))
             .expect_err("the guard trims before it looks");
     }
-    use crate::mcp::transport::{SessionReader, SessionWriter};
     use serde_json::json;
     use std::collections::HashMap;
+    use tokio::sync::mpsc;
 
     /// Build the `Config` used by `create_test_server()`.
     ///
@@ -4388,24 +3881,6 @@ mod tests {
     /// That is why this builds the context from params instead of mutating
     /// one after the fact — a test that mutated would be describing a
     /// lifetime the server no longer has.
-    /// Params declaring `roots`, for tests that go through
-    /// `route_incoming_message`.
-    ///
-    /// Those tests CANNOT use [`session_declaring`]: the router scopes the
-    /// session to the message it is routing, replacing `request_meta`
-    /// wholesale, so a declaration parked on the session is discarded before
-    /// `supports_roots()` is asked. Declaring on the message is not a
-    /// workaround for that — it is the only place a Modern client ever
-    /// declares anything.
-    fn params_declaring_roots() -> Value {
-        json!({
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                "io.modelcontextprotocol/clientCapabilities": { "roots": {} }
-            }
-        })
-    }
-
     fn session_declaring(caps: &Value) -> (SessionContext, mpsc::Receiver<WriterMessage>) {
         let (tx, rx) = mpsc::channel::<WriterMessage>(64);
         let params = json!({
@@ -4433,217 +3908,6 @@ mod tests {
     pub(super) fn create_test_server() -> McpServer {
         let (server, _audit_task) = McpServer::new(test_config());
         server
-    }
-
-    // ================= in-memory session harness (G-1 / G-9) =================
-    //
-    // `serve_session`'s reader loop is one of two places the concurrency
-    // semaphore is taken (the other is the task worker spawned from
-    // `handle_tools_call_async`, G-9) — and the only one that also gates
-    // reading the client's *next* message, so a test that calls the
-    // handlers directly cannot see the reader-loop freeze at all. These
-    // two adapters let a test drive the real reader loop with a scripted
-    // message sequence and read back everything it writes.
-
-    /// Feeds `serve_session` a scripted sequence of client messages.
-    struct ChannelReader {
-        rx: mpsc::UnboundedReceiver<JsonRpcMessage>,
-    }
-
-    #[async_trait::async_trait]
-    impl SessionReader for ChannelReader {
-        async fn recv(&mut self) -> Option<std::result::Result<JsonRpcMessage, JsonRpcError>> {
-            self.rx.recv().await.map(Ok)
-        }
-    }
-
-    /// Collects everything the session writes back.
-    struct ChannelWriter {
-        tx: mpsc::UnboundedSender<WriterMessage>,
-    }
-
-    #[async_trait::async_trait]
-    impl SessionWriter for ChannelWriter {
-        async fn send(&mut self, msg: WriterMessage) -> crate::error::Result<()> {
-            let _ = self.tx.send(msg);
-            Ok(())
-        }
-    }
-
-    /// Build an in-memory `Session` plus the two ends used to drive it:
-    /// a sender that plays the client, and a receiver of server output.
-    fn in_memory_session() -> (
-        Session,
-        mpsc::UnboundedSender<JsonRpcMessage>,
-        mpsc::UnboundedReceiver<WriterMessage>,
-    ) {
-        let (client_tx, client_rx) = mpsc::unbounded_channel::<JsonRpcMessage>();
-        let (server_tx, server_rx) = mpsc::unbounded_channel::<WriterMessage>();
-        let session = Session {
-            reader: Box::new(ChannelReader { rx: client_rx }),
-            writer: Box::new(ChannelWriter { tx: server_tx }),
-        };
-        (session, client_tx, server_rx)
-    }
-
-    /// One JSON-RPC request, shaped exactly as a reader hands it to the loop.
-    fn client_request(id: i64, method: &str, params: Option<Value>) -> JsonRpcMessage {
-        JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(id)),
-            method: Some(method.to_string()),
-            params,
-            result: None,
-            error: None,
-        }
-    }
-
-    /// G-1 regression, straight from the audit's own reproduction.
-    ///
-    /// `tasks/result` used to be a long poll that took a permit from
-    /// `limits.max_concurrent_commands` (default 5) INSIDE the reader loop,
-    /// so N parked polls froze the entire session: the loop blocks on
-    /// `acquire_owned()` before it spawns the handler, so the client's next
-    /// message is never read. The audit measured the boundary exactly —
-    /// N=4 still answered the probe, N=5 answered neither the probe nor
-    /// `tasks/cancel` (the one call that could have released the polls),
-    /// and it was still dead 208 s later.
-    ///
-    /// 3.0.0 deletes the long poll — and then the method: MCP 2026-07-28 has
-    /// no `tasks/result` at all, and `tasks/get` is a non-blocking snapshot.
-    /// The original reproduction (many never-completing tasks, each held open
-    /// by a blocking poll) can no longer be built.
-    ///
-    /// The exemption this guards, `is_concurrency_exempt`, survives both
-    /// changes and is still load-bearing — it keys on the method PREFIX, so
-    /// what needs proving is that `tasks/*` never reaches `acquire_owned()`
-    /// at all. That matters more now, not less: task workers legitimately
-    /// hold every permit during normal operation, so a full semaphore is
-    /// the busy state, not a fault. This re-anchors the original shape onto
-    /// the surviving methods — N `tasks/get` polls at and past the
-    /// concurrency limit (5), with every permit held by an entirely separate
-    /// mechanism, plus a `tasks/cancel`. All must still answer.
-    ///
-    /// The probe is `tasks/cancel` rather than `ping` because 2026-07-28
-    /// deleted `ping`, and `is_concurrency_exempt` no longer matches it —
-    /// a deleted method would be answered `-32601` and would prove the
-    /// reader loop is alive but say nothing about the exemption. It is also
-    /// the audit's own named victim: `tasks/cancel` was the one request
-    /// that could have released the parked polls, and could not be read.
-    ///
-    /// The other cluster's re-anchoring of this same test (a walk over
-    /// N = 1..6 parked polls) could not be carried across: it parks on
-    /// `tasks/result`, calls `create_task(Some(600_000))` and probes with
-    /// `tasks/list`, and 3.0.0 deleted all three. Holding the semaphore
-    /// directly reproduces the same full-semaphore state without them.
-    ///
-    /// This is the ONLY execution coverage of `is_concurrency_exempt`;
-    /// deleting it would leave the exemption pinned by nothing.
-    #[tokio::test]
-    async fn control_plane_survives_a_full_concurrency_semaphore() {
-        let server = Arc::new(create_test_server());
-        assert_eq!(
-            server.concurrent_limit.available_permits(),
-            5,
-            "fixture must keep the default max_concurrent_commands"
-        );
-
-        // Hold every permit: no ordinary (non-exempt) command may run.
-        let permits = Arc::clone(&server.concurrent_limit)
-            .acquire_many_owned(5)
-            .await
-            .unwrap();
-
-        // 6 tasks, one past the 5-permit limit — the same "at and past"
-        // shape the original `parked_polls` table walked.
-        let mut task_ids = Vec::new();
-        for _ in 0..6 {
-            let (task_id, _cancel) = server.task_store.create_task().await.unwrap();
-            task_ids.push(task_id);
-        }
-
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        let mut expected_ids: std::collections::HashSet<Option<Value>> =
-            std::collections::HashSet::new();
-        for (i, task_id) in task_ids.iter().enumerate() {
-            let id = i64::try_from(i).unwrap();
-            client_tx
-                .send(client_request(
-                    id,
-                    "tasks/get",
-                    // The envelope is not decoration here: `tasks/get` is
-                    // capability-gated per request, so without it these polls
-                    // would be answered with `-32021` and the test would be
-                    // measuring the gate instead of the semaphore.
-                    Some(json!({
-                        "taskId": task_id,
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                            "io.modelcontextprotocol/clientCapabilities": {
-                                "extensions": { "io.modelcontextprotocol/tasks": {} }
-                            }
-                        }
-                    })),
-                ))
-                .unwrap();
-            expected_ids.insert(Some(json!(id)));
-        }
-        // The probe: a DIFFERENT exempt method, sent after the polls, so
-        // this proves the exemption is prefix-wide and the reader loop is
-        // still consuming new messages -- not merely that six identical
-        // requests queued before the semaphore filled.
-        client_tx
-            .send(client_request(
-                9999,
-                "tasks/cancel",
-                Some(json!({
-                    "taskId": task_ids[0],
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                        "io.modelcontextprotocol/clientCapabilities": {
-                            "extensions": { "io.modelcontextprotocol/tasks": {} }
-                        }
-                    }
-                })),
-            ))
-            .unwrap();
-        expected_ids.insert(Some(json!(9999)));
-
-        let mut answered = std::collections::HashSet::new();
-        while answered.len() < expected_ids.len() {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "session froze with every concurrency permit held: only answered \
-                         {answered:?} of {expected_ids:?} so far"
-                    )
-                })
-                .expect("session writer channel closed");
-
-            match msg {
-                WriterMessage::Response(response) => {
-                    assert!(response.error.is_none(), "unexpected error: {response:?}");
-                    answered.insert(response.id.clone());
-                }
-                WriterMessage::Notification(_) => {
-                    panic!("expected a response, got a notification")
-                }
-            }
-        }
-
-        assert_eq!(
-            answered, expected_ids,
-            "every tasks/get poll and the tasks/cancel probe must all be answered \
-             despite every concurrency permit being held"
-        );
-
-        drop(permits);
-        serve.abort();
     }
 
     /// `spawn_cleanup_tasks` must actually spawn one loop per expiring
@@ -6474,62 +5738,6 @@ rbac:
         assert_eq!(response.id, Some(json!(42)));
     }
 
-    /// Modern (2026-07-28) removed root list-change notifications. The
-    /// method is now an unrecognised notification: dropped, no response,
-    /// and — critically — no `roots/list` round-trip, because the latch
-    /// from the first-request fetch is the only trigger left.
-    #[tokio::test]
-    async fn test_roots_list_changed_notification_is_inert() {
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(64);
-        let session_ctx = SessionContext::new(tx);
-        let message = super::super::protocol::JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/roots/list_changed".to_string()),
-            params: Some(params_declaring_roots()),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(routed.is_none(), "a notification is never dispatched");
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "roots/list_changed must not trigger a re-fetch in Modern"
-        );
-    }
-
-    /// `notifications/initialized` is no longer a special case: it is an
-    /// unknown notification, dropped without a response and without side
-    /// effects. This also carries the JSON-RPC 2.0 §4.1 guarantee that the
-    /// deleted `test_route_initialized_notification_emits_no_response`
-    /// used to hold — a notification never draws a response — because the
-    /// method now falls through to the generic no-`id` arm.
-    #[tokio::test]
-    async fn test_initialized_notification_is_no_longer_special_cased() {
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(64);
-        let session_ctx = SessionContext::new(tx);
-        let message = super::super::protocol::JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/initialized".to_string()),
-            params: Some(params_declaring_roots()),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(routed.is_none(), "a notification is never dispatched");
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "notifications/initialized must have no side effect in Modern"
-        );
-    }
-
     #[tokio::test]
     async fn test_handle_tools_call_ssh_status_returns_content() {
         let server = create_test_server();
@@ -6863,132 +6071,9 @@ rbac:
         let response = server.handle_request(request).await;
 
         assert!(response.error.is_none());
-        // G-3: `handle_request` is a raw dispatch entry point and still
-        // answers. The filtering happens one layer up, in
-        // `route_incoming_message` — see
-        // `test_route_incoming_message_drops_unhandled_notification`.
         let serialized = serde_json::to_value(&response).unwrap();
         assert!(serialized.as_object().unwrap().contains_key("id"));
         assert!(serialized["id"].is_null());
-    }
-
-    // ============== Notification Routing (G-3) ==============
-
-    #[test]
-    fn test_route_incoming_message_drops_unhandled_notification() {
-        // JSON-RPC 2.0 §4.1: a Notification is a Request without `id` and
-        // the server MUST NOT reply to it. `notifications/progress` is the
-        // reachable case — a client reports progress against a
-        // server-issued progressToken and we used to answer it with a
-        // Response carrying no id at all.
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/progress".to_string()),
-            params: Some(json!({ "progressToken": "tok-1", "progress": 1 })),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(
-            routed.is_none(),
-            "a JSON-RPC notification must not be dispatched as a request"
-        );
-    }
-
-    #[test]
-    fn test_route_incoming_message_drops_unknown_method_notification() {
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/something/we/do/not/know".to_string()),
-            params: None,
-            result: None,
-            error: None,
-        };
-
-        assert!(McpServer::route_incoming_message(message, &session_ctx).is_none());
-    }
-
-    #[test]
-    fn test_route_incoming_message_keeps_request_with_id() {
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: Some("ping".to_string()),
-            params: None,
-            result: None,
-            error: None,
-        };
-
-        // `ping` is deliberately a method Modern (2026-07-28) deleted:
-        // routing is method-agnostic, so an unknown method must still be
-        // dispatched — it is the DISPATCHER that answers -32601, not the
-        // router. See `test_ping_is_method_not_found` for the other half.
-        let routed =
-            McpServer::route_incoming_message(message, &session_ctx).expect("request must route");
-        assert_eq!(routed.method, "ping");
-        assert_eq!(routed.id, Some(json!(7)));
-    }
-
-    // ============== Cancelled-request suppression (G-17) ==============
-
-    #[test]
-    fn test_cancelled_response_is_not_written_back() {
-        // MCP: after receiving `notifications/cancelled`, the receiver
-        // SHOULD NOT send a result or an error for that request id — the
-        // client has already released it. We still BUILD the -32800
-        // envelope (HTTP has no cancellation notification path and needs a
-        // terminal answer); the stdio session just doesn't write it.
-        let cancelled = JsonRpcResponse::error(Some(json!(1)), JsonRpcError::cancelled(None));
-        assert!(!McpServer::should_send_response(&cancelled));
-    }
-
-    #[test]
-    fn test_non_cancelled_responses_are_written_back() {
-        let failed = JsonRpcResponse::error(Some(json!(2)), JsonRpcError::internal_error("boom"));
-        assert!(McpServer::should_send_response(&failed));
-
-        let bad_params =
-            JsonRpcResponse::error(Some(json!(3)), JsonRpcError::invalid_params("nope"));
-        assert!(McpServer::should_send_response(&bad_params));
-
-        let ok = JsonRpcResponse::success(Some(json!(4)), json!({}));
-        assert!(McpServer::should_send_response(&ok));
-    }
-
-    #[test]
-    fn test_should_write_back_requires_cancel_token_confirmation() {
-        // Fix-round hardening: `should_send_response` alone keys on the
-        // error CODE, which is correct today only because the sole
-        // producer of `CANCELLED_ERROR_CODE` is a per-request token fired
-        // by `notifications/cancelled`. `should_write_back` adds the
-        // second half of that assumption as an explicit, checked
-        // precondition — a future -32800 producer unrelated to a real
-        // cancellation must not be silently suppressed.
-        let cancelled = JsonRpcResponse::error(Some(json!(1)), JsonRpcError::cancelled(None));
-        assert!(
-            McpServer::should_write_back(&cancelled, false),
-            "must write back: the token was never actually cancelled"
-        );
-        assert!(
-            !McpServer::should_write_back(&cancelled, true),
-            "must suppress: this is a genuine cancellation"
-        );
-
-        let ok = JsonRpcResponse::success(Some(json!(2)), json!({}));
-        assert!(McpServer::should_write_back(&ok, true));
-        assert!(McpServer::should_write_back(&ok, false));
     }
 
     #[tokio::test]
@@ -10652,272 +9737,6 @@ rbac:
         }
     }
 
-    /// End-to-end over a real `serve_session`: not one byte of JSON-RPC
-    /// *response* may be written back for an accepted `subscriptions/listen`.
-    ///
-    /// Driven through the in-memory transport rather than asserted on the
-    /// handler's return value, because the guarantee is about what reaches
-    /// the wire. A later `ping` is the sequencing device: once its response
-    /// has come back, the session has demonstrably processed past the
-    /// listen, so a missing listen response is a real absence, not a race.
-    #[tokio::test]
-    async fn test_accepted_listen_writes_no_response_to_the_transport() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-        // The sequencer carries the envelope too. Without it C3 would answer
-        // it -32602 -- which sequences just as well, and would therefore mask
-        // a later change in what this test is about.
-        client_tx
-            .send(client_request(
-                2,
-                "ping",
-                Some(params_declaring_nothing(json!({}))),
-            ))
-            .unwrap();
-
-        // Every read is bounded. An unbounded `recv().await` would hang
-        // forever here rather than fail: `serve_session` keeps the reader
-        // alive while `client_tx` lives, so "no more messages" never
-        // arrives as a channel close.
-        let mut saw_ack = false;
-        let mut saw_ping_response = false;
-        while !saw_ping_response {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("session went silent before answering the ping")
-                .expect("session writer channel closed");
-            match msg {
-                WriterMessage::Response(r) => {
-                    // Both representations: the raw JSON-RPC id is a
-                    // number, but this codebase also carries a normalized
-                    // `String` form of it (`rid_cleanup`), and a response
-                    // leaking through either one is the same violation.
-                    assert!(
-                        r.id != Some(json!(1)) && r.id != Some(json!("1")),
-                        "a response was written for the listen request; its id \
-                         must stay open until graceful teardown"
-                    );
-                    if r.id == Some(json!(2)) {
-                        saw_ping_response = true;
-                    }
-                }
-                WriterMessage::Notification(n) => {
-                    if n.method == "notifications/subscriptions/acknowledged" {
-                        saw_ack = true;
-                    }
-                } // Server-initiated requests (elicitation, sampling) are
-                  // unrelated to this assertion; skip rather than panic so an
-                  // unrelated feature cannot fail this test spuriously.
-            }
-        }
-
-        assert!(
-            saw_ack,
-            "the acknowledgement notification must still be sent"
-        );
-        assert_eq!(server.subscriptions.len(), 1, "the listen must be live");
-
-        // `abort()`, never `drop(client_tx)` + `serve.await`. Session
-        // teardown awaits the writer task, and that task only ends on a
-        // send ERROR -- `drop(tx)` cannot close the channel because
-        // `session_ctx.notification_tx` and the `mcp_logger` tx outlive
-        // it. `ChannelWriter::send` is infallible, so the writer would
-        // never exit and the await would hang. Same pattern as the G-1
-        // harness above, and the reason is the pre-existing teardown
-        // defect recorded in the task 35 commit.
-        serve.abort();
-    }
-
-    /// Task 66, obligation 4: an accepted `subscriptions/listen` keeps its
-    /// request `id` REGISTERED in `active_requests`.
-    ///
-    /// This is what makes the subscription cancellable — `handle_cancelled`
-    /// looks the id up in that map, so unregistering it would sever the only
-    /// route by which a client can close a stream it opened. The dispatch
-    /// path gets this right by RETURNING EARLY past the `unregister` call,
-    /// which is a fragile way to be correct: nothing about that `return`
-    /// announces that the skipped line is the point.
-    ///
-    /// It went unpinned until now for a structural reason rather than
-    /// neglect — `serve_session` built its `SessionContext` internally, so no
-    /// test could name the map. `serve_session_with_context` is the seam.
-    ///
-    /// THE SECOND HALF IS NOT OPTIONAL. "id 1 is still registered" is
-    /// satisfied by a server that never unregisters ANYTHING — which is a
-    /// real regression (an unbounded map) that would leave this test green.
-    /// So an ordinary request goes through the same session and must be GONE
-    /// from the map once answered. Together they say the retention is
-    /// specific to the listen, which is the actual obligation.
-    #[tokio::test]
-    async fn an_accepted_listen_keeps_its_id_registered_while_an_ordinary_one_does_not() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-
-        let (tx, rx) = mpsc::channel::<WriterMessage>(100);
-        let session_ctx = SessionContext::new(tx);
-        // The map only — cloning the whole bundle would mint a
-        // `notification_tx` clone and push teardown onto its 2s path.
-        let active = session_ctx.active_requests.clone();
-
-        let serve = tokio::spawn(Arc::clone(&server).serve_session_with_context(
-            session,
-            session_ctx,
-            rx,
-            tokio_util::sync::CancellationToken::new(),
-        ));
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-        client_tx
-            .send(client_request(
-                2,
-                "tools/list",
-                Some(params_declaring_nothing(json!({}))),
-            ))
-            .unwrap();
-
-        // Sequencing device: once id 2 has been ANSWERED, the session has
-        // demonstrably processed past the listen AND finished the ordinary
-        // request, so both assertions below read settled state rather than a
-        // race. Bounded, because `serve_session` keeps the reader alive while
-        // `client_tx` lives — "no more messages" never arrives as a close.
-        let mut answered_two = false;
-        while !answered_two {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("session went silent before answering tools/list")
-                .expect("session writer channel closed");
-            if let WriterMessage::Response(r) = msg
-                && r.id == Some(json!(2))
-            {
-                answered_two = true;
-            }
-        }
-
-        assert!(
-            active.contains("1"),
-            "the listen's id must stay registered: unregistering it is the \
-             \"keep the id alive\" rule inverted, and it is what lets \
-             notifications/cancelled close the subscription"
-        );
-        assert!(
-            !active.contains("2"),
-            "an ordinary request must be unregistered once answered, or \
-             `active_requests` grows without bound and the assertion above \
-             proves nothing about the listen specifically"
-        );
-        assert_eq!(active.len(), 1, "exactly the listen, and nothing else");
-
-        serve.abort();
-    }
-
-    /// A subscription ended by a TRANSPORT DROP gets no response at all.
-    ///
-    /// Subscriptions lists three endings and gives them different answers.
-    /// The server ending one "on its own initiative (for example, during
-    /// shutdown)" SHOULD answer the original request with `{"resultType":
-    /// "complete", "_meta": {"io.modelcontextprotocol/subscriptionId":
-    /// <id>}}`. A transport close is the other case, and the spec is
-    /// explicit: "an abrupt transport drop, which carries no response". The
-    /// whole point of the completion result is that a client can tell the two
-    /// apart and decide whether to reconnect, so emitting it on a drop
-    /// destroys the only signal it carries.
-    ///
-    /// This server reaches session teardown ONLY by transport close —
-    /// `reader.recv()` returning `None` — so today this is the only ending it
-    /// has, and silence is correct. The test exists for the day that changes:
-    /// graceful closure is a real gap, and the natural place to "fix" it is
-    /// the `remove_for_tx` call in teardown, which is precisely the wrong
-    /// place. This goes red if someone puts it there.
-    ///
-    /// THE PREMISE IS ESTABLISHED FIRST, and without that the test is empty.
-    /// It waits for the acknowledgement, so the subscription is known to have
-    /// been accepted and its id known to be held open, BEFORE closing the
-    /// transport. An absence asserted over a subscription that never existed
-    /// would pass against a server with the whole mechanism broken.
-    #[tokio::test]
-    async fn a_transport_drop_closes_a_subscription_without_a_response() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-
-        // Establish the premise: the listen was ACCEPTED.
-        let mut saw_ack = false;
-        while !saw_ack {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("no acknowledgement — the subscription was never accepted")
-                .expect("session writer channel closed");
-            if let WriterMessage::Notification(n) = msg
-                && n.method == "notifications/subscriptions/acknowledged"
-            {
-                saw_ack = true;
-            }
-        }
-        assert_eq!(server.subscriptions.len(), 1, "the listen must be live");
-
-        // The drop: the client goes away, so `recv()` yields `None` and the
-        // reader loop falls through to teardown.
-        drop(client_tx);
-
-        // Drain whatever teardown writes. Bounded by a timeout rather than by
-        // channel close: the writer task outlives `drop(tx)` here (the
-        // `mcp_logger` sender is still alive), so waiting for `None` would
-        // hang instead of failing.
-        let mut written = Vec::new();
-        while let Ok(Some(msg)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), server_rx.recv()).await
-        {
-            written.push(msg);
-        }
-
-        for msg in &written {
-            if let WriterMessage::Response(r) = msg {
-                assert!(
-                    r.id != Some(json!(1)) && r.id != Some(json!("1")),
-                    "a completion result was written for a subscription the CLIENT \
-                     dropped; the spec reserves that response for a server-initiated \
-                     close, and a client that reconnects on an unclean close would be \
-                     told this one was clean"
-                );
-            }
-        }
-
-        serve.abort();
-    }
-
     /// MCP 2026-07-28: a server MUST NOT deliver a notification type that
     /// no live subscription requested. Before this, `spawn_config_watcher`
     /// fanned `tools/list_changed` + `resources/list_changed` out to every
@@ -11598,38 +10417,6 @@ rbac:
         assert!(!active.cancel("req-4"));
     }
 
-    /// FIND-038: a cancel notification arriving on session B must NOT
-    /// touch session A's in-flight requests, even if it carries A's id.
-    #[test]
-    fn test_cancel_does_not_cross_sessions() {
-        let session_a = ActiveRequests::new();
-        let session_b = ActiveRequests::new();
-
-        // Session A registers an in-flight request id "42".
-        let token_a = session_a.register("42".to_string());
-
-        // Session B receives notifications/cancelled { requestId: "42" }.
-        // The handler runs against B's local map only.
-        McpServer::handle_cancellation_notification(
-            &session_b,
-            Some(&json!({ "requestId": "42", "reason": "cross-session attack" })),
-        );
-
-        assert!(
-            !token_a.is_cancelled(),
-            "session B must not be able to cancel session A's request"
-        );
-        assert!(
-            session_a.contains("42"),
-            "session A's map must still contain its request"
-        );
-        assert_eq!(
-            session_b.len(),
-            0,
-            "session B's map remains empty (no matching id locally)"
-        );
-    }
-
     /// End-to-end: verifies that `handle_request_with_cancel` propagates
     /// the token into the `ToolContext` so that `tools/call` sees a
     /// cancellable context. Uses the public `handle_tools_call` path with
@@ -11675,53 +10462,6 @@ rbac:
         };
         let response = server.handle_request(request).await;
         assert!(response.error.is_none());
-    }
-
-    // ============== notifications/cancelled handler ==============
-
-    #[test]
-    fn test_handle_cancellation_notification_fires_token_for_known_id() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-42".to_string());
-        assert!(!token.is_cancelled());
-
-        let params = json!({ "requestId": "req-42", "reason": "user abort" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-
-        assert!(token.is_cancelled(), "token must fire after notification");
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_ignores_unknown_id() {
-        let active = ActiveRequests::new();
-        // No panic, no observable side effect.
-        let params = json!({ "requestId": "never-registered" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_ignores_missing_request_id() {
-        let active = ActiveRequests::new();
-        // Malformed notification (no requestId) must be silently ignored
-        // per MCP spec.
-        let params = json!({ "reason": "nothing specific" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_accepts_numeric_request_id() {
-        // JSON-RPC allows numeric IDs; the normalization to String must
-        // match what register stores for the raw ::Number case.
-        let active = ActiveRequests::new();
-        // The spawn path in run() uses `other.to_string()` for non-string
-        // ids, which yields "7" for Value::Number(7). Test that the
-        // notification handler applies the same normalization.
-        let token = active.register("7".to_string());
-
-        let params = json!({ "requestId": 7 });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-
-        assert!(token.is_cancelled());
     }
 
     #[test]
@@ -12758,145 +11498,5 @@ rbac:
 
         assert!(response.result.is_none());
         assert_eq!(response.error.expect("must error").code, -32601);
-    }
-
-    /// THE TEARDOWN ORDER, which the migration notes carried as "covered by
-    /// no test".
-    ///
-    /// `serve_session` sweeps the subscription registry BEFORE dropping its
-    /// own sender clones. That order is load-bearing, not tidiness: a live
-    /// subscription holds its own `Sender` clone of the writer channel, so if
-    /// the sweep ran after the wait — or not at all — `rx.recv()` would never
-    /// yield `None`, the natural drain would never complete, and teardown
-    /// would fall through to the cancellation backstop.
-    ///
-    /// The in-memory harness is what makes this measurable at all.
-    /// `ChannelWriter::send` returns `Ok(())` unconditionally, so the writer's
-    /// other exit — a failed send — is unreachable here. That is usually a
-    /// weakness of in-process tests; here it is the point, because it leaves
-    /// `recv() -> None` as the ONLY way out and so puts the whole weight of
-    /// the test on the sweep.
-    ///
-    /// Measured on TIME because the order has no other observable: both the
-    /// fast path and the backstop end with the session returning, and only
-    /// the latency separates them. 500 ms sits far below the 2 s drain budget,
-    /// so a slow machine cannot drift into the backstop and still pass.
-    #[tokio::test]
-    async fn test_serve_session_sweeps_subscriptions_before_awaiting_the_writer() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-
-        // The acknowledgement is the sequencing device AND the premise: it
-        // proves the registry is actually holding a sender clone at the
-        // moment EOF arrives. Without it the test could pass because nothing
-        // was ever registered.
-        let ack = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-            .await
-            .expect("no acknowledgement within 3s — the subscription never registered")
-            .expect("session writer channel closed");
-        match ack {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => {
-                panic!("expected the listen acknowledgement, not a response or batch")
-            }
-        }
-
-        // EOF: the reader's senders are gone, so the loop ends.
-        drop(client_tx);
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
-            .await
-            .expect("serve_session must return after EOF")
-            .expect("serve_session panicked");
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "teardown took {elapsed:?}: the subscription's sender clone outlived \\
-             the drain, so the registry sweep did not run before the wait"
-        );
-    }
-
-    /// G-15: a stdio session whose reader hits EOF must return promptly.
-    /// `Sender` clones of the writer channel are live at teardown — the
-    /// local `tx` and `session_ctx.notification_tx` — so
-    /// `writer_handle.await` blocks forever unless both are dropped first.
-    /// 500 ms is well under the 2 s belt-and-braces timeout, so a version
-    /// that only has the timeout still fails.
-    ///
-    /// The audit counted a third clone, owned by `FanoutGuard`. The fanout
-    /// was deleted in 3.0.0 and `SubscriptionRegistry` took its place, so
-    /// this test lost its closing assertion that the registry held no
-    /// leaked sender. That gap is DECLARED rather than papered over: this
-    /// session never sends `subscriptions/listen`, so asserting the
-    /// subscription registry is empty afterwards would be satisfied by a
-    /// server that never registers anything and by one that never cleans
-    /// up — it would read as coverage while proving nothing. A real
-    /// subscription-leak test needs a session that actually subscribes,
-    /// and belongs with the `serve_session` teardown work.
-    #[tokio::test]
-    async fn test_serve_session_returns_promptly_on_eof() {
-        use crate::mcp::transport::{Session, SessionReader, SessionWriter};
-
-        struct EofReader;
-
-        #[async_trait::async_trait]
-        impl SessionReader for EofReader {
-            async fn recv(
-                &mut self,
-            ) -> Option<
-                std::result::Result<
-                    crate::mcp::protocol::JsonRpcMessage,
-                    crate::mcp::protocol::JsonRpcError,
-                >,
-            > {
-                None
-            }
-        }
-
-        struct NullWriter;
-
-        #[async_trait::async_trait]
-        impl SessionWriter for NullWriter {
-            async fn send(&mut self, _msg: WriterMessage) -> crate::error::Result<()> {
-                Ok(())
-            }
-        }
-
-        let server = Arc::new(create_test_server());
-        let session = Session {
-            reader: Box::new(EofReader),
-            writer: Box::new(NullWriter),
-        };
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        )
-        .await
-        .expect("serve_session must return on EOF, not hang");
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "serve_session took {elapsed:?} to return after EOF"
-        );
     }
 }

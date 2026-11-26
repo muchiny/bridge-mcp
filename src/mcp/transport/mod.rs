@@ -13,13 +13,11 @@
 //!   `accept()` returns a fresh session corresponding to one client
 //!   connection on the Unix socket.
 //!
-//! Each [`Session`] exposes a `reader` (incoming JSON-RPC messages) and a
-//! `writer` (outgoing responses + server-initiated notifications). The
-//! session reader/writer are split so the writer can be moved into a
-//! dedicated background task while the main loop drives the reader — this
-//! lets us use a per-session `mpsc::Sender<WriterMessage>` for
-//! server-to-client notifications (elicitation, sampling, logging) that
-//! are scoped to the originating connection.
+//! Each [`Session`] is the two byte streams of one client connection. The
+//! transport opens the connection and decides who may open one; it reads and
+//! writes no message. Framing (one JSON-RPC message per line), parsing and
+//! dispatch are the official SDK's, behind
+//! [`crate::mcp::server::BridgeHandler::serve_stream`].
 //!
 //! See [`crate::mcp::server::McpServer::serve`] for the generic accept
 //! loop that consumes any `Transport` implementation.
@@ -34,8 +32,7 @@ pub mod http;
 pub mod oauth;
 
 use async_trait::async_trait;
-
-use super::protocol::{JsonRpcError, JsonRpcMessage, WriterMessage};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Resolve once the process is asked to stop: on `SIGINT` **or** `SIGTERM`.
 ///
@@ -157,58 +154,13 @@ pub trait Transport: Send + Sync + 'static {
     }
 }
 
-/// A single client session, split into reader and writer halves so they
-/// can be driven independently.
+/// One client connection: the bytes it sends and the bytes it is sent.
 ///
-/// The reader is consumed by the main accept loop's read task; the
-/// writer is consumed by a per-session background task that drains the
-/// notification channel and writes bytes to the underlying I/O sink.
+/// The two halves are handed to the SDK, which reads one JSON-RPC message
+/// per line from `reader` and writes one per line to `writer`.
 pub struct Session {
-    /// Reads incoming JSON-RPC messages from the client.
-    pub reader: Box<dyn SessionReader>,
-    /// Writes outgoing JSON-RPC messages to the client.
-    pub writer: Box<dyn SessionWriter>,
-}
-
-/// Reads newline-delimited JSON-RPC messages from a client.
-///
-/// Implementations handle EOF detection, parse errors, and line framing.
-#[async_trait]
-pub trait SessionReader: Send {
-    /// Read the next incoming message.
-    ///
-    /// - `None` — EOF (client disconnected, stdin closed, socket shut).
-    /// - `Some(Ok(msg))` — one parsed JSON-RPC message.
-    /// - `Some(Err(e))` — the line could not be accepted, carrying the
-    ///   JSON-RPC error to answer with. The serve loop writes it back and
-    ///   keeps reading, so one bad line does not kill the session.
-    ///
-    /// The error is a `JsonRpcError` rather than a `String` because the two
-    /// rejections are different and the caller must not conflate them:
-    /// `-32700` for malformed JSON, `-32600` for a JSON array, which is
-    /// well-formed JSON that this protocol has no shape for.
-    async fn recv(&mut self) -> Option<std::result::Result<JsonRpcMessage, JsonRpcError>>;
-}
-
-/// Writes outgoing JSON-RPC messages to a client.
-///
-/// Implementations are responsible for serialization and line framing.
-/// A session writer is moved into its own background task — the
-/// per-session `mpsc::Sender<WriterMessage>` is the only handle to it
-/// after that.
-#[async_trait]
-pub trait SessionWriter: Send {
-    /// Write one outgoing message to the client.
-    ///
-    /// Returns an error only on fatal I/O failure. The caller will drop
-    /// the writer and log the error.
-    async fn send(&mut self, msg: WriterMessage) -> crate::error::Result<()>;
-}
-
-#[cfg(test)]
-mod tests {
-    // Note: integration tests for concrete transports live in their own
-    // modules (`stdio::tests`, `unix_socket::tests`) and exercise the
-    // full accept → Session → read/write roundtrip. This module keeps
-    // only the trait definitions.
+    /// Bytes from the client.
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+    /// Bytes to the client.
+    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
