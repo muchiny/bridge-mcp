@@ -2103,9 +2103,9 @@ impl McpServer {
         //
         // The server has no path of its OWN today: `serve()` ends its accept
         // loop and then blocks draining live sessions, so a session only ever
-        // ends because its client ended it, and the HTTP side's
-        // `SubscriptionStreamGuard` fires when the response body is dropped,
-        // which is the same event. The SHOULD has no site to apply to. When
+        // ends because its client ended it, and on the HTTP side the SDK
+        // ends `listen` when the response body is dropped, which is the same
+        // event. The SHOULD has no site to apply to. When
         // one is added — a shutdown signal that closes live sessions — that is
         // where the completion result belongs, and `remove_for_tx` will need
         // to return the ids it removed rather than a count.
@@ -2179,23 +2179,6 @@ impl McpServer {
     #[cfg(all(test, feature = "http"))]
     pub(crate) fn live_subscription_count(&self) -> usize {
         self.subscriptions.len()
-    }
-
-    /// Drop every subscription registered against `tx`.
-    ///
-    /// `serve_session` reaches the registry directly, because it owns the
-    /// session and the teardown. The HTTP transport does not: an accepted
-    /// `subscriptions/listen` there lives for exactly as long as its SSE
-    /// response body, so the cleanup belongs to a guard owned by the STREAM.
-    /// This is the seam that lets the guard do it without exposing the
-    /// registry itself.
-    ///
-    /// Gated on the feature that owns the only caller: `serve_session` reaches
-    /// `remove_for_tx` directly, so without the HTTP transport compiled in this
-    /// method has no callers at all and `dead_code` fires on a default build.
-    #[cfg(feature = "http")]
-    pub(crate) fn remove_subscriptions_for_tx(&self, tx: &mpsc::Sender<WriterMessage>) -> usize {
-        self.subscriptions.remove_for_tx(tx)
     }
 
     /// Whether a finished request's response should be written back.
@@ -2871,14 +2854,14 @@ impl McpServer {
     /// HTTP: the request is missing the required headers and is rejected per
     /// server validation with `400 Bad Request`."*
     ///
-    /// Over HTTP that leaves two cases. A Legacy `initialize` POST carries no
-    /// `Mcp-Method`, and `check_modern_headers` in `transport::http` refuses it
-    /// before dispatch with `400` and `-32020 HeaderMismatch`: it never reaches
-    /// this arm. A POST that DOES carry the modern headers reaches it, and for
-    /// that one Streamable HTTP leaves no choice: *"If the server does not
-    /// implement the requested RPC method, it **MUST** respond with `404 Not
-    /// Found` and a JSON-RPC error with code `-32601` (`Method not found`)."*
-    /// `handle_post` turns the `-32601` into the `404`.
+    /// Over HTTP the status is `404`, whatever headers the POST carries:
+    /// *"If the server does not implement the requested RPC method, it
+    /// **MUST** respond with `404 Not Found` and a JSON-RPC error with code
+    /// `-32601` (`Method not found`)."* `refuse_initialize` in
+    /// `transport::http` answers it with this function, in front of the SDK.
+    /// Until the SDK served that transport, a Legacy `initialize` POST, which
+    /// carries no `Mcp-Method`, was refused by header validation first (`400`,
+    /// `-32020`), the row of the matrix quoted above.
     ///
     /// In 8.0.0 and earlier this arm answered `-32022`, on the reasoning that stdio
     /// leaves the code free and that code is more informative. Over HTTP it
@@ -2893,7 +2876,7 @@ impl McpServer {
     /// through `InitializeParams`, so a payload that fails deserialization —
     /// missing `clientInfo`, missing `capabilities` — still echoes back what
     /// the client asked for. Nothing here mutates server or session state.
-    fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
+    pub(crate) fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)

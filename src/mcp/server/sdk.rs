@@ -67,11 +67,29 @@ const NOTIFICATION_BUFFER: usize = 100;
 /// resource. Pinned against the registry's own constructor by a test.
 const RESOURCE_UPDATED_METHOD: &str = "notifications/resources/updated";
 
+/// What a request may do besides being answered. A property of the transport,
+/// fixed when its handler is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exchange {
+    /// The request's `_meta` is honoured in full. Its notifications (progress,
+    /// the logs it asked for, the status of a task it started) go back to its
+    /// caller, and a tool may ask the client for input and be called again
+    /// with the answer: the confirmation of a destructive tool, roots,
+    /// sampling.
+    Full,
+    /// The request gets its answer and nothing else. A tool sees no client
+    /// capability: a destructive tool is refused while
+    /// `security.require_elicitation_on_destructive` is on, a call is never
+    /// turned into a task, and no notification is sent.
+    AnswerOnly,
+}
+
 /// The server, as the SDK sees it: one value per connection (stdio, daemon
 /// socket) or per request (stateless Streamable HTTP).
 #[derive(Clone)]
 pub struct BridgeHandler {
     server: Arc<McpServer>,
+    exchange: Exchange,
     /// Output limit set at run time by a tool (`ssh_config_set`), for the
     /// connection this handler serves. The protocol is stateless; this is a
     /// setting of the connection, not something read back from a request.
@@ -79,12 +97,37 @@ pub struct BridgeHandler {
 }
 
 impl BridgeHandler {
-    /// Bind `server` to one connection.
+    /// Bind `server` to one connection whose client is a program the
+    /// operator started on this machine (stdio, the daemon socket): a request
+    /// may notify its caller, and a tool may ask that client for input.
     #[must_use]
     pub fn new(server: Arc<McpServer>) -> Self {
         Self {
             server,
+            exchange: Exchange::Full,
             runtime_max_output: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Bind `server` to a transport whose requests get their answer and
+    /// nothing else: Streamable HTTP.
+    ///
+    /// This is what the HTTP transport has done in every release, where a
+    /// tool was given no session at all. The consequence that matters is a
+    /// security one: over HTTP a destructive tool cannot be confirmed, so it
+    /// is refused outright while `security.require_elicitation_on_destructive`
+    /// is on. The SDK's transport could carry the confirmation round trip,
+    /// and progress, and tasks. Who may confirm a destructive tool from the
+    /// network is a decision about the security policy, not about the
+    /// transport, and serving this transport from the SDK does not take it:
+    /// the signed state a confirmation rests on is not bound to the caller's
+    /// identity (`request_principal`), which a single local client does not
+    /// need and several HTTP callers would.
+    #[must_use]
+    pub fn answer_only(server: Arc<McpServer>) -> Self {
+        Self {
+            exchange: Exchange::AnswerOnly,
+            ..Self::new(server)
         }
     }
 
@@ -335,10 +378,10 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "server/discover");
         async {
             let _permit = self.permit().await?;
-            let session = self.quiet_session(&context);
+            let session = (self.exchange == Exchange::Full).then(|| self.quiet_session(&context));
             let response = self
                 .server
-                .handle_discover(request_id(&context), Some(&session))
+                .handle_discover(request_id(&context), session.as_ref())
                 .await;
             into_result(response)
         }
@@ -376,6 +419,22 @@ impl ServerHandler for BridgeHandler {
         async {
             let _permit = self.permit().await?;
             let params = params_of(&request, &context)?;
+            if self.exchange == Exchange::AnswerOnly {
+                // No session: the tool is given no client capability and no
+                // way to notify. The token still ends the call when its
+                // caller goes away, which over Streamable HTTP is how a
+                // request is cancelled.
+                let response = self
+                    .server
+                    .handle_tools_call(
+                        request_id(&context),
+                        Some(params),
+                        Some(context.ct.clone()),
+                        None,
+                    )
+                    .await;
+                return into_call_tool_response(response);
+            }
             let (notification_tx, mut notifications) = mpsc::channel(NOTIFICATION_BUFFER);
             let session = self.session(&context, notification_tx);
 
@@ -665,8 +724,11 @@ mod tests {
 
     impl Wire {
         fn open(server: Arc<McpServer>) -> Self {
+            Self::serve(BridgeHandler::new(server))
+        }
+
+        fn serve(handler: BridgeHandler) -> Self {
             let (client_io, server_io) = tokio::io::duplex(1 << 20);
-            let handler = BridgeHandler::new(server);
             tokio::spawn(async move {
                 if let Ok(running) = handler.serve(server_io).await {
                     let _ = running.waiting().await;
@@ -1076,6 +1138,69 @@ mod tests {
                 Some(f64::from(step))
             );
         }
+    }
+
+    /// A `tools/call` for a destructive tool, from a client that says it can
+    /// show a confirmation.
+    fn destructive_call_from_a_confirming_client() -> Value {
+        json!({
+            "name": "ssh_exec",
+            "arguments": { "host": "no-such-host", "command": "id" },
+            "_meta": {
+                keys::PROTOCOL_VERSION: "2026-07-28",
+                keys::CLIENT_CAPABILITIES: { "elicitation": {} },
+            },
+        })
+    }
+
+    /// The security property of [`BridgeHandler::answer_only`], next to its
+    /// control: the same request, from the same client, is asked to confirm
+    /// on a full exchange and refused on an answer-only one. Without the
+    /// control, a refusal could be this fixture's doing.
+    #[tokio::test]
+    async fn a_destructive_tool_is_confirmed_on_a_full_exchange_and_refused_on_an_answer_only_one()
+    {
+        let mut wire = Wire::open(shared_server());
+        let reply = wire
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        assert_eq!(
+            reply["result"]["resultType"],
+            json!("input_required"),
+            "a full exchange asks the client to confirm: {reply}"
+        );
+
+        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server()));
+        let reply = wire
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert_ne!(reply["result"]["resultType"], json!("input_required"));
+        assert!(
+            reply["result"].get("inputRequests").is_none(),
+            "nothing may be asked of the client: {reply}"
+        );
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("cannot be confirmed"), "{reply}");
+    }
+
+    /// An answer-only exchange sends nothing but the answer, to a request
+    /// that asks for progress and for logs as well.
+    #[tokio::test]
+    async fn an_answer_only_exchange_sends_no_notification() {
+        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server()));
+        let mut params = with_envelope(json!({
+            "name": "ssh_docker_ps",
+            "arguments": { "host": "no-such-host" },
+        }));
+        params["_meta"]["progressToken"] = json!("p-1");
+        params["_meta"][keys::LOG_LEVEL] = json!("debug");
+        let (notifications, reply) = wire.exchange("tools/call", params).await;
+
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert!(notifications.is_empty(), "{notifications:?}");
     }
 
     #[tokio::test]

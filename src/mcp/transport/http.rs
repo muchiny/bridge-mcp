@@ -1,8 +1,18 @@
 //! Streamable HTTP Transport (MCP 2026-07-28)
 //!
-//! `POST /mcp` is the whole transport. A request answers with
-//! `application/json`, except `subscriptions/listen`, which answers with a
-//! long-lived `text/event-stream` on its own response body.
+//! `POST /mcp` is the whole transport, and the official SDK (`rmcp`) serves
+//! it: body and header validation, the per-request `_meta` envelope, the
+//! status of each error, and the form of the answer. A request is answered
+//! with `application/json`; `subscriptions/listen` is answered with a
+//! `text/event-stream` that stays open.
+//!
+//! A REQUEST GETS ITS ANSWER AND NOTHING ELSE (`BridgeHandler::answer_only`):
+//! no progress, no log notification, no task, and no round trip that asks
+//! the client for input. So a destructive tool, which needs a confirmation,
+//! is refused outright over HTTP while
+//! `security.require_elicitation_on_destructive` is on. This is what the
+//! transport did before the SDK served it; the SDK could carry more, and
+//! what to allow from the network is a decision of its own.
 //!
 //! THERE IS NO SESSION. 2026-07-28 made MCP stateless: every request carries
 //! its protocol version, client identity and client capabilities in `_meta`,
@@ -10,25 +20,30 @@
 //! nothing for an `Mcp-Session-Id` to key, and `GET`/`DELETE` on `/mcp`
 //! answer `405`.
 //!
-//! What the GET endpoint used to do — carry server-to-client notifications —
-//! is now `subscriptions/listen`'s job, per the changelog: *"Replace the HTTP
-//! GET endpoint and `resources/subscribe`/`resources/unsubscribe` with
-//! `subscriptions/listen`."*
+//! What this module keeps, in front of the SDK or beside it:
+//!
+//! - `origin_guard`, the one `Origin`/`Host` policy, on every route (the
+//!   SDK's own check would cover `/mcp` only);
+//! - OAuth, when enabled, on `/mcp`;
+//! - the refusal of `initialize` as a method this server does not have
+//!   (`refuse_initialize`);
+//! - the discovery and health routes, which are not MCP.
 
-use std::convert::Infallible;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::get;
 use axum::{Json, Router};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
@@ -44,12 +59,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 use super::oauth::{OAuthConfig, OAuthMetadata, OAuthValidator, ProtectedResourceMetadata};
 
-use crate::mcp::protocol::{
-    JsonRpcError, JsonRpcResponse, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, WriterMessage,
-};
-use crate::mcp::request_meta::missing_required_envelope_field;
-use crate::mcp::server::McpServer;
-use crate::mcp::session_context::SessionContext;
+use crate::mcp::protocol::PROTOCOL_VERSION;
+use crate::mcp::server::{BridgeHandler, McpServer};
 
 /// Default allowlist of origins — localhost variants only.
 ///
@@ -282,23 +293,6 @@ async fn origin_guard(
     next.run(request).await
 }
 
-/// A JSON-RPC error body carried by HTTP `400`.
-///
-/// Modelled on [`forbidden`], which was the only place in this file pairing a
-/// JSON-RPC error with a non-200 status. The body is built through
-/// `JsonRpcResponse::error` rather than a hand-written literal so it is
-/// byte-identical to what the stdio transport returns for the same refusal —
-/// two hand-written shapes would drift, and only one transport's tests would
-/// notice.
-///
-/// Contrast `validate_protocol_version`'s 400, which answers a bare string a
-/// JSON-RPC client cannot parse. That is inherited and is Task 66's to
-/// reconcile.
-fn bad_request(id: Option<Value>, error: JsonRpcError) -> Response {
-    let resp = JsonRpcResponse::error(id, error);
-    (StatusCode::BAD_REQUEST, Json(resp)).into_response()
-}
-
 fn forbidden(message: &str) -> Response {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -317,7 +311,7 @@ fn forbidden(message: &str) -> Response {
 /// misconfiguration loudly instead of silently rejecting tokens with
 /// "Unknown JWT signing key" (FIND-006).
 pub fn build_router(server: Arc<McpServer>, config: HttpTransportConfig) -> Router {
-    build_router_inner(server, config, None)
+    build_router_inner(server, config, None, CancellationToken::new())
 }
 
 /// Build the axum Router with a pre-built [`OAuthValidator`] installed
@@ -328,7 +322,7 @@ pub fn build_router_with_validator(
     config: HttpTransportConfig,
     validator: &Arc<OAuthValidator>,
 ) -> Router {
-    build_router_inner(server, config, Some(validator))
+    build_router_inner(server, config, Some(validator), CancellationToken::new())
 }
 
 /// RETIRES `build_router_with_store`, whose whole reason for existing was a
@@ -343,6 +337,7 @@ fn build_router_inner(
     server: Arc<McpServer>,
     config: HttpTransportConfig,
     validator: Option<&Arc<OAuthValidator>>,
+    shutdown: CancellationToken,
 ) -> Router {
     // The 401 challenge has to name an absolute URL, and only this function
     // knows the address this process is bound to. Runtime-populated rather
@@ -356,16 +351,22 @@ fn build_router_inner(
     }
     let oauth_config = Arc::new(oauth_runtime);
 
+    let mcp = mcp_service(Arc::clone(&server), &config, shutdown);
     let state = Arc::new(HttpTransportState {
         config,
         server,
         oauth: Arc::clone(&oauth_config),
     });
 
+    // Layers added later run earlier: OAuth, when enabled below, is in front
+    // of both of these.
     let mut router = Router::new()
-        .route("/mcp", post(handle_post))
-        .route("/mcp", get(mcp_method_not_allowed))
-        .route("/mcp", delete(mcp_method_not_allowed));
+        .route_service("/mcp", mcp)
+        .layer(axum::middleware::from_fn(unbuffered_streams))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            refuse_initialize,
+        ));
 
     // Add OAuth middleware if enabled
     if oauth_config.enabled {
@@ -563,10 +564,14 @@ where
             None
         };
 
-        let router = if let Some(v) = validator.as_ref() {
-            build_router_with_validator(server, config, v)
-        } else {
-            build_router(server, config)
+        // Graceful shutdown waits for open connections, and a
+        // `subscriptions/listen` stream never ends by itself: the same
+        // signal that stops the accept loop ends the streams.
+        let streams = CancellationToken::new();
+        let router = build_router_inner(server, config, validator.as_ref(), streams.clone());
+        let shutdown = async move {
+            shutdown.await;
+            streams.cancel();
         };
 
         info!(bind = %bind, "Starting MCP HTTP transport");
@@ -652,534 +657,115 @@ fn refuse_unsafe_bind(config: &HttpTransportConfig) -> crate::error::Result<()> 
     Ok(())
 }
 
-/// Methods that must also carry `Mcp-Name`, and where its value comes from.
+/// The MCP endpoint, served by the SDK.
 ///
-/// The spec's table is exact: `Mcp-Name` mirrors `params.name` or
-/// `params.uri`, and is required for these three methods only. Anything else
-/// carrying an `Mcp-Name` is not an error — the table says which methods
-/// REQUIRE it, not which may send it.
-const MCP_NAME_METHODS: &[(&str, &str)] = &[
-    ("tools/call", "name"),
-    ("resources/read", "uri"),
-    ("prompts/get", "name"),
-];
-
-/// Wrapper marking a header value as Base64 rather than literal.
-///
-/// *"The prefix `=?base64?` and suffix `?=` indicate that the value is
-/// Base64-encoded. These markers are case-sensitive and **MUST** appear exactly
-/// as shown (lowercase)."*
-const B64_SENTINEL_PREFIX: &str = "=?base64?";
-const B64_SENTINEL_SUFFIX: &str = "?=";
-
-/// Decode a header value that may carry the Base64 sentinel.
-///
-/// Required, not decorative: *"servers **MUST** decode an encoded `Mcp-Name` or
-/// `Mcp-Param-{Name}` value before comparing it to the corresponding request
-/// body value during Server Validation."*
-///
-/// Without it every conforming request whose name or URI is not plain-ASCII-safe
-/// is rejected `-32020` for a mismatch that does not exist. That is not a corner
-/// case here: `Mcp-Name` mirrors `params.uri` on `resources/read`, and this
-/// server serves `file://` and `log://` URIs off remote hosts, where a
-/// non-ASCII path is ordinary. A client is REQUIRED to encode in that case —
-/// *"clients **MUST** use Base64 encoding of the UTF-8 representation"* — so
-/// the better a client conformed, the more reliably it was refused.
-///
-/// STANDARD alphabet with padding, not URL-safe: the spec's own examples
-/// contain `/` (`PT9iYXNlNjQ/bGl0ZXJhbD89`) and `=` padding
-/// (`SGVsbG8sIOS4lueVjA==`).
-///
-/// A value that does not carry the wrapper is returned untouched. Clients
-/// resolve the ambiguity from the other side — *"clients **MUST** also
-/// Base64-encode any plain-ASCII value that matches the sentinel pattern"* — so
-/// an unwrapped value is always literal.
-fn decode_header_sentinel(value: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
-    use base64::Engine as _;
-
-    let Some(encoded) = value
-        .strip_prefix(B64_SENTINEL_PREFIX)
-        .and_then(|rest| rest.strip_suffix(B64_SENTINEL_SUFFIX))
-    else {
-        return Ok(std::borrow::Cow::Borrowed(value));
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| "not valid Base64")?;
-    String::from_utf8(bytes)
-        .map(std::borrow::Cow::Owned)
-        .map_err(|_| "not valid UTF-8")
-}
-
-/// Server Validation for MCP 2026-07-28 Streamable HTTP.
-///
-/// The spec makes three request headers REQUIRED on a POST — *"Every POST
-/// request to the MCP endpoint **MUST** include an `MCP-Protocol-Version`
-/// header"*, and for the other two, *"These headers are **REQUIRED** for
-/// compliance"*:
-///
-/// | Header | Source field | Required for |
-/// |---|---|---|
-/// | `MCP-Protocol-Version` | — | every POST |
-/// | `Mcp-Method` | `method` | all requests |
-/// | `Mcp-Name` | `params.name` or `params.uri` | `tools/call`, `resources/read`, `prompts/get` |
-///
-/// and pins the refusal: *"When rejecting a request due to header validation
-/// failure, servers **MUST** return HTTP status `400 Bad Request` and
-/// **MUST** include a JSON-RPC error response"* carrying `-32020`.
-///
-/// BOTH failure kinds are covered, and reading only the first sentence of the
-/// spec's section would miss one. Its opening line covers mismatch only —
-/// *"reject requests where the values specified in the headers do not match
-/// the corresponding values in the request body"* — and it is the
-/// failure-conditions list that adds *"A required standard header
-/// (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`) is missing"*. Absence is
-/// the entire Legacy-`initialize` case, so missing that clause would leave
-/// the case this function exists for unhandled.
-///
-/// WHAT REPLACED WHAT: this supersedes a `validate_protocol_version` that
-/// ACCEPTED an absent header, assuming `2025-03-26` for backwards
-/// compatibility, and answered failures with a bare string body no JSON-RPC
-/// client could parse. Both behaviours were correct for 2025-11-25 and are
-/// non-conformant for 2026-07-28 — the assumption in particular let a Legacy
-/// client through the door it is now refused at.
-///
-/// `Accept` IS NOT CHECKED, AND THAT IS CORRECT — recorded because the
-/// omission looks like one. Sending Messages does say *"The client MUST
-/// include an `Accept` header listing both `application/json` and
-/// `text/event-stream`"*, and reading only that line makes a missing `Accept`
-/// look like a request this server should refuse. It is a CLIENT MUST with no
-/// server-side counterpart: Server Validation enumerates exactly three
-/// conditions — a required standard header (`MCP-Protocol-Version`,
-/// `Mcp-Method`, `Mcp-Name`) missing, a header value not matching the body, a
-/// header value containing invalid characters — and `Accept` is in none of
-/// them, nor in the "required standard header" list that clause names.
-/// Rejecting on it would invent a `-32020` the closed-world rule for
-/// `-32020..-32099` does not allow this server to mint.
-///
-/// ORDERING: header validation runs BEFORE version-support checking. The two
-/// MUSTs can fire on the same request — a Legacy client at 2025-06-18 or
-/// later DOES send `MCP-Protocol-Version`, so its `initialize` POST is both
-/// missing `Mcp-Method` and naming an unsupported version — and the spec
-/// states no precedence between them. The Compatibility Matrix resolves this
-/// exact row in favour of server validation: *"HTTP: the request is missing
-/// the required headers and is rejected per server validation with `400 Bad
-/// Request`"*.
-fn check_modern_headers(headers: &HeaderMap, body: &Value) -> Result<(), JsonRpcError> {
-    let header = |name: &str| -> Option<&str> { headers.get(name).and_then(|v| v.to_str().ok()) };
-
-    let Some(version) = header("mcp-protocol-version") else {
-        return Err(JsonRpcError::header_mismatch(
-            "missing required header `MCP-Protocol-Version`",
-        ));
-    };
-
-    // An array body is refused before this function is reached — 2026-07-28
-    // has no JSON-RPC batching and the POST body MUST be a single request or
-    // notification. The guard stays so the function is TOTAL: it is called
-    // directly by unit tests, and a header check that panicked or silently
-    // passed on a shape its caller happens to filter would be a trap for the
-    // next caller.
-    if !body.is_array() {
-        let Some(method) = header("mcp-method") else {
-            return Err(JsonRpcError::header_mismatch(
-                "missing required header `Mcp-Method`",
-            ));
-        };
-        let body_method = body
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if method != body_method {
-            return Err(JsonRpcError::header_mismatch(format!(
-                "`Mcp-Method: {method}` does not match the body's method `{body_method}`"
-            )));
-        }
-
-        if let Some((_, field)) = MCP_NAME_METHODS.iter().find(|(m, _)| *m == body_method) {
-            let Some(name) = header("mcp-name") else {
-                return Err(JsonRpcError::header_mismatch(format!(
-                    "missing required header `Mcp-Name` for `{body_method}`"
-                )));
-            };
-            let body_name = body
-                .get("params")
-                .and_then(|p| p.get(field))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            // Decoded BEFORE comparison, because that is the order the spec
-            // states. Comparing the wrapper against the body value would
-            // refuse every correctly-encoded request.
-            let name = decode_header_sentinel(name).map_err(|why| {
-                JsonRpcError::header_mismatch(format!(
-                    "`Mcp-Name` carries the Base64 sentinel but its payload is {why}"
-                ))
-            })?;
-            if name != body_name {
-                return Err(JsonRpcError::header_mismatch(format!(
-                    "`Mcp-Name: {name}` does not match the body's `params.{field}` \
-                     `{body_name}`"
-                )));
-            }
-        }
-    }
-
-    // The header and the envelope are a header/body PAIR, so a disagreement
-    // between them is a mismatch under the same rule as `Mcp-Method`:
-    // *"reject requests where the values specified in the headers do not
-    // match the corresponding values in the request body"*. The spec's table
-    // names `method` and `params.name`/`params.uri` as source fields and does
-    // not list the revision, so this is the rule read on its own terms rather
-    // than a row quoted from the table — and it is checked before support,
-    // because "your two copies disagree" is a different and more actionable
-    // answer than "I do not speak the one I happened to read".
-    if let Some(declared) = body
-        .get("params")
-        .and_then(|params| params.get("_meta"))
-        .and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"))
-        .and_then(Value::as_str)
-        && declared != version
-    {
-        return Err(JsonRpcError::header_mismatch(format!(
-            "`MCP-Protocol-Version: {version}` does not match the body's \
-             `_meta` protocolVersion `{declared}`"
-        )));
-    }
-
-    // Version support is checked LAST, per the ordering note above. Over HTTP
-    // the spec pins this one too: *"If the server does not implement the
-    // requested protocol version ... it **MUST** respond with `400 Bad
-    // Request` and an `UnsupportedProtocolVersionError` listing its supported
-    // versions."*
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
-        return Err(JsonRpcError::unsupported_protocol_version(version));
-    }
-
-    Ok(())
-}
-
-/// `GET` and `DELETE` on `/mcp` — gone, and answered as gone.
-///
-/// `GET` used to serve the SSE notification stream and `DELETE` used to close
-/// a session. 2026-07-28 removed both: notifications moved onto
-/// `subscriptions/listen`'s own POST response, and there is no session to
-/// close.
-///
-/// `405` with an `Allow` header rather than `404`, because the path exists and
-/// the METHOD does not — a `404` would tell a client the endpoint is absent
-/// and send it looking for another one.
-async fn mcp_method_not_allowed() -> Response {
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        [(axum::http::header::ALLOW, "POST")],
-        Json(serde_json::json!({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32600,
-                "message": "MCP 2026-07-28 has no GET or DELETE on /mcp: \
-                            notifications arrive on the subscriptions/listen \
-                            POST response, and there is no session to close"
-            }
-        })),
-    )
-        .into_response()
-}
-
-/// POST /mcp — Handle JSON-RPC requests.
-#[allow(clippy::too_many_lines)]
-async fn handle_post(
-    State(state): State<Arc<HttpTransportState>>,
-    headers: HeaderMap,
-    // Raw text, not `Json<Value>`. Going through `serde_json::Value` first
-    // silently keeps the LAST of any duplicate member, so
-    // `{"method":"tools/list","method":"tools/call"}` reached this handler as
-    // a plain `tools/call` — while stdio and the daemon socket, which
-    // deserialise straight into `JsonRpcMessage`, refused the same bytes with
-    // "duplicate field `method`". That is the array divergence again in a new
-    // costume, and it is worse: anything reading the first member (a proxy, an
-    // audit log, a policy layer) disagreed with what the server executed. The
-    // body is now read as bytes and handed to the SAME `parse_incoming` the
-    // other two transports use, so the answer cannot depend on which door the
-    // client knocked at.
-    raw_body: String,
-) -> Response {
-    // `Json` used to enforce this; reading the body as text does not, so the
-    // check is explicit rather than lost.
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if !content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("application/json")
-    {
-        warn!(%content_type, "Rejecting a POST that is not application/json");
-        return bad_request(
-            None,
-            JsonRpcError::invalid_request(
-                "the body of an MCP POST must be sent as `Content-Type: application/json`",
-            ),
-        );
-    }
-
-    // Parsed once for inspection only — the array guard, the header check and
-    // the `id` echoed on failure. The message the server acts on comes from
-    // `parse_incoming` below, reading the same raw text.
-    let body: Value = match serde_json::from_str(&raw_body) {
-        Ok(value) => value,
-        Err(e) => {
-            return bad_request(
-                None,
-                JsonRpcError::parse_error(format!("Invalid JSON: {e}")),
-            );
-        }
-    };
-    // JSON-RPC batching was removed in 2025-06-18 and 2026-07-28 does not
-    // bring it back: `JSONRPCMessage` is `JSONRPCRequest | JSONRPCNotification
-    // | JSONRPCResponse`, three object types and no array form, and the word
-    // "batch" does not occur anywhere in the published schema. Streamable HTTP
-    // then says it outright: *"The body of the HTTP POST **MUST** be a single
-    // JSON-RPC _request_ or _notification_."*
-    //
-    // The CODE is our choice, and this says so rather than implying the spec
-    // settled it: the spec states the client-side MUST but enumerates no
-    // server-side rejection procedure for an array body. `-32600 Invalid
-    // Request` is the JSON-RPC answer for a body that is not a valid Request,
-    // and `400` follows the same reasoning as every other malformed-request
-    // refusal on this transport.
-    //
-    // SCOPE: this refusal was HTTP-only for one release, and the divergence
-    // it created is now closed. `serve_session`'s batch arm accepted arrays
-    // on stdio and the daemon socket, on the reasoning that the quoted MUST
-    // is written for the HTTP POST body. That reasoning held for the quote
-    // and not for the schema: `JSONRPCMessage` has no array form on ANY
-    // transport, so the answer must not depend on which door the client
-    // knocked at. `McpServer::parse_incoming` now refuses arrays with the
-    // same `-32600` for the other two.
-    if body.is_array() {
-        warn!("Rejecting a JSON array body: 2026-07-28 has no JSON-RPC batching");
-        return bad_request(
-            None,
-            JsonRpcError::invalid_request(
-                "the body of an MCP POST must be a single JSON-RPC request or \
-                 notification; JSON-RPC batching was removed in revision 2025-06-18",
-            ),
-        );
-    }
-
-    // Server Validation, before anything else touches the request. The body
-    // is needed to compare headers against it, so this cannot be a
-    // header-only middleware — but it IS still before dispatch, and before
-    // the body is deserialised into typed messages.
-    if let Err(e) = check_modern_headers(&headers, &body) {
-        warn!(code = e.code, reason = %e.message, "Header validation failed");
-        return bad_request(body.get("id").cloned(), e);
-    }
-
-    // Parse the request. The array case is already gone: the guard above
-    // returns before this point, so there is exactly one shape left to
-    // deserialise. Until 3.0.0 an `if body.is_array()` branch stood here
-    // building an `IncomingMessage::Batch` — dead code, unreachable behind
-    // that same guard, and the sort that reads as a supported feature to
-    // anyone scanning the file.
-    // The same parser stdio and the daemon socket use, over the same raw
-    // bytes — not `from_value` over a `Value` that has already dropped
-    // duplicate members. One parser, one verdict, whatever the transport.
-    let msg = match crate::mcp::server::McpServer::parse_incoming(&raw_body) {
-        Ok(msg) => msg,
-        Err(e) => {
-            let resp = JsonRpcResponse::error(None, e);
-            return Json(resp).into_response();
-        }
-    };
-
-    if msg.method.is_none() {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    // JSON-RPC 2.0 §4.1: a Notification is a Request with no `id`. Gate on
-    // that, not on the method name — the stdio transport's
-    // `McpServer::route_incoming_message` gates identically. Still dispatch
-    // through `handle_request`, even though `handle_request_with_cancel` has
-    // no arm for any `notifications/*` method today: it falls through to
-    // `method_not_found`, which is discarded below just like any real result
-    // would be.
-    let is_notification = msg.id.is_none();
-
-    // C3: the SAME predicate the dispatch chokepoint uses, answered here with
-    // a real HTTP status. `handle_request` produces the `-32602` body on its
-    // own; what it cannot do is set the status, because it has no idea it is
-    // being called over HTTP.
-    //
-    // Before dispatch, so a malformed request does no work — the same
-    // placement as `validate_protocol_version` at the top of this function.
-    if let Some(detail) = missing_required_envelope_field(
-        msg.method.as_deref().unwrap_or_default(),
-        msg.id.is_some(),
-        msg.params.as_ref(),
-    ) {
-        return bad_request(msg.id.clone(), JsonRpcError::invalid_params(detail));
-    }
-
-    let request = crate::mcp::protocol::JsonRpcRequest {
-        jsonrpc: msg.jsonrpc,
-        id: msg.id,
-        method: msg.method.unwrap_or_default(),
-        params: msg.params,
-    };
-
-    // The one method whose answer is a STREAM rather than a value. Routed
-    // before the generic dispatch because everything below assumes a single
-    // completed response.
-    if request.method == "subscriptions/listen" {
-        return serve_listen_stream(&state, request).await;
-    }
-
-    let resp = state.server.handle_request(request).await;
-    if is_notification {
-        // §5: "the receiver must not send a response to a notification". The
-        // Streamable HTTP transport spec is explicit: a POST body consisting
-        // solely of notifications (or responses) MUST get HTTP 202 Accepted
-        // with no body.
-        return StatusCode::ACCEPTED.into_response();
-    }
-
-    // "If the server does not implement the requested RPC method, it MUST
-    // respond with `404 Not Found` and a JSON-RPC error with code `-32601`
-    // (`Method not found`)."
-    //
-    // The BODY was already right; only the status was wrong, and the status is
-    // the half that carries information this server cannot otherwise send.
-    // The spec says why in the same paragraph: "The JSON-RPC error body
-    // distinguishes this case from a `404` returned by a legacy HTTP+SSE
-    // server that does not host the modern MCP endpoint." The two halves are a
-    // pair — `404` says "not here", the body says "this IS the endpoint, that
-    // method is not". Answering `200` broke the client's side of that
-    // handshake: Backward Compatibility has a dual-era client fall back to
-    // `initialize` on `400`/`404`/`405` unless the body is a recognised modern
-    // error, and a `200` is not one of the statuses it inspects at all.
-    //
-    // Scoped to `-32601` on the nose. Every other JSON-RPC error is a fault in
-    // a method this server DOES implement, and those stay `200` — remapping
-    // them would tell a client the endpoint is missing whenever a tool
-    // rejected its arguments.
-    let is_method_not_found = resp.error.as_ref().is_some_and(|e| e.code == -32601);
-    if is_method_not_found {
-        return (StatusCode::NOT_FOUND, Json(resp)).into_response();
-    }
-
-    Json(resp).into_response()
-}
-
-/// Removes this stream's subscriptions when the stream is dropped.
-///
-/// It MUST be owned by the stream, not by the handler that builds it. A guard
-/// held in a local would run its `Drop` the moment the handler returns —
-/// which is immediately, since the handler returns the stream — and the
-/// subscription would be gone before the first notification.
-///
-/// Dropping happens on every way out: the client closing the connection,
-/// hyper dropping the body, or the response being cancelled. That is the
-/// whole reason this is RAII rather than an explicit teardown call.
-struct SubscriptionStreamGuard {
+/// `shutdown` ends the open streams (`subscriptions/listen`, a call still
+/// notifying) when the server stops accepting connections.
+fn mcp_service(
     server: Arc<McpServer>,
-    tx: mpsc::Sender<WriterMessage>,
+    config: &HttpTransportConfig,
+    shutdown: CancellationToken,
+) -> StreamableHttpService<BridgeHandler, NeverSessionManager> {
+    let sdk_config = StreamableHttpServerConfig::default()
+        // 2026-07-28 only. No session is ever created, and a request that
+        // does not carry its revision (the `MCP-Protocol-Version` header and
+        // the `_meta` key) is refused: without this the SDK would serve it
+        // as the oldest revision it knows.
+        .with_legacy_session_mode(false)
+        .with_stateless_protocol_metadata_required(true)
+        // JSON for a request and its response. The one event stream is the
+        // answer of `subscriptions/listen`: a request here gets its answer
+        // and nothing else (`BridgeHandler::answer_only`).
+        .with_json_response(true)
+        // `origin_guard` is the `Origin`/`Host` policy, and it is in front of
+        // this service like it is in front of every other route. A second
+        // allowlist here, with rules of its own for ports, would be a second
+        // policy to keep in step with `http.allowed_origins`.
+        .disable_allowed_hosts()
+        .disable_allowed_origins()
+        .with_max_request_body_bytes(config.max_body_size)
+        .with_cancellation_token(shutdown);
+    StreamableHttpService::new(
+        move || Ok(BridgeHandler::answer_only(Arc::clone(&server))),
+        Arc::new(NeverSessionManager::default()),
+        sdk_config,
+    )
 }
 
-impl Drop for SubscriptionStreamGuard {
-    fn drop(&mut self) {
-        let removed = self.server.remove_subscriptions_for_tx(&self.tx);
-        if removed > 0 {
-            info!(
-                removed,
-                "subscriptions/listen stream closed, subscriptions dropped"
-            );
-        }
-    }
+/// Just enough of a JSON-RPC message to tell which method it calls.
+#[derive(Deserialize)]
+struct MethodProbe<'a> {
+    #[serde(borrow, default)]
+    method: Option<Cow<'a, str>>,
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    params: Option<Value>,
 }
 
-/// Serve an accepted `subscriptions/listen` as the POST's own response body.
+/// Answer `initialize` as the method this server does not have: `404` with
+/// `-32601`, naming the revision to use.
 ///
-/// 2026-07-28 replaced the standalone `GET` endpoint with this: *"Replace the
-/// HTTP GET endpoint and `resources/subscribe`/`resources/unsubscribe` with
-/// `subscriptions/listen`: a single long-lived POST-response stream for
-/// opted-in server-to-client change notifications."*
+/// 2026-07-28, Streamable HTTP: *"If the server does not implement the
+/// requested RPC method, it **MUST** respond with `404 Not Found` and a
+/// JSON-RPC error with code `-32601` (`Method not found`)."* The official
+/// conformance suite checks it for `initialize`
+/// (`sep-2575-http-server-method-not-found-404-initialize`).
 ///
-/// The content type is forced rather than quoted. The normative rule is a
-/// disjunction for any request — the server *"**MUST** return either
-/// `Content-Type: application/json` ... or `Content-Type: text/event-stream`"*
-/// — and the listen-specific text then states as fact that *"The server's
-/// response is itself an SSE stream that stays open"*. A single JSON object
-/// cannot stay open, so SSE is the only member of that disjunction which can
-/// satisfy it; there is no sentence saying "MUST be text/event-stream", and
-/// this comment does not invent one.
+/// The SDK does not: it routes an `initialize` on the path of the revisions
+/// that have a handshake, whatever revisions the server serves, and that
+/// path answers every JSON-RPC error with `200` (rmcp 3.11.0,
+/// `streamable_http_server/tower.rs`). Hence this filter in front of it, for
+/// that one method. It goes away when the SDK applies the status rule to a
+/// server that serves no revision with a handshake.
 ///
-/// A REJECTED listen answers normally, as JSON. It has no stream to hold open
-/// and pretending otherwise would leave the client waiting on a body that
-/// will never carry anything.
-///
-/// The request id is deliberately NOT answered on acceptance: it is the
-/// subscription id, and it stays open for the life of the stream. The first
-/// thing the client sees is the acknowledgement NOTIFICATION, which the
-/// dispatcher has already written into the channel by the time this returns.
-async fn serve_listen_stream(
-    state: &Arc<HttpTransportState>,
-    request: crate::mcp::protocol::JsonRpcRequest,
+/// The body is read here and handed on unchanged; `RequestBodyLimitLayer`
+/// and the SDK both bound it to `max_body_size`. Only a well-formed object
+/// whose `method` is `initialize` is answered here: anything else, a body
+/// that is not JSON included, is the SDK's to judge.
+async fn refuse_initialize(
+    State(state): State<Arc<HttpTransportState>>,
+    request: Request,
+    next: Next,
 ) -> Response {
-    let (tx, rx) = mpsc::channel::<WriterMessage>(100);
-    let session = SessionContext::new(tx.clone());
-
-    let outcome = state
-        .server
-        .handle_request_with_cancel(request, None, Some(&session))
-        .await;
-
-    if let Some(response) = outcome {
-        // Refused — answer it and let the channel die with this scope.
-        return Json(response).into_response();
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
     }
-
-    let guard = SubscriptionStreamGuard {
-        server: Arc::clone(&state.server),
-        tx,
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, state.config.max_body_size).await else {
+        // Over the limit, or the client stopped sending.
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    if let Ok(probe) = serde_json::from_slice::<MethodProbe<'_>>(&bytes)
+        && probe.method.as_deref() == Some("initialize")
+    {
+        let refusal = McpServer::handle_initialize(probe.id, probe.params.as_ref());
+        return (StatusCode::NOT_FOUND, Json(refusal)).into_response();
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
 
-    let stream = tokio_stream::StreamExt::filter_map(ReceiverStream::new(rx), move |msg| {
-        // The guard is captured by the closure, so it lives exactly as long as
-        // the stream does. Touching it here is what stops it being optimised
-        // into a value dropped at construction.
-        let _guard = &guard;
-        let json_str = match &msg {
-            WriterMessage::Response(r) => serde_json::to_string(&**r).ok(),
-            WriterMessage::Notification(n) => serde_json::to_string(n).ok(),
-        };
-        json_str.map(|data| Ok::<_, Infallible>(Event::default().event("message").data(data)))
-    });
-
-    let mut response = Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response();
-
-    // "When initiating an SSE stream, servers SHOULD include the
-    // `X-Accel-Buffering: no` header in the HTTP response. This instructs
-    // reverse proxies (such as nginx) to disable response buffering."
-    //
-    // It matters most for exactly this stream. A `subscriptions/listen` is
-    // quiet by design — it exists to carry an event that has not happened yet
-    // — and a buffering proxy will hold each notification until it has enough
-    // bytes to flush. The symptom is not a broken connection but a stream that
-    // silently arrives minutes late, which reads as "the server never sent
-    // it".
-    //
-    // `KeepAlive::default()` above covers the other half the transport page
-    // asks for: the periodic SSE comment line that stops an intermediary or an
-    // idle timeout from closing a quiet stream.
-    response.headers_mut().insert(
-        axum::http::header::HeaderName::from_static("x-accel-buffering"),
-        axum::http::HeaderValue::from_static("no"),
-    );
+/// Mark an event stream as not to be buffered by a reverse proxy.
+///
+/// nginx buffers a proxied response by default, which holds back every
+/// notification of a `subscriptions/listen` stream until the buffer fills;
+/// `X-Accel-Buffering: no` is how a response opts out. The SDK sends the
+/// periodic keep-alive comment that stops an idle timeout from closing a
+/// quiet stream; it does not send this header.
+async fn unbuffered_streams(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let is_stream = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if is_stream {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-accel-buffering"),
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     response
 }
 
@@ -1466,64 +1052,71 @@ mod tests {
         (server, router)
     }
 
-    /// Both doors must read the same bytes the same way.
+    /// A body with two members of the same name is refused, not served.
     ///
     /// `serde_json::Value` keeps the LAST of two members with the same name,
-    /// so routing the body through `Json<Value>` made this POST a plain
-    /// `tools/call` while `parse_incoming` — used by stdio and the daemon
-    /// socket — refused it as a duplicate field. Anything that read the first
-    /// member disagreed with what the server ran.
+    /// so a server that read this body as a `Value` ran a `tools/call` where
+    /// anything that read the first member saw a `tools/list`. The SDK reads
+    /// the body into its typed message, which refuses a duplicate member, and
+    /// nothing is run. The property is the SDK's: it is asserted here so that
+    /// an upgrade cannot lose it silently.
+    ///
+    /// The SDK's refusal does not name its reason, so the test is a pair: the
+    /// same request without the first `method` is read, and gets past the
+    /// body check. The duplicate is then the only thing the refusal can be
+    /// about.
     #[tokio::test]
-    async fn a_duplicate_member_is_refused_on_http_as_it_is_on_stdio() {
+    async fn a_duplicate_member_is_refused() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
 
-        const SMUGGLED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"ssh_exec","arguments":{"command":"id"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#;
+        const TAIL: &str = r#""method":"tools/call","params":{"name":"ssh_docker_ps","arguments":{"host":"h"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
 
-        // The reference door.
-        let on_stdio = McpServer::parse_incoming(SMUGGLED);
+        async fn post(body: String) -> (StatusCode, String) {
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("origin", "http://localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("MCP-Protocol-Version", "2026-07-28")
+                        .header("Mcp-Method", "tools/call")
+                        .header("Mcp-Name", "ssh_docker_ps")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        let (status, text) = post(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list",{TAIL}"#
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{text}");
         assert!(
-            on_stdio.is_err(),
-            "stdio must refuse a duplicate member, got {on_stdio:?}"
+            !text.contains("\"result\""),
+            "neither method may have run: {text}"
         );
 
-        // The HTTP door, on the same bytes.
-        let response = build_test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header("origin", "http://localhost")
-                    .header("content-type", "application/json")
-                    .header("MCP-Protocol-Version", "2026-07-28")
-                    .header("Mcp-Method", "tools/call")
-                    .header("Mcp-Name", "ssh_exec")
-                    .body(Body::from(SMUGGLED))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
-        let message = value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        // Named, not merely "some error": a request the anti-DNS-rebinding
-        // guard refuses never reaches the parser, and the test would pass
-        // without ever reaching the code it covers.
-        assert!(
-            message.contains("duplicate field"),
-            "HTTP must refuse it for the SAME reason stdio does, got {value}"
+        let (status, text) = post(format!(r#"{{"jsonrpc":"2.0","id":1,{TAIL}"#)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "without the duplicate the same request is served: {text}"
         );
     }
 
-    /// Reading the body as text lost the extractor's content-type check, so
-    /// it is asserted rather than assumed.
+    /// The body of a POST is JSON, and said to be: anything else is `415`.
     #[tokio::test]
     async fn a_post_without_a_json_content_type_is_refused() {
         use axum::body::Body;
@@ -1535,15 +1128,94 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost")
                     .header("content-type", "text/plain")
+                    .header("accept", "application/json, text/event-stream")
                     .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    /// Over HTTP a destructive tool is refused outright while
+    /// `security.require_elicitation_on_destructive` is on (the default),
+    /// to a client that says it can show a confirmation as well. The
+    /// confirmation round trip exists on stdio and the daemon socket; who may
+    /// confirm from the network is not something this transport decides.
+    #[tokio::test]
+    async fn a_destructive_tool_is_refused_over_http_to_a_client_that_could_confirm() {
+        use tower::ServiceExt;
+
+        let response = build_test_router()
+            .oneshot(modern_post(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ssh_exec","arguments":{"host":"h","command":"id"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}}}"#,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["result"]["isError"], serde_json::json!(true), "{json}");
+        assert_ne!(
+            json["result"]["resultType"],
+            serde_json::json!("input_required"),
+            "the client must not be asked to confirm: {json}"
+        );
+        assert!(json["result"].get("inputRequests").is_none(), "{json}");
+        assert!(
+            json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cannot be confirmed"),
+            "{json}"
+        );
+    }
+
+    /// 2026-07-28, Streamable HTTP: *"The client **MUST** include an `Accept`
+    /// header, listing both `application/json` and `text/event-stream` as
+    /// supported content types."* The server answers with either, so a client
+    /// that accepts only one is refused `406` before anything runs.
+    #[tokio::test]
+    async fn a_post_that_does_not_accept_both_answer_types_is_refused() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for accept in [None, Some("application/json"), Some("text/event-stream")] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .header("mcp-protocol-version", PROTOCOL_VERSION)
+                .header("mcp-method", "tools/list");
+            if let Some(accept) = accept {
+                request = request.header("accept", accept);
+            }
+            let response = build_test_router()
+                .oneshot(
+                    request
+                        .body(Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_ACCEPTABLE,
+                "Accept: {accept:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1557,8 +1229,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://attacker.example.com")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
                     .unwrap(),
             )
@@ -2053,8 +1727,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "1999-01-01")
                     .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
                     .unwrap(),
@@ -2108,8 +1784,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-method", "tools/list")
                     .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#))
                     .unwrap(),
@@ -2153,8 +1831,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2025-03-26")
                     .header("mcp-method", "tools/list")
                     // Header and body name the SAME Legacy revision on purpose.
@@ -2234,17 +1914,27 @@ mod tests {
     /// keeps the request conformant by construction; a test that wants a
     /// mismatch builds it by hand, which is what makes that intent visible.
     fn modern_post(body: &str) -> axum::http::Request<axum::body::Body> {
+        // The revision's table: `Mcp-Name` mirrors `params.name` or
+        // `params.uri`, for these three methods.
+        const NAMED: &[(&str, &str)] = &[
+            ("tools/call", "name"),
+            ("resources/read", "uri"),
+            ("prompts/get", "name"),
+        ];
+
         let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let mut builder = axum::http::Request::builder()
             .method("POST")
             .uri("/mcp")
+            .header("host", "localhost")
             .header("origin", "http://localhost:5173")
             .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", PROTOCOL_VERSION);
 
         if let Some(method) = parsed.get("method").and_then(Value::as_str) {
             builder = builder.header("mcp-method", method);
-            if let Some((_, field)) = MCP_NAME_METHODS.iter().find(|(m, _)| *m == method)
+            if let Some((_, field)) = NAMED.iter().find(|(m, _)| *m == method)
                 && let Some(name) = parsed
                     .get("params")
                     .and_then(|params| params.get(field))
@@ -2280,8 +1970,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     .header("mcp-method", "tools/list")
                     .body(Body::from(
@@ -2342,6 +2034,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .body(Body::empty())
                     .unwrap(),
@@ -2372,6 +2065,7 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .body(Body::empty())
                     .unwrap(),
@@ -2474,8 +2168,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     .header("mcp-method", "subscriptions/listen")
                     .body(Body::from(
@@ -2554,22 +2250,21 @@ mod tests {
 
     // ============== Server Validation: the three required headers ==============
 
-    /// THE test obligation 2 exists for.
+    /// A Legacy client opens with `initialize` and sends none of the headers
+    /// of 2026-07-28. It is answered like any `initialize`: `404`, `-32601`,
+    /// and the revision to use.
     ///
-    /// A Legacy client opens with `initialize` and, from 2025-06-18 onward,
-    /// DOES send `MCP-Protocol-Version` — so its POST trips two MUSTs at once:
-    /// `Mcp-Method` is missing (header validation) and the version is
-    /// unsupported. The spec states no precedence between them, but the
-    /// Compatibility Matrix resolves this exact row: *"HTTP: the request is
-    /// missing the required headers and is rejected per server validation with
-    /// `400 Bad Request`"*.
-    ///
-    /// So the assertion is `-32020`, and asserting it is what makes the
-    /// ORDERING observable from outside: with the checks the other way round
-    /// this same request answers `-32022` and the test reds. Until this
-    /// landed, the HTTP path answered `-32022` and was non-conformant.
+    /// Before the SDK served this endpoint, header validation ran first and
+    /// this request was `400` with `-32020`. The filter that answers
+    /// `initialize` (`refuse_initialize`) reads the method only: the method
+    /// does not exist on this server whatever the request says about itself,
+    /// and *"If the server does not implement the requested RPC method, it
+    /// **MUST** respond with `404 Not Found`"* needs no header to apply. The
+    /// answer is also the more useful one to a Legacy client, which has no
+    /// way to fall forward: it names the revision, where `-32020` named a
+    /// header the client has never heard of.
     #[tokio::test]
-    async fn test_legacy_initialize_over_http_is_400_and_32020_not_32022() {
+    async fn test_legacy_initialize_over_http_is_404_whatever_its_headers() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
@@ -2579,29 +2274,36 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     // A Legacy client sends this, and nothing else.
                     .header("mcp-protocol-version", "2025-11-25")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1.0.0"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1"}}}"#,
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], serde_json::json!(-32601), "{json}");
+        assert_eq!(json["id"], serde_json::json!(1), "{json}");
         assert_eq!(
-            json["error"]["code"],
-            serde_json::json!(-32020),
-            "header validation must run BEFORE version support: a -32022 here \\
-             means the two checks are the wrong way round, which the \\
-             compatibility matrix resolves against: {json}"
+            json["error"]["data"]["supported"],
+            serde_json::json!([PROTOCOL_VERSION]),
+            "{json}"
+        );
+        assert_eq!(
+            json["error"]["data"]["requested"],
+            serde_json::json!("2025-11-25"),
+            "{json}"
         );
     }
 
@@ -2718,8 +2420,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
@@ -2757,8 +2461,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     // Says `tools/list`; the body says `tools/call`.
                     .header("mcp-method", "tools/list")
@@ -2793,8 +2499,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     .header("mcp-method", "tools/call")
                     .body(Body::from(
@@ -2878,117 +2586,101 @@ mod tests {
 
     // ============== Mcp-Name Base64 sentinel ==============
 
-    /// The spec's own encoding table, used as test vectors.
-    ///
-    /// Four rows, each covering a distinct reason a value cannot travel as a
-    /// plain header: non-ASCII, edge whitespace, a control character, and a
-    /// literal value that happens to look like the wrapper.
-    #[test]
-    fn the_sentinel_decodes_the_specs_own_examples() {
-        for (encoded, expected) in [
-            ("=?base64?SGVsbG8sIOS4lueVjA==?=", "Hello, 世界"),
-            ("=?base64?IHBhZGRlZCA=?=", " padded "),
-            ("=?base64?bGluZTEKbGluZTI=?=", "line1\nline2"),
-            ("=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=", "=?base64?literal?="),
-        ] {
-            assert_eq!(
-                decode_header_sentinel(encoded).expect("a spec example decodes"),
-                expected,
-                "decoding {encoded}"
-            );
-        }
-    }
+    // ============== `Mcp-Name` and its base64 sentinel ==============
+    //
+    // A header value is ASCII, so the revision wraps a name or a URI that is
+    // not as `=?base64?…?=`. The SDK decodes and compares it; these two
+    // tests observe that through the router.
 
-    /// A value without the wrapper is literal and is NOT decoded.
-    ///
-    /// Clients resolve the ambiguity from their side by encoding any
-    /// plain-ASCII value that matches the sentinel pattern, so an unwrapped
-    /// value can always be taken at face value. A decoder that tried Base64
-    /// opportunistically would corrupt ordinary tool names, most of which are
-    /// valid Base64 by accident.
-    #[test]
-    fn an_unwrapped_value_is_returned_untouched() {
-        for literal in ["ssh_exec", "file:///etc/hosts", "", "=?base64?", "?="] {
-            assert_eq!(
-                decode_header_sentinel(literal).expect("a literal is not decoded"),
-                literal
-            );
-        }
-    }
-
-    /// A wrapper whose payload is not Base64, or not UTF-8, is a validation
-    /// failure rather than a silent pass-through.
-    #[test]
-    fn a_malformed_sentinel_payload_is_an_error() {
-        assert!(decode_header_sentinel("=?base64?not base64!?=").is_err());
-        // `/w==` is a valid Base64 encoding of the single byte 0xFF, which is
-        // not valid UTF-8 on its own.
-        assert!(decode_header_sentinel("=?base64?/w==?=").is_err());
-    }
-
-    /// END TO END, and the reason this whole block exists: a conforming client
-    /// reading a resource whose URI is not plain-ASCII-safe MUST send the
-    /// encoded form, and used to be refused `-32020` for a mismatch that did
-    /// not exist. The better the client conformed, the more reliably it was
-    /// rejected.
-    #[test]
-    fn an_encoded_mcp_name_matches_a_non_ascii_body_uri() {
-        let mut headers = HeaderMap::new();
-        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        headers.insert("mcp-method", "resources/read".parse().unwrap());
-        // "file:///srv/données.txt"
-        headers.insert(
-            "mcp-name",
-            "=?base64?ZmlsZTovLy9zcnYvZG9ubsOpZXMudHh0?="
-                .parse()
-                .unwrap(),
-        );
+    /// `file:///srv/données.txt`, sent encoded, matches the body's URI: the
+    /// request is not a header mismatch, and reaches the resource reader.
+    #[tokio::test]
+    async fn an_encoded_mcp_name_matches_a_non_ascii_body_uri() {
+        use tower::ServiceExt;
 
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "resources/read",
-            "params": { "uri": "file:///srv/données.txt" }
+            "params": {
+                "uri": "file:///srv/données.txt",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
         });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "localhost")
+            .header("origin", "http://localhost:5173")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .header("mcp-method", "resources/read")
+            .header("mcp-name", "=?base64?ZmlsZTovLy9zcnYvZG9ubsOpZXMudHh0?=")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
 
-        assert!(
-            check_modern_headers(&headers, &body).is_ok(),
-            "a correctly encoded Mcp-Name must be accepted"
+        let response = build_test_router().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(json["error"]["code"], -32020, "{status}: {json}");
+        assert_eq!(
+            json["error"]["data"]["uri"], "file:///srv/données.txt",
+            "the request must have reached the resource reader: {status}: {json}"
         );
     }
 
-    /// THE NEGATIVE TWIN. Decoding must not become "accept anything wrapped":
-    /// an encoded value that decodes to something else is still a mismatch.
-    /// Without this, deleting the comparison entirely would leave the test
-    /// above green.
-    #[test]
-    fn an_encoded_mcp_name_that_decodes_to_a_different_value_is_a_mismatch() {
-        let mut headers = HeaderMap::new();
-        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        headers.insert("mcp-method", "tools/call".parse().unwrap());
-        // "ssh_exec"
-        headers.insert("mcp-name", "=?base64?c3NoX2V4ZWM=?=".parse().unwrap());
+    /// An encoded name that decodes to another tool than the body calls is a
+    /// mismatch like any other: `400`, `-32020`.
+    #[tokio::test]
+    async fn an_encoded_mcp_name_that_decodes_to_a_different_value_is_a_mismatch() {
+        use tower::ServiceExt;
 
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": "ssh_reboot" }
+            "params": {
+                "name": "ssh_reboot",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
         });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "localhost")
+            .header("origin", "http://localhost:5173")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .header("mcp-method", "tools/call")
+            // `ssh_exec`, encoded.
+            .header("mcp-name", "=?base64?c3NoX2V4ZWM=?=")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
 
-        let err = check_modern_headers(&headers, &body)
-            .expect_err("a decoded value that differs is still a mismatch");
-        assert_eq!(err.code, -32020, "{err:?}");
+        let response = build_test_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["code"], -32020, "{json}");
     }
 
-    // ============== C3: mandatory clientCapabilities over HTTP ==============
-
-    /// The stdio dispatcher answers this `-32602` on its own; what it cannot
-    /// do is set an HTTP status, because it has no idea which transport is
-    /// calling it. So the status is asserted here, and the BODY is asserted
-    /// too — a bare 400 with an unparsable string body (which is what
-    /// `validate_protocol_version` still returns) leaves a JSON-RPC client
-    /// with nothing to act on.
+    /// A request without `clientCapabilities` is malformed: `-32602`, and
+    /// over HTTP the status `400`. The BODY is asserted too: a bare `400`
+    /// with a string a JSON-RPC client cannot parse leaves it with nothing
+    /// to act on.
     #[tokio::test]
     async fn test_post_without_client_capabilities_is_400_with_a_jsonrpc_body() {
         use tower::ServiceExt;
@@ -3184,22 +2876,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    /// REPLACES the three batch tests, which asserted per-member answers, a
-    /// 202 for an all-notification batch, and a 200 for a mixed one.
-    ///
     /// JSON-RPC batching was removed in revision 2025-06-18 ("Remove support
     /// for JSON-RPC batching", Major changes #1) and 2026-07-28 does not
     /// bring it back: `JSONRPCMessage` is `JSONRPCRequest | JSONRPCNotification
-    /// | JSONRPCResponse`, and the string "batch" does not occur anywhere in
-    /// the published schema. Streamable HTTP states it directly: *"The body of
+    /// | JSONRPCResponse`. Streamable HTTP states it directly: *"The body of
     /// the HTTP POST **MUST** be a single JSON-RPC _request_ or
     /// _notification_."*
     ///
-    /// The CODE is this server's choice and the test says so: the spec states
-    /// the client-side MUST but enumerates no server-side procedure for an
-    /// array body, so `-32600 Invalid Request` is reasoned from JSON-RPC
-    /// rather than quoted from MCP.
+    /// The spec enumerates no server-side procedure for an array body. The
+    /// SDK refuses whatever is not one JSON-RPC message with `415` and a
+    /// plain-text reason; what matters, and is asserted, is that neither
+    /// member of the array is run.
+    #[tokio::test]
     async fn test_post_refuses_a_json_array_body() {
         use axum::body::Body;
         use axum::http::Request;
@@ -3210,8 +2898,10 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "localhost")
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
                     .header("mcp-protocol-version", "2026-07-28")
                     .body(Body::from(r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]"#))
                     .unwrap(),
@@ -3219,19 +2909,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], serde_json::json!(-32600));
+        let text = String::from_utf8_lossy(&body);
         assert!(
-            json["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("batching"),
-            "the refusal must name the reason, or a client sees only \
-             `Invalid Request`: {json}"
+            !text.contains("\"result\""),
+            "no member of the array may be answered: {text}"
         );
     }
 

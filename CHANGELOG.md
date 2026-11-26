@@ -15,6 +15,11 @@ where this server did not follow revision 2026-07-28: a request with no
 revision asks for `404` with `-32601`. The three are corrected, and each
 correction is a breaking change on the wire.
 
+The Streamable HTTP transport is now served by the official Rust SDK
+(`rmcp`), in place of the `POST /mcp` handler this project wrote. What a
+client sees change is listed under Changed; what the transport lets a request
+do is as in 8.0.0, and a destructive tool is still refused over HTTP.
+
 ### Added
 
 - **`make conformance` and the `conformance-http` CI job** run the official
@@ -36,8 +41,10 @@ correction is a breaking change on the wire.
   received.
 - **Library API:** `JsonRpcError::initialize_removed`,
   `JsonRpcError::resource_not_found`,
-  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS` and
-  `request_meta::keys::LOG_LEVEL`.
+  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS`,
+  `request_meta::keys::LOG_LEVEL`, and `mcp::BridgeHandler`, the server as an
+  `rmcp::ServerHandler` (`new` for a local connection, `answer_only` for
+  Streamable HTTP).
 
 ### Changed
 
@@ -84,8 +91,9 @@ correction is a breaking change on the wire.
   removed in 2026-07-28 and to open with `server/discover`, and `data` keeps
   `supported` and `requested`. Migration: a client that matched on `-32022`
   to detect this case must match on `-32601` and `data.supported`. Over
-  HTTP, an `initialize` POST without the `Mcp-Method` header is refused
-  earlier, `400` with `-32020`, as in 8.0.0.
+  HTTP the answer is the same whatever headers the POST carries; in 8.0.0 an
+  `initialize` POST without the `Mcp-Method` header was refused earlier,
+  `400` with `-32020`.
 - **Breaking: `notifications/message` goes only to a request that asks for
   it, and the level is read from the key the revision defines.** A
   `tools/call` sets its minimum log level with
@@ -99,6 +107,48 @@ correction is a breaking change on the wire.
   logs are wanted; a client that sent `loggingLevel` must send `logLevel`.
   This concerns stdio and the daemon socket: in 8.0.0 the HTTP transport
   sent no log notification at all.
+- **Breaking: the Streamable HTTP transport is served by the official Rust
+  SDK (`rmcp` 3.11.0).** Request validation, the status of each error and the
+  form of the answer are the SDK's; the checks of 8.0.0 keep their status and
+  their JSON-RPC code unless listed here.
+  - A request must send `Accept` with both `application/json` and
+    `text/event-stream`, which the revision requires of a client; `406`
+    otherwise. 8.0.0 did not read the header. Migration: send
+    `Accept: application/json, text/event-stream`.
+  - A `Content-Type` that is not `application/json` is `415`; it was `400`.
+  - A body that is not one JSON-RPC message (an array, malformed JSON, a
+    member given twice) is `415` with a plain-text reason; it was `400` with
+    a JSON-RPC error (`-32600`, `-32700`). Nothing is run, as before.
+  - `Mcp-Name` is required on `tasks/get`, `tasks/update` and `tasks/cancel`
+    too, where it mirrors `params.taskId`; `400` with `-32020` otherwise.
+  - A request with an `Origin` but no `Host` is `400`. HTTP clients send
+    `Host`; this concerns hand-built requests.
+  - The wording of the errors the transport raises is the SDK's: the message
+    of a `-32020`, and of a `-32601` for an unknown method, which is the
+    method's name. `406`, `415` and `405` have a plain-text body.
+  - Closing the connection cancels the request it carried, as the revision
+    requires. In 8.0.0 the tool ran to its end.
+  - `limits.max_concurrent_commands` bounds the requests of this transport
+    as it does those of stdio and the daemon socket. In 8.0.0 they were not
+    counted.
+  - `tasks/get`, `tasks/update` and `tasks/cancel` from a client that
+    declares the tasks extension are answered `-32602` (no such task), no
+    longer `-32021`: over HTTP no call is turned into a task, so there is
+    none to find.
+  - `tools/list` no longer reads `readOnlyHint`, `destructiveHint` and
+    `group` in its params, three filters outside the protocol that were
+    never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover
+    the need.
+
+  Unchanged: the `Origin` and `Host` policy, OAuth, CORS, the body limit, the
+  30 s timeout, `/health` and the discovery routes, `405` on `GET` and
+  `DELETE`, the absence of any session. A request still gets its answer and
+  nothing else: no progress or log notification and no task over HTTP, and a
+  destructive tool is still refused outright while
+  `security.require_elicitation_on_destructive` is on.
+- **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
+  is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
+  its Streamable HTTP server with `http`).
 - **Breaking (lib API):** `request_meta::missing_required_envelope_field`
   now reports the missing field for `server/discover` too, where it returned
   `None`: `request_meta::ENVELOPE_EXEMPT_METHODS` no longer lists that method.

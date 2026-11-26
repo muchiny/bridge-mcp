@@ -108,6 +108,9 @@ fn exec_request() -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/mcp")
+        // A request built by hand has no `Host`, and the SDK's transport
+        // refuses one without it (400) before anything runs.
+        .header("host", "localhost")
         .header("origin", "http://localhost:5173")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")

@@ -31,7 +31,6 @@ http = [
     "dep:tower",
     "dep:tower-http",
     "dep:hyper-util",
-    "dep:tokio-stream",
     "rmcp/transport-streamable-http-server",
 ]
 mimalloc = ["dep:mimalloc"]
@@ -142,7 +141,6 @@ axum = { version = "0.8", features = ["json"], optional = true }
 tower = { version = "0.5", optional = true }
 tower-http = { version = "0.7", features = ["cors", "limit", "timeout", "request-id", "sensitive-headers"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
-tokio-stream = { version = "0.1", optional = true }
 
 # Alternative allocator (optional, recommended for musl builds)
 mimalloc = { version = "0.1", default-features = false, optional = true }
@@ -196,6 +194,8 @@ tracing-test = "0.2"
 proptest = "1"
 insta = { version = "1", features = ["json", "yaml"] }
 base64 = "0.23"
+# reads the event stream of `subscriptions/listen` frame by frame in the HTTP transport tests
+tokio-stream = "0.1"
 
 [[bench]]
 name = "validator_bench"

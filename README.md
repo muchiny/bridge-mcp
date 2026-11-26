@@ -964,7 +964,7 @@ revision. This section is for client implementers; using the server needs none o
 | Notifications | opt-in via `subscriptions/listen`; every notification carries `_meta["io.modelcontextprotocol/subscriptionId"]` |
 | Async execution | the `io.modelcontextprotocol/tasks` extension, declared under `capabilities.extensions` |
 | Server needs something from the client | Multi Round-Trip Requests — the server RETURNS `resultType: "input_required"` and the client retries under a NEW id. It never sends `elicitation/create`, `sampling/createMessage` or `roots/list` as its own request; that pattern is deleted in this revision |
-| Older client sends `initialize` | `-32601` (the method no longer exists; HTTP `404`). The message names the revision and `data.supported = ["2026-07-28"]`. Over HTTP a POST without `Mcp-Method` is refused before that, `400` with `-32020` |
+| Older client sends `initialize` | `-32601` (the method no longer exists; HTTP `404`). The message names the revision and `data.supported = ["2026-07-28"]` |
 | Request without `protocolVersion` or `clientCapabilities` in `_meta` | `-32602` (HTTP `400`), `server/discover` included |
 
 ### Transports
@@ -974,9 +974,13 @@ stdin/stdout. The `_meta` envelope is the only place the protocol revision
 appears; there are no headers here.
 
 **Streamable HTTP** (`bridge-mcp serve-http`, requires the `http` feature) —
-`POST /mcp` only. Requests MUST carry `MCP-Protocol-Version` and
-`Mcp-Method`, plus `Mcp-Name` for `tools/call`, `resources/read` and
-`prompts/get`, so gateways and WAFs can route without parsing the body. A value
+`POST /mcp` only, served by the official Rust SDK (`rmcp`). A request names
+its body `Content-Type: application/json` (`415` otherwise) and sends
+`Accept: application/json, text/event-stream`, both types (`406` otherwise).
+Requests MUST carry `MCP-Protocol-Version` and
+`Mcp-Method`, plus `Mcp-Name` for `tools/call`, `resources/read`,
+`prompts/get` and the `tasks/*` methods, so gateways and WAFs can route
+without parsing the body. A value
 that cannot travel as plain ASCII — a `file://` URI with an accent, a name with
 edge whitespace — arrives wrapped as `=?base64?…?=` and is decoded before the
 header is compared to the body, which matters here because `Mcp-Name` mirrors
@@ -984,14 +988,22 @@ header is compared to the body, which matters here because `Mcp-Name` mirrors
 missing header, or one that contradicts the body, is refused `400` with
 JSON-RPC `-32020` — the request is REJECTED rather than resolved in favour of
 the body, so a gateway can never route on a header that lies. JSON-RPC
-batching is not accepted on any transport: an array is refused with `-32600`
-(`400` here, and the same code on stdio and the daemon socket).
+batching is not accepted on any transport: here a body that is not one
+JSON-RPC message (an array, malformed JSON, a member given twice) is refused
+`415` with a plain-text reason and nothing is run; on stdio and the daemon
+socket an array is refused with `-32600`.
 `GET /mcp` and
 `DELETE /mcp` return **405** — the standalone SSE stream and the session
 lifecycle are gone. There is no `Mcp-Session-Id`, no `Last-Event-ID`, and no
 redelivery: a broken stream means the client re-issues with a new request id.
-Server-to-client notifications arrive on the response stream of a
-`subscriptions/listen` POST.
+
+Over HTTP a request gets its answer, as `application/json`, and nothing else:
+no progress or log notification, no task, and no round trip that asks the
+client for input (which is why a destructive tool is refused here, see
+[Destructive tools and confirmation](#destructive-tools-and-confirmation)). Server-to-client notifications
+arrive on the response stream of a `subscriptions/listen` POST, the one
+answer that is a `text/event-stream`. Closing the connection cancels the
+request it carried.
 
 An `Origin` header that is present must be in `http.allowed_origins`, or the
 request is refused `403`. A request with no `Origin` is served when the `Host`
