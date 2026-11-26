@@ -3371,7 +3371,7 @@ mod tests {
                 .expect("the server should write as the client reads")
                 .expect("the server output should be readable")
                 .expect("the server should not have closed its output");
-            let reply: Value = serde_json::from_str(&line).expect("one JSON value per line");
+            let reply = Wire::read(&line);
             if reply["id"] == json!("last") {
                 assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
                 break;
@@ -4205,7 +4205,7 @@ mod tests {
                 .expect("the server should answer as the client reads")
                 .expect("the server output should be readable")
                 .expect("the server should not have closed its output");
-            let reply: Value = serde_json::from_str(&line).expect("one JSON value per line");
+            let reply = Wire::read(&line);
             assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
             answered.insert(reply["id"].as_u64().expect("the id of a request"));
         }

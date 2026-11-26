@@ -130,7 +130,8 @@ fn holds_word(text: &str, word: &str) -> bool {
 /// `#[cfg_attr(…)]` that names `ignore`). What stands over a function is
 /// every line above it, up to a blank line or to the end of what precedes
 /// (a line that closes a block, opens one or ends a statement); a comment
-/// is passed over whatever it ends with.
+/// is passed over whatever it ends with, and an attribute written over
+/// several lines is read whole.
 ///
 /// It reads lines, not Rust: a test declared any other way (`pub fn`, a
 /// generic, `#[rstest]`) is not taken for one, and the lines of a string
@@ -155,10 +156,26 @@ fn is_a_test(source: &str, test: &str) -> bool {
             })
             .copied()
             .collect();
-        let marked = |attribute: &str| over.iter().any(|above| above.starts_with(attribute));
-        let ignored = over.iter().any(|above| {
-            above.starts_with("#[ignore")
-                || (above.starts_with("#[cfg_attr(") && holds_word(above, "ignore"))
+        // The attributes, each on one line: a line that opens none goes on
+        // with the one above it.
+        let mut attributes: Vec<String> = Vec::new();
+        for above in over.iter().rev().filter(|above| !above.starts_with("//")) {
+            match attributes.last_mut() {
+                Some(attribute) if !above.starts_with("#[") => {
+                    attribute.push(' ');
+                    attribute.push_str(above);
+                }
+                _ => attributes.push((*above).to_owned()),
+            }
+        }
+        let marked = |opening: &str| {
+            attributes
+                .iter()
+                .any(|attribute| attribute.starts_with(opening))
+        };
+        let ignored = attributes.iter().any(|attribute| {
+            attribute.starts_with("#[ignore")
+                || (attribute.starts_with("#[cfg_attr(") && holds_word(attribute, "ignore"))
         });
         (marked("#[test]") || marked("#[tokio::test")) && !ignored
     })
@@ -382,6 +399,13 @@ fn documented() {}
 fn waits_for_the_lab() {}
 
 #[test]
+#[cfg_attr(
+    not(feature = \"lab\"),
+    ignore = \"needs the lab\"
+)]
+fn waits_for_the_lab_at_length() {}
+
+#[test]
 #[cfg_attr(feature = \"lab\", expect(dead_code, reason = \"nothing here is ignored\"))]
 fn runs_in_the_lab() {}
 
@@ -402,6 +426,10 @@ fn quoted() {}
     assert!(
         !is_a_test(source, "waits_for_the_lab"),
         "a test ignored on a condition pins nothing either"
+    );
+    assert!(
+        !is_a_test(source, "waits_for_the_lab_at_length"),
+        "however many lines the condition takes"
     );
     assert!(!is_a_test(source, "told"), "a comment is no test");
     assert!(!is_a_test(source, "quoted"), "nothing stands over it");
