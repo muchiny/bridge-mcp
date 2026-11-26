@@ -1215,8 +1215,9 @@ Two things are NOT automatic, and both fail loudly rather than silently:
   `tests/tool_filtering.rs`, which enumerates all 77 by name.
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and
-[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for releases. There is no
-separate threat-model document: the security design lives in
+[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for releases. The threat
+model is [docs/threat-model.md](docs/threat-model.md): what can go wrong, what
+answers it and what does not, row by row. The security design is described in
 [`security`](#security), [Destructive tools](#destructive-tools-and-confirmation)
 and [Protocol Support](#protocol-support).
 

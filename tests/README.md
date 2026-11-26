@@ -42,6 +42,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 | `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
 | `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |
 | `vendor_verify.rs` | `scripts/vendor_verify.py` tells a vendored tree that is the one `Cargo.lock` names from one that is not. Needs `python3` 3.11 or later |
+| `threat_model_paths.rs` | `docs/threat-model.md` points at code that exists: every file, item and test it names; a row called mitigated names a control and a test; every other row is listed under What remains |
 
 ### Configuration
 

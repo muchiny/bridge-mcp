@@ -6,8 +6,8 @@ Only the latest major release gets security fixes.
 
 | Version | Supported |
 |---------|-----------|
-| 7.x     | Yes       |
-| < 7.0   | No        |
+| 8.x     | Yes       |
+| < 8.0   | No        |
 
 ## Reporting a Vulnerability
 
@@ -40,6 +40,10 @@ If you discover a security vulnerability in Bridge MCP, please report it respons
 
 Bridge MCP acts as a security boundary between an AI client (Claude Code) and remote SSH hosts.
 
+The threats this model answers, and the ones it does not answer yet, are
+listed row by row in [docs/threat-model.md](docs/threat-model.md), each with
+the code and the tests behind it.
+
 ### Key Security Controls
 
 | Control | Description |
@@ -48,11 +52,11 @@ Bridge MCP acts as a security boundary between an AI client (Claude Code) and re
 | Argument Quoting | Each argument is quoted once for the shell of the host: POSIX single quotes, or `PowerShell` verbatim strings. A tool runs only on hosts whose shell matches its quoting (`HostConfig::effective_shell`; WinRM and PSRP always run `PowerShell`). Identifiers that would read as options are refused, and paths go after `--`. A test sends hostile values to every non-enum string argument of the tools it can reach through the mock executor and lexes the resulting commands (`src/mcp/injection_sweep.rs`) |
 | Output Sanitization | 63 patterns masking secrets in command output (`Sanitizer`) |
 | Rate Limiting | Per-host token bucket rate limiter (`RateLimiter`) |
-| Destructive-op Confirmation | Opt-in `security.require_elicitation_on_destructive` asks the client via MCP `elicitation/create` before any tool annotated `destructive_hint: true` executes. Fail-closed when the client does not advertise the elicitation capability. |
+| Destructive-op Confirmation | `security.require_elicitation_on_destructive`, on by default, asks the client via MCP `elicitation/create` before any tool annotated `destructive_hint: true` executes. Fail-closed when the client does not advertise the elicitation capability. |
 | Audit Logging | Async JSON-lines audit trail (`AuditLogger`) |
-| Host Key Verification | Strict mode by default (MITM protection) |
-| Memory Safety | `#![forbid(unsafe_code)]`, `Zeroizing<String>` for credentials |
-| Path Validation | Traversal prevention on file operations |
+| Host Key Verification | Strict mode by default (MITM protection). Hosts imported from `~/.ssh/config`, which is opt-in, are set to accept-new |
+| Memory Safety | `unsafe_code = "forbid"` in `Cargo.toml` for the code of this crate; configured credentials are held in a zeroizing type that does not print (`RedactedSecret`) |
+| Path Validation | A path that contains `..` is refused, and a remote path is held to the roots a client declares, when it declares any. Nothing else restricts a local path on the machine that runs the bridge (TM-103 and TM-501 of the threat model) |
 | Dependency Auditing | `cargo-deny` + `cargo-audit` in CI |
 
 ### Security Modes
@@ -526,3 +530,6 @@ Limits of this protection:
 - Compromise of the SSH host being connected to
 - Physical access to the machine running the bridge
 - Side-channel attacks on the SSH transport (handled by the SSH library)
+- The path to a telnet or serial device: both adapters send every command
+  in clear, telnet its login too, and neither authenticates the device. They
+  are cargo features, built into no release binary

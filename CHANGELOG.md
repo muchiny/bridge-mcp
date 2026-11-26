@@ -24,6 +24,19 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Added
 
+- **A threat model, `docs/threat-model.md`.** The threats at each trust
+  boundary of the server (the MCP client, the HTTP transport, local
+  processes, remote hosts, the operator's files, the build, what the server
+  writes about itself), by STRIDE category, each with the control that
+  answers it, the tests that pin the control, and a status. It is written
+  from the code: a threat that nothing answers is listed as open, and what
+  is not mitigated is summed up under "What remains".
+  `tests/threat_model_paths.rs` fails when a file, an item or a test the
+  document names no longer exists, and when a row called mitigated names no
+  test. `SECURITY.md` points to it and no longer says three things the code
+  does not do: the confirmation of destructive tools is on by default, not
+  opt-in; the supported line is 8.x; a local path is checked for `..` and
+  nothing else.
 - **An offline build kit: `make vendor`, `make vendor-verify` and
   `make vendor-check`.** `make vendor` writes every registry package of
   `Cargo.lock` to `vendor/` (about 0.8 GB, not committed).
