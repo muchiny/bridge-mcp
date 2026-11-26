@@ -96,15 +96,11 @@ impl ToolHandler for SshHealthHandler {
         // Count by host
         let mut by_host: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        let mut success_count = 0;
-        let mut failure_count = 0;
+        let success_count = history_entries.iter().filter(|e| e.exit_code == 0).count();
+        let failure_count = history_entries.iter().filter(|e| e.exit_code != 0).count();
         for entry in &history_entries {
-            *by_host.entry(entry.host.clone()).or_insert(0) += 1;
-            if entry.exit_code == 0 {
-                success_count += 1;
-            } else {
-                failure_count += 1;
-            }
+            let count = by_host.entry(entry.host.clone()).or_insert(0);
+            *count = count.saturating_add(1);
         }
         let _ = writeln!(result, "  Successful: {success_count}");
         let _ = writeln!(result, "  Failed: {failure_count}");

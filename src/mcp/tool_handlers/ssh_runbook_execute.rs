@@ -180,7 +180,12 @@ fn format_execution_plan(
     );
 
     for (i, step) in steps.iter().enumerate() {
-        let _ = writeln!(output, "--- Step {}: {} ---", i + 1, step.name);
+        let _ = writeln!(
+            output,
+            "--- Step {}: {} ---",
+            i.saturating_add(1),
+            step.name
+        );
 
         if let Some(ref cmd) = step.command {
             let resolved = apply_template(cmd, vars);

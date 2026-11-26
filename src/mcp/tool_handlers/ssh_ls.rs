@@ -180,7 +180,7 @@ impl ToolHandler for SshLsHandler {
                         for entry in entries {
                             all_entries.push(entry.clone());
                             if entry.is_dir && depth < max_depth {
-                                stack.push((entry.path.clone(), depth + 1));
+                                stack.push((entry.path.clone(), depth.saturating_add(1)));
                             }
                         }
                     }

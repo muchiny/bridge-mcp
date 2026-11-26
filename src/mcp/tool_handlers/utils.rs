@@ -344,11 +344,22 @@ impl ParsedTable {
             return self;
         }
 
-        let headers = indices.iter().map(|&i| self.headers[i].clone()).collect();
+        // Every index comes from enumerating `self.headers`, so `get` always hits.
+        let headers = indices
+            .iter()
+            .filter_map(|&i| self.headers.get(i).cloned())
+            .collect();
+        // A row shorter than the header (a broken `rows` invariant) reads as an
+        // empty cell, as in `row_from`, instead of panicking.
         let rows = self
             .rows
             .iter()
-            .map(|row| indices.iter().map(|&i| row[i].clone()).collect())
+            .map(|row| {
+                indices
+                    .iter()
+                    .map(|&i| row.get(i).cloned().unwrap_or_default())
+                    .collect()
+            })
             .collect();
 
         Self { headers, rows }
@@ -506,10 +517,12 @@ pub(crate) fn helm_output_is_table(output: Option<&str>) -> bool {
 ///
 /// Returns `None` if fewer than 2 non-empty lines are found.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
     let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() < 2 {
+    let [header_line, data_lines @ ..] = lines.as_slice() else {
+        return None;
+    };
+    if data_lines.is_empty() {
         return None;
     }
 
@@ -518,7 +531,7 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
     // This typically happens when `jq_filter` was requested but the binary
     // was compiled without the `jq` feature, leaving raw JSON to fall through
     // to `post_process` (see #2B).
-    if let Some(first) = lines[0].trim_start().chars().next()
+    if let Some(first) = header_line.trim_start().chars().next()
         && (first == '{' || first == '[')
     {
         return None;
@@ -528,15 +541,15 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
     // not space-padded. Detect tabs in the header and switch parser. The
     // space-aligned algorithm below would otherwise produce a single header
     // cell containing the whole first line.
-    if lines[0].contains('\t') {
+    if header_line.contains('\t') {
         // Headers are lowercased to match the case-insensitive select_columns
         // contract used by the rest of the pipeline.
-        let headers: Vec<String> = lines[0]
+        let headers: Vec<String> = header_line
             .split('\t')
             .map(|s| s.trim().to_lowercase())
             .collect();
         let n_cols = headers.len();
-        let rows: Vec<Vec<String>> = lines[1..]
+        let rows: Vec<Vec<String>> = data_lines
             .iter()
             .map(|line| {
                 let mut cells: Vec<String> =
@@ -549,8 +562,6 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
         return Some(ParsedTable { headers, rows });
     }
 
-    let header_line = lines[0];
-    let data_lines = &lines[1..];
     let max_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
     if max_len == 0 {
         return None;
@@ -575,33 +586,7 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
     // Width ≥ 2 filters out 1-space gaps within multi-word values
     // ("2 hours ago", "Up 2 hours") while keeping real column gaps
     // (CLI tools always pad columns with ≥ 2 spaces).
-    let mut col_starts: Vec<usize> = Vec::new();
-
-    // Find start of first column (skip leading gaps)
-    let mut i = 0;
-    while i < max_len && is_data_gap[i] {
-        i += 1;
-    }
-    if i < max_len {
-        col_starts.push(i);
-    }
-
-    // Find transitions: content -> gap(width ≥ 2) -> content
-    while i < max_len {
-        // Skip non-gap positions (column content)
-        while i < max_len && !is_data_gap[i] {
-            i += 1;
-        }
-        // Measure gap width
-        let gap_start = i;
-        while i < max_len && is_data_gap[i] {
-            i += 1;
-        }
-        // Only gaps of width ≥ 2 are real column boundaries
-        if i - gap_start >= 2 && i < max_len {
-            col_starts.push(i);
-        }
-    }
+    let col_starts = column_starts(&is_data_gap);
 
     if col_starts.is_empty() {
         return None;
@@ -615,7 +600,7 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
         .enumerate()
         .map(|(idx, &start)| {
             let end = col_starts
-                .get(idx + 1)
+                .get(idx.saturating_add(1))
                 .copied()
                 .unwrap_or(header_len)
                 .min(header_len);
@@ -640,7 +625,7 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
                         return String::new();
                     }
                     let end = col_starts
-                        .get(idx + 1)
+                        .get(idx.saturating_add(1))
                         .copied()
                         .unwrap_or(line_len)
                         .min(line_len);
@@ -651,6 +636,30 @@ pub fn parse_columnar_output(output: &str) -> Option<ParsedTable> {
         .collect();
 
     Some(ParsedTable { headers, rows })
+}
+
+/// Where each column starts, given for each byte position whether every
+/// data row has a gap there.
+///
+/// A column starts at the first position that is not a gap, and at each
+/// position that is not a gap and follows a run of two gaps or more. A run
+/// of one is a space inside a value ("2 hours ago"); the gaps before the
+/// first column and after the last start nothing.
+fn column_starts(is_data_gap: &[bool]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    // The width of the run of gaps that ends just before the position read.
+    let mut gap_width = 0usize;
+    for (pos, &gap) in is_data_gap.iter().enumerate() {
+        if gap {
+            gap_width = gap_width.saturating_add(1);
+        } else {
+            if starts.is_empty() || gap_width >= 2 {
+                starts.push(pos);
+            }
+            gap_width = 0;
+        }
+    }
+    starts
 }
 
 /// Parse output with a KNOWN, fixed column schema by splitting on whitespace.
@@ -1466,6 +1475,65 @@ node-1   250m";
         let filtered = table.select_columns(&["D".into(), "B".into()]);
         assert_eq!(filtered.headers, vec!["b", "d"]);
         assert_eq!(filtered.rows[0], vec!["2", "4"]);
+    }
+
+    /// Every vector of gaps of at most twelve positions, against what a
+    /// column start is: the first position that is not a gap, and each one
+    /// that is not a gap and has two gaps just before it.
+    #[test]
+    fn column_starts_are_the_first_content_and_what_follows_a_wide_gap() {
+        for len in 0..=12usize {
+            for bits in 0u32..(1 << len) {
+                let gaps: Vec<bool> = (0..len).map(|pos| (bits >> pos) & 1 == 1).collect();
+                let expected: Vec<usize> = (0..len)
+                    .filter(|&pos| {
+                        let first_content = gaps[..pos].iter().all(|&gap| gap);
+                        let after_wide_gap = pos >= 2 && gaps[pos - 1] && gaps[pos - 2];
+                        !gaps[pos] && (first_content || after_wide_gap)
+                    })
+                    .collect();
+                assert_eq!(column_starts(&gaps), expected, "{gaps:?}");
+            }
+        }
+    }
+
+    /// A run of gaps after the last column starts nothing, however wide.
+    #[test]
+    fn parse_columnar_ignores_a_wide_trailing_gap() {
+        let table = parse_columnar_output("NAME  AGE\nbob   42   \n").unwrap();
+        assert_eq!(table.headers, vec!["name", "age"]);
+        assert_eq!(table.rows, vec![vec!["bob".to_string(), "42".to_string()]]);
+    }
+
+    /// A row shorter than the header (broken `rows` invariant) must not panic:
+    /// the missing cell reads empty, as in `row_from`. `row[i]` panicked here.
+    #[test]
+    fn select_columns_tolerates_a_row_shorter_than_the_header() {
+        let table = ParsedTable {
+            headers: vec!["a".into(), "b".into(), "c".into()],
+            rows: vec![vec!["1".into()], vec!["x".into(), "y".into(), "z".into()]],
+        };
+        let filtered = table.select_columns(&["C".into(), "A".into()]);
+        assert_eq!(filtered.headers, vec!["a", "c"]);
+        assert_eq!(filtered.rows[0], vec!["1", ""]);
+        assert_eq!(filtered.rows[1], vec!["x", "z"]);
+    }
+
+    /// Leading and trailing gap runs start no column; the first content
+    /// position does.
+    #[test]
+    fn parse_columnar_ignores_leading_and_trailing_gaps() {
+        let table = parse_columnar_output("  NAME  AGE\n  bob   42\n").unwrap();
+        assert_eq!(table.headers, vec!["name", "age"]);
+        assert_eq!(table.rows, vec![vec!["bob".to_string(), "42".to_string()]]);
+    }
+
+    /// A 1-space gap is inside a value, a 2-space gap is a column boundary.
+    #[test]
+    fn parse_columnar_splits_only_on_gaps_of_two_or_more() {
+        let table = parse_columnar_output("A B  C\nx y  z\n").unwrap();
+        assert_eq!(table.headers, vec!["a b", "c"]);
+        assert_eq!(table.rows, vec![vec!["x y".to_string(), "z".to_string()]]);
     }
 
     // ============== limit_rows Tests ==============

@@ -146,7 +146,7 @@ impl SubscriptionRegistry {
         };
         let before = entries.len();
         entries.retain(|e| !e.tx.same_channel(tx));
-        before - entries.len()
+        before.saturating_sub(entries.len())
     }
 
     /// Number of live subscriptions.
@@ -222,11 +222,11 @@ impl SubscriptionRegistry {
     /// Each target is queued its own copy of `notification`, whatever it
     /// is: nothing here reads it.
     fn deliver<N: Clone>(&self, targets: &[mpsc::Sender<N>], notification: &N) -> usize {
-        let mut delivered = 0;
+        let mut delivered: usize = 0;
         let mut any_closed = false;
         for tx in targets {
             match tx.try_send(notification.clone()) {
-                Ok(()) => delivered += 1,
+                Ok(()) => delivered = delivered.saturating_add(1),
                 Err(TrySendError::Closed(_)) => any_closed = true,
                 Err(TrySendError::Full(_)) => {}
             }

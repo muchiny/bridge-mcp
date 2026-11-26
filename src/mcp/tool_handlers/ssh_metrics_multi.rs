@@ -259,7 +259,7 @@ impl ToolHandler for SshMetricsMultiHandler {
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
                 Ok(host_result) => {
-                    completed += 1;
+                    completed = completed.saturating_add(1);
                     if let Some(reporter) = progress.as_ref() {
                         let host_label = match &host_result {
                             Ok(raw) => raw.host.clone(),
@@ -353,7 +353,7 @@ impl ToolHandler for SshMetricsMultiHandler {
         });
 
         let succeeded = sorted_results.iter().filter(|r| r.success).count();
-        let failed = sorted_results.len() - succeeded;
+        let failed = sorted_results.iter().filter(|r| !r.success).count();
 
         // Audit + history for EVERY host, reached or not. `exit_code` is
         // `Some` exactly when the host was reached (set together with

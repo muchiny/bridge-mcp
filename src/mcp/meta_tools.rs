@@ -215,7 +215,8 @@ pub fn execute(
 fn list_groups(registry: &ToolRegistry) -> ToolCallResult {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for tool in registry.list_tools() {
-        *counts.entry(tool_group(&tool.name)).or_insert(0) += 1;
+        let count = counts.entry(tool_group(&tool.name)).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     let groups: Vec<Value> = counts

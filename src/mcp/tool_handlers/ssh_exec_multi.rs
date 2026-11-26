@@ -276,7 +276,7 @@ impl ToolHandler for SshExecMultiHandler {
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
                 Ok(host_result) => {
-                    completed += 1;
+                    completed = completed.saturating_add(1);
                     if let Some(reporter) = progress.as_ref() {
                         reporter.report(
                             completed,
@@ -311,7 +311,7 @@ impl ToolHandler for SshExecMultiHandler {
         });
 
         let succeeded = results.iter().filter(|r| r.success).count();
-        let failed = results.len() - succeeded;
+        let failed = results.iter().filter(|r| !r.success).count();
 
         // Le fait, pas le verdict — et seulement quand il a un référent unique.
         //
@@ -354,7 +354,7 @@ impl ToolHandler for SshExecMultiHandler {
             let baseline = args
                 .diff_baseline
                 .clone()
-                .unwrap_or_else(|| args.hosts[0].clone());
+                .unwrap_or_else(|| args.hosts.first().cloned().unwrap_or_default());
             let normalize = args.normalize.unwrap_or(false);
 
             match crate::domain::diff::compute_multi_host_diff(&baseline, &diff_inputs, normalize) {

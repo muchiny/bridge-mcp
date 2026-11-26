@@ -82,7 +82,7 @@ impl ToolHandler for SshRecordingReplayHandler {
             SessionRecorder::replay_recording(&path).map_err(BridgeError::McpInvalidRequest)?;
 
         let max = args.max_events.unwrap_or(events.len());
-        let events_to_show = &events[..max.min(events.len())];
+        let events_to_show = events.get(..max).unwrap_or(events.as_slice());
 
         let mut output = format!(
             "=== Recording: {} ===\n\
@@ -118,7 +118,7 @@ impl ToolHandler for SshRecordingReplayHandler {
             let _ = write!(
                 output,
                 "\n... ({} more events not shown)\n",
-                events.len() - events_to_show.len()
+                events.len().saturating_sub(events_to_show.len())
             );
         }
 

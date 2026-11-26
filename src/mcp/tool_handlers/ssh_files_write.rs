@@ -206,13 +206,15 @@ impl ToolHandler for SshFilesWriteHandler {
         let mut total_bytes: u64 = 0;
 
         for (i, entry) in args.files.iter().enumerate() {
+            // 1-based rank of this entry; `i < files.len()`, so it never saturates.
+            let position = i.saturating_add(1);
             if let Some(reporter) = progress.as_ref() {
                 reporter.report(
-                    usize_to_u64(i).saturating_add(1),
+                    usize_to_u64(position),
                     Some(&format!(
                         "{} ({}/{})",
                         entry.remote_path,
-                        i + 1,
+                        position,
                         args.files.len()
                     )),
                 );
@@ -272,12 +274,12 @@ impl ToolHandler for SshFilesWriteHandler {
                             },
                         ),
                     );
-                    success_count += 1;
-                    total_bytes += tr.bytes_transferred;
+                    success_count = success_count.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(tr.bytes_transferred);
                     let _ = writeln!(
                         output,
                         "[{}/{}] OK  {} ({} bytes, {}ms)",
-                        i + 1,
+                        position,
                         args.files.len(),
                         entry.remote_path,
                         tr.bytes_transferred,
@@ -302,11 +304,11 @@ impl ToolHandler for SshFilesWriteHandler {
                             },
                         ),
                     );
-                    error_count += 1;
+                    error_count = error_count.saturating_add(1);
                     let _ = writeln!(
                         output,
                         "[{}/{}] ERR {} — {}",
-                        i + 1,
+                        position,
                         args.files.len(),
                         entry.remote_path,
                         e
@@ -315,7 +317,7 @@ impl ToolHandler for SshFilesWriteHandler {
                         let _ = writeln!(
                             output,
                             "Stopped after error (stop_on_error=true). {}/{} files remaining.",
-                            args.files.len() - i - 1,
+                            args.files.len().saturating_sub(position),
                             args.files.len()
                         );
                         break;

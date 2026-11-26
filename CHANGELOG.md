@@ -414,6 +414,12 @@ refused over HTTP. What a client sees change is listed under Changed.
   the device was sent those ten characters, and no telnet host with a password
   of its own could be logged in to. The login now sends the configured
   password. `telnet` is a cargo feature that no release binary is built with.
+- **`ParsedTable::select_columns` stopped the process on a row shorter than
+  the header (library API).** The cells were read by index, and the release
+  binary aborts on a panic. A missing cell now reads empty, as it already did
+  in `row_from`. No table the server parses holds such a row: its three
+  parsers pad every row to the width of the header, so only a caller of the
+  library that builds a `ParsedTable` by hand could meet it.
 - **CORS answered for the last entry of `http.allowed_origins` only.** Each
   entry replaced the one before it, so `Access-Control-Allow-Origin` always
   named the last origin of the list (`https://[::1]` with the default list),

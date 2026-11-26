@@ -91,13 +91,13 @@ impl StandardTool for GroupListTool {
             .column("group", "Group")
             .column("gid", "GID")
             .column("members", "Members");
-        for line in &lines[1..] {
+        for line in lines.iter().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() >= 3 {
+            if let [group, gid, members, ..] = cols.as_slice() {
                 tbl = tbl.row(json!({
-                    "group": cols[0],
-                    "gid": cols[1],
-                    "members": cols[2],
+                    "group": group,
+                    "gid": gid,
+                    "members": members,
                 }));
             }
         }
