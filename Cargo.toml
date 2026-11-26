@@ -26,7 +26,14 @@ ignored = ["hyper-util", "tower"]
 [features]
 default = ["cli"]
 cli = ["dep:clap", "dep:clap_complete"]
-http = ["dep:axum", "dep:tower", "dep:tower-http", "dep:hyper-util", "dep:tokio-stream"]
+http = [
+    "dep:axum",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:hyper-util",
+    "dep:tokio-stream",
+    "rmcp/transport-streamable-http-server",
+]
 mimalloc = ["dep:mimalloc"]
 
 # Protocol adapters (Tier 1)
@@ -100,6 +107,17 @@ clap_complete = { version = "4.5", optional = true }
 
 # Tokio utilities (CancellationToken for ssh_exec_multi)
 tokio-util = "0.7"
+
+# The official Rust SDK for MCP: it owns the wire (JSON-RPC framing, the
+# per-request `_meta` envelope, version negotiation, the transports). Pinned
+# exactly, like the other MCP servers of this workspace: a protocol revision
+# lands in a minor release, and the conformance run must be redone with it.
+# No default features: `macros` (the `#[tool]` derive) is not used here, the
+# 476 tools are registered through this crate's own inventory.
+#   server        - `ServerHandler`, the serve loop, any AsyncRead/AsyncWrite
+#   transport-io  - stdio
+# The Streamable HTTP server transport is added by this crate's `http` feature.
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 
 # Utils
 regex = "1"

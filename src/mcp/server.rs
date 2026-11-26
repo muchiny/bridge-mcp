@@ -35,6 +35,9 @@ use super::session_context::SessionContext;
 use super::subscriptions::{NotificationTopic, SubscriptionRegistry, SubscriptionsListenParams};
 use super::transport::{Session, Transport, stdio::StdioTransport};
 
+mod sdk;
+pub use sdk::BridgeHandler;
+
 use super::history::CommandHistory;
 use super::prompt_registry::{PromptRegistry, create_default_prompt_registry};
 use super::protocol::{
@@ -2664,13 +2667,18 @@ impl McpServer {
     /// Auto-detects: tasks (always), output-pagination (always, since
     /// `OutputCache` is always created), multi-host (if >1 host configured).
     async fn build_server_extensions(&self) -> Option<HashMap<String, Value>> {
+        let host_count = self.config.read().await.hosts.len();
+        Some(Self::server_extensions(host_count))
+    }
+
+    /// The extensions declared by a server configured with `host_count` hosts.
+    fn server_extensions(host_count: usize) -> HashMap<String, Value> {
         use super::protocol::extensions;
 
         let mut exts = HashMap::new();
         exts.insert(extensions::TASKS.to_string(), json!({}));
         exts.insert(extensions::OUTPUT_PAGINATION.to_string(), json!({}));
 
-        let host_count = self.config.read().await.hosts.len();
         if host_count > 1 {
             exts.insert(
                 extensions::MULTI_HOST.to_string(),
@@ -2678,7 +2686,44 @@ impl McpServer {
             );
         }
 
-        Some(exts)
+        exts
+    }
+
+    /// The capabilities this server declares, given its extensions map.
+    ///
+    /// Synchronous and free of `self` on purpose: the SDK binding
+    /// (`sdk::BridgeHandler::get_info`) reads the declaration from a
+    /// synchronous method, and it must be the very declaration
+    /// `server/discover` hands out, not a second literal kept in step by hand.
+    fn capabilities(extensions: Option<HashMap<String, Value>>) -> ServerCapabilities {
+        ServerCapabilities {
+            tools: Some(ToolsCapability { list_changed: true }),
+            prompts: Some(PromptsCapability { list_changed: true }),
+            resources: Some(ResourcesCapability {
+                // G-6 (audit 2026-08-19) set this to `false` because
+                // nothing in the crate emitted
+                // `notifications/resources/updated`, and left a standing
+                // instruction: "flip this back to `true` in the same
+                // commit that adds the emitter". That emitter exists now
+                // — `spawn_resource_update_watch` polls at
+                // `RESOURCE_WATCH_INTERVAL` and publishes through
+                // `SubscriptionRegistry` — so the flag is honest again.
+                //
+                // The per-URI `resources/subscribe` RPC is gone with it
+                // (MCP 2026-07-28: "It replaces the former
+                // `resources/subscribe` RPC"); a client now asks for
+                // updates through `subscriptions/listen`'s
+                // `resourceSubscriptions`. The capability flag survives
+                // that folding: it says whether resource-update
+                // notifications exist at all, not which method opens
+                // them.
+                subscribe: true,
+                list_changed: true,
+            }),
+            completions: Some(CompletionsCapability {}),
+            logging: Some(LoggingCapability {}),
+            extensions,
+        }
     }
 
     /// Assemble the shared handshake payload: capabilities, server identity,
@@ -2707,34 +2752,7 @@ impl McpServer {
         };
 
         DiscoveryPayload {
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: true }),
-                prompts: Some(PromptsCapability { list_changed: true }),
-                resources: Some(ResourcesCapability {
-                    // G-6 (audit 2026-08-19) set this to `false` because
-                    // nothing in the crate emitted
-                    // `notifications/resources/updated`, and left a standing
-                    // instruction: "flip this back to `true` in the same
-                    // commit that adds the emitter". That emitter exists now
-                    // — `spawn_resource_update_watch` polls at
-                    // `RESOURCE_WATCH_INTERVAL` and publishes through
-                    // `SubscriptionRegistry` — so the flag is honest again.
-                    //
-                    // The per-URI `resources/subscribe` RPC is gone with it
-                    // (MCP 2026-07-28: "It replaces the former
-                    // `resources/subscribe` RPC"); a client now asks for
-                    // updates through `subscriptions/listen`'s
-                    // `resourceSubscriptions`. The capability flag survives
-                    // that folding: it says whether resource-update
-                    // notifications exist at all, not which method opens
-                    // them.
-                    subscribe: true,
-                    list_changed: true,
-                }),
-                completions: Some(CompletionsCapability {}),
-                logging: Some(LoggingCapability {}),
-                extensions: self.build_server_extensions().await,
-            },
+            capabilities: Self::capabilities(self.build_server_extensions().await),
             server_info: ServerInfo {
                 name: SERVER_NAME.to_string(),
                 version: SERVER_VERSION.to_string(),
@@ -4308,7 +4326,7 @@ mod tests {
     /// progressive-listing test) can start from the same baseline and
     /// then flip a single field, instead of duplicating the whole
     /// struct literal.
-    fn test_config() -> Config {
+    pub(super) fn test_config() -> Config {
         Config {
             hosts: HashMap::new(),
             security: SecurityConfig::default(),
@@ -4429,7 +4447,7 @@ mod tests {
         (session, rx)
     }
 
-    fn create_test_server() -> McpServer {
+    pub(super) fn create_test_server() -> McpServer {
         let (server, _audit_task) = McpServer::new(test_config());
         server
     }

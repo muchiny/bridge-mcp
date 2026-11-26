@@ -30,7 +30,7 @@ pub use prompt_registry::{PromptRegistry, create_default_prompt_registry};
 pub use protocol::*;
 pub use registry::{ToolRegistry, create_default_registry};
 pub use resource_registry::{ResourceRegistry, create_default_resource_registry};
-pub use server::McpServer;
+pub use server::{BridgeHandler, McpServer};
 
 // Re-export utils functions for fuzzing
 #[doc(hidden)]
