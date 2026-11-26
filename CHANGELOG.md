@@ -256,6 +256,14 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Fixed
 
+- **CORS answered for the last entry of `http.allowed_origins` only.** Each
+  entry replaced the one before it, so `Access-Control-Allow-Origin` always
+  named the last origin of the list (`https://[::1]` with the default list),
+  whatever page asked: a browser client served from any other allowlisted
+  origin could not read an answer. The header now repeats the origin of the
+  request when `http.allowed_origins` admits it, by the comparison the origin
+  check makes (an entry without a port admits any port), and is absent
+  otherwise. In 8.0.0 and earlier.
 - **A subscription stopped receiving its notifications when another
   connection that held a subscription under the same request id ended.** A
   dead subscription was pruned by its id, which a client chooses, so two

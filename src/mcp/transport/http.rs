@@ -44,7 +44,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::sensitive_headers::{
@@ -394,11 +394,20 @@ fn build_router_inner(
         .route("/health", get(handle_health))
         .with_state(Arc::clone(&state));
 
-    // CORS allowlist mirrors `allowed_origins` so browsers receive the
-    // appropriate Access-Control-Allow-Origin header. The
-    // `origin_guard` middleware is the actual MUST-comply spec hook —
-    // CORS is an in-browser convenience layered on top.
-    let mut cors = CorsLayer::new()
+    // CORS admits the origins `origin_guard` admits, by the same comparison
+    // (`is_allowed_origin`: an entry without a port admits any port). A
+    // browser reads an answer only when `Access-Control-Allow-Origin` repeats
+    // its own origin, so the header mirrors the origin of the request when
+    // it is allowed, and is absent otherwise. The `origin_guard` middleware
+    // is the actual MUST-comply spec hook; CORS is an in-browser convenience
+    // layered on top.
+    let cors_origins = state.config.allowed_origins.clone();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _request| {
+            origin
+                .to_str()
+                .is_ok_and(|origin| is_allowed_origin(origin, &cors_origins))
+        }))
         .allow_methods([
             axum::http::Method::POST,
             axum::http::Method::GET,
@@ -425,13 +434,6 @@ fn build_router_inner(
             axum::http::HeaderName::from_static("mcp-method"),
             axum::http::HeaderName::from_static("mcp-name"),
         ]);
-    for origin in &state.config.allowed_origins {
-        if let Ok(value) = origin.parse::<axum::http::HeaderValue>() {
-            cors = cors.allow_origin(value);
-        } else {
-            warn!(origin = %origin, "Skipping unparsable allowed_origin entry");
-        }
-    }
 
     // Headers carrying secrets must be marked sensitive so any
     // tracing layer that logs HeaderMap will mask them. We share the
@@ -1288,6 +1290,98 @@ mod tests {
                 ..HttpTransportConfig::default()
             },
         )
+    }
+
+    /// The preflight a browser sends before a `POST /mcp` from `origin`.
+    fn preflight(origin: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("OPTIONS")
+            .uri("/mcp")
+            .header("host", "localhost")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .body(axum::body::Body::empty())
+            .expect("a request")
+    }
+
+    /// CORS admits every allowlisted origin, by the comparison the origin
+    /// guard makes. The list used to be read one entry at a time into a
+    /// setting that keeps the last one: with the default list a page served
+    /// from `http://localhost:5173` was told that only `https://[::1]` may
+    /// read the answer.
+    #[tokio::test]
+    async fn test_cors_admits_every_allowlisted_origin() {
+        use tower::ServiceExt;
+
+        let allow_origin = axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+        let router = build_test_router_allowing(&["https://app.example.com", "http://localhost"]);
+        for origin in [
+            "https://app.example.com",
+            "http://localhost",
+            // An entry without a port admits any port, as the guard does.
+            "http://localhost:5173",
+        ] {
+            let response = router.clone().oneshot(preflight(origin)).await.unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(&allow_origin)
+                    .and_then(|value| value.to_str().ok()),
+                Some(origin),
+                "the preflight from {origin} must be told it may read the answer"
+            );
+        }
+
+        for origin in [
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "https://app.example.com.evil.example",
+        ] {
+            let response = router.clone().oneshot(preflight(origin)).await.unwrap();
+            assert_eq!(
+                response.headers().get(&allow_origin),
+                None,
+                "{origin} is not allowlisted"
+            );
+        }
+
+        // Every entry of the default list, not the last one only.
+        let router = build_test_router();
+        for origin in default_allowed_origins() {
+            let response = router.clone().oneshot(preflight(&origin)).await.unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(&allow_origin)
+                    .and_then(|value| value.to_str().ok()),
+                Some(origin.as_str()),
+            );
+        }
+    }
+
+    /// The answer to the request itself carries the header too: a preflight
+    /// that passes is not enough for a page to read what follows.
+    #[tokio::test]
+    async fn test_cors_marks_the_answer_of_an_allowlisted_origin() {
+        use tower::ServiceExt;
+
+        let router = build_test_router();
+        let response = router
+            .oneshot(modern_post(
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost:5173"),
+            "`modern_post` sends this origin, which the default list admits"
+        );
     }
 
     /// A request with no `Origin` is SERVED when the `Host` it was addressed
