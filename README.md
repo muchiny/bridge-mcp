@@ -50,7 +50,7 @@ MCP client (Claude Code, …)  ◄── MCP over stdio ──►  bridge-mcp  �
 - **Security first** — command whitelist and blacklist, built-in secret-redaction patterns plus entropy detection on every output, an audit log, and a confirmation before any destructive tool runs (on by default, over MCP and on the CLI).
 - **Token-efficient output** — server-side `jq_filter` / `yq_filter` / `columns` / `limit`, TSV output (60-80% fewer tokens on lists), pagination of truncated output with `ssh_output_fetch`, per-client size limits.
 - **Two ways to list tools** — `full` (default: every enabled tool's schema) or `progressive` (four meta-tools to search, describe and call tools on demand).
-- **MCP 2026-07-28 (Modern) only** — `server/discover` opens the connection; a pre-Modern client sending `initialize` gets `-32022`. See [Protocol Support](#protocol-support).
+- **MCP 2026-07-28 (Modern) only** — `server/discover` opens the connection; a pre-Modern client sending `initialize` gets `-32601` and the revision to use. See [Protocol Support](#protocol-support).
 - **CLI + MCP** — every tool is also a CLI command (`bridge-mcp tool <name> key=value`), for scripts and for agents that prefer a shell.
 - **Daemon mode** — a Unix-socket daemon keeps SSH connections warm between CLI calls.
 - **10,000+ tests** — `#![forbid(unsafe_code)]`, Rust 2024 edition, strict clippy.
@@ -225,7 +225,7 @@ Desktop on macOS: `~/Library/Application Support/Claude/claude_desktop_config.js
 
 Use the absolute path: desktop apps do not inherit your shell's `PATH`. The
 client must speak MCP 2026-07-28 — a client that opens with `initialize` gets
-`-32022 Unsupported protocol version` and no tools. If yours does not yet,
+`-32601 Method not found` and no tools. If yours does not yet,
 **v1.20.0** is the last release that speaks the Legacy handshake (2.x was never
 published). The CLI (`bridge-mcp tool …`) works either way.
 
@@ -598,7 +598,7 @@ wins over an imported one with the same alias.
 |---|---|---|
 | `bind` | `127.0.0.1:3000` | Listen address (`serve-http --bind` overrides it). A non-loopback address is refused unless `oauth.enabled` or `allow_unsafe_bind` |
 | `max_body_size` | `1048576` | Largest request body, bytes |
-| `allowed_origins` | `http(s)://localhost`, `http(s)://127.0.0.1`, `http(s)://[::1]` | Accepted `Origin` values (DNS-rebinding protection) |
+| `allowed_origins` | `http(s)://localhost`, `http(s)://127.0.0.1`, `http(s)://[::1]` | DNS-rebinding protection. Accepted `Origin` values; a request with no `Origin` (any client that is not a browser) is accepted when its `Host` is the host of one of these entries. An entry without a port accepts any port |
 | `allow_unsafe_bind` | `false` | Allows a non-loopback bind without OAuth (same as `--insecure-bind`) |
 | `oauth` | disabled | Bearer-token auth. camelCase keys: `enabled`, `issuer`, `audience`, `clientId`, `requiredScopes`, `staticKeys` (list of `{kid, publicKeyPem}`, required when enabled), `jwksUri` (not implemented: refused without `staticKeys`) |
 
@@ -964,7 +964,8 @@ revision. This section is for client implementers; using the server needs none o
 | Notifications | opt-in via `subscriptions/listen`; every notification carries `_meta["io.modelcontextprotocol/subscriptionId"]` |
 | Async execution | the `io.modelcontextprotocol/tasks` extension, declared under `capabilities.extensions` |
 | Server needs something from the client | Multi Round-Trip Requests — the server RETURNS `resultType: "input_required"` and the client retries under a NEW id. It never sends `elicitation/create`, `sampling/createMessage` or `roots/list` as its own request; that pattern is deleted in this revision |
-| Older client sends `initialize` | `-32022`, with `data.supported = ["2026-07-28"]` |
+| Older client sends `initialize` | `-32601` (the method no longer exists; HTTP `404`). The message names the revision and `data.supported = ["2026-07-28"]`. Over HTTP a POST without `Mcp-Method` is refused before that, `400` with `-32020` |
+| Request without `protocolVersion` or `clientCapabilities` in `_meta` | `-32602` (HTTP `400`), `server/discover` included |
 
 ### Transports
 
@@ -991,6 +992,25 @@ lifecycle are gone. There is no `Mcp-Session-Id`, no `Last-Event-ID`, and no
 redelivery: a broken stream means the client re-issues with a new request id.
 Server-to-client notifications arrive on the response stream of a
 `subscriptions/listen` POST.
+
+An `Origin` header that is present must be in `http.allowed_origins`, or the
+request is refused `403`. A request with no `Origin` is served when the `Host`
+it names is the host of one of those entries (`127.0.0.1:3000`,
+`localhost:3000`… by default): MCP clients outside a browser send no `Origin`,
+and the `Host` check keeps a DNS-rebinding page out of the `GET` routes.
+Neither header authenticates anyone. Who may reach the port is decided by the
+loopback bind and by OAuth.
+
+Behind a reverse proxy, that `Host` check sees what the proxy sends. A proxy
+that replaces `Host` with the upstream address (nginx does, unless told
+`proxy_set_header Host $host`) makes every request look local: forward the
+original `Host` and put the public origin in `http.allowed_origins`.
+
+The official conformance suite (`@modelcontextprotocol/conformance`) runs
+against this transport in CI and with `make conformance`. The failures it is
+expected to report, each with its reason, are listed in
+[`tests/conformance-baseline.yml`](tests/conformance-baseline.yml). The suite
+and its dependencies are pinned by `tests/conformance-suite/package-lock.json`.
 
 Anything that used to be keyed off the HTTP session is now an explicit handle
 in tool arguments — `ssh_session_create` returns a `session_id` you pass to
@@ -1053,9 +1073,16 @@ set `RUST_LOG=debug` for more, `RUST_LOG=error` for less.
 used the Legacy handshake: see the note in [step 4](#4-connect-your-mcp-client).
 With `listing: progressive` you see four `mcp_*` tools: that is expected.
 
-**`-32022 Unsupported protocol version`** — the client opened with `initialize`
-or declared a revision this server does not speak; `data.supported` lists the
-one it does (`2026-07-28`).
+**`-32601 Method not found: initialize was removed…`** — the client opened with
+the Legacy `initialize` handshake; `data.supported` lists the revision this
+server speaks (`2026-07-28`), which opens with `server/discover`.
+
+**`-32022 Unsupported protocol version`** — the client declared a revision this
+server does not speak; `data.supported` lists the one it does (`2026-07-28`).
+
+**`403 Host is not allowed for a request without an Origin header`** (HTTP) —
+the client reached the server under a name that is not in
+`http.allowed_origins`. Add its origin (for example `http://bridge.internal`).
 
 **`-32602 missing _meta[…/protocolVersion]`** — every request in this revision
 must carry `protocolVersion` and `clientCapabilities` in `_meta`.

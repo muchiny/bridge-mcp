@@ -75,16 +75,15 @@ if run_lane p7; then
   record "P7-01" "$v" "serve on empty stdin -> rc=$rc stdout_bytes=$(wc -c <"$D/P7-01.out")"
 
   # P7-02..P7-08: serve-http
-  # DISCOVERED CONTRACT, not in the brief's table: EVERY request (including
-  # GET /health) is also gated by an anti-DNS-rebinding Origin-header guard
-  # (origin_guard, src/mcp/transport/http.rs:136-155), independent of the
-  # three Modern MCP headers the brief describes. Loopback bind does NOT
-  # exempt requests from this guard -- it only removes the need for
-  # `--insecure-bind`. A bare curl (no Origin header) gets 403 "Missing
-  # Origin header (anti-DNS-rebinding)" on every route, /health included.
-  # default_allowed_origins() (http.rs:65-73) accepts http(s)://localhost,
-  # 127.0.0.1 or [::1] with an optional :<port> suffix, so all P7-02..07
-  # calls carry -H 'Origin: http://127.0.0.1:18080'.
+  # EVERY request (including GET /health) is also gated by the
+  # anti-DNS-rebinding guard (`origin_guard`, src/mcp/transport/http.rs),
+  # independent of the three Modern MCP headers. An `Origin` that is present
+  # must be allowlisted; a request with none is served when its `Host` is the
+  # host of an allowlisted origin, which a curl to 127.0.0.1 satisfies.
+  # In 8.0.0 and earlier a request with no `Origin` was refused 403 on every route.
+  # default_allowed_origins() accepts http(s)://localhost, 127.0.0.1 or [::1]
+  # with an optional :<port> suffix. P7-02..07 carry
+  # -H 'Origin: http://127.0.0.1:18080', the browser-shaped request.
   ORIGIN='http://127.0.0.1:18080'
   RUST_LOG=error "$BIN" serve-http --bind 127.0.0.1:18080 >"$D/P7-http.log" 2>&1 &
   HTTP_PID=$!

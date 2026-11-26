@@ -46,51 +46,57 @@ pub mod keys {
 
 /// Methods exempt from the mandatory `_meta` envelope fields.
 ///
-/// Covers BOTH required keys — `clientCapabilities` and `protocolVersion` —
-/// because the exemption argument is about what the client does with the
-/// ANSWER, not about which key is missing. A refusal is a refusal: whichever
-/// field triggered it, the client sees a `-32602` on the one method it was
-/// using to classify this server.
-///
-/// Both entries are exempt because gating them would DESTROY A DIAGNOSTIC the
-/// spec requires, not because the envelope is inconvenient there. Neither
-/// method reads `params` for capabilities, but that is incidental — the
-/// reason is what the client does with the answer.
+/// One entry, `initialize`, and the reason is what the client does with the
+/// ANSWER rather than which key is missing.
 ///
 /// `initialize` is the Legacy handshake, and a Legacy client has no `_meta`
 /// by construction: it predates the envelope. Versioning says a
 /// modern-only server *"**SHOULD** name the protocol versions it supports in
 /// any error it returns to an `initialize` request, on any transport: legacy
 /// clients have no fall-forward mechanism, and this message may be the only
-/// diagnostic they can surface to users."* A `-32602` names no version. C3
-/// would shadow the `-32022` arm for EVERY Legacy client — which is every
-/// client that arm exists for — and replace the one actionable message they
-/// can see with "your params are invalid".
+/// diagnostic they can surface to users."* A `-32602` names no version. Gating
+/// `initialize` here would shadow the arm that answers it for EVERY Legacy
+/// client — which is every client that arm exists for — and replace the one
+/// actionable message they can see with "your params are invalid".
 ///
-/// `server/discover` is exempt under the client-side probe
-/// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
-/// Compatibility") classifies a server by what `server/discover` answers: a
-/// discovery result means modern; "a specific modern protocol error" means
-/// modern but requiring a different version; and **"other errors or fails to
-/// respond" means LEGACY**, at which point the client falls back to the
-/// `initialize` handshake — which this server answers `-32022`, killing the
-/// connection. A generic `-32602` is an "other error". Gating discover would
-/// therefore make every dual-era client misclassify this Modern server as
-/// Legacy and give up, which is the exact outcome the `-32022` arm exists to
-/// prevent.
+/// `server/discover` is NOT exempt; it was in 8.0.0 and earlier. The per-request
+/// protocol fields table marks `protocolVersion` and `clientCapabilities`
+/// `Required: Yes` on every request and carves out no method: *"A request
+/// missing any required field is malformed; the server **MUST** reject it with
+/// JSON-RPC error code `-32602` (Invalid params). On HTTP, the response status
+/// **MUST** be `400 Bad Request`."* The official conformance suite checks that
+/// rule ON `server/discover` (`sep-2575-request-meta-invalid-*`).
 ///
-/// Note the two exemptions fail in OPPOSITE directions if removed: gating
-/// `server/discover` makes a Modern client think the server is Legacy, and
-/// gating `initialize` makes a Legacy client unable to learn the server is
-/// Modern. Together they are the whole of the era-crossing surface.
+/// The exemption rested on the client-side probe: a dual-era client reads any
+/// error other than a modern protocol error as "Legacy server", so a `-32602`
+/// on discover would misclassify this server. That holds only for a client
+/// that sends discover WITHOUT its envelope, and such a client is already
+/// malformed: the spec's own discover example carries all three keys, and a
+/// conforming probe never meets this refusal. The exemption protected clients
+/// the spec does not describe, at the price of a MUST.
 ///
-/// For `protocolVersion` specifically, `server/discover` has a SECOND and
-/// independent justification: a client that does not yet know which revisions
-/// this server speaks cannot honestly declare one, and discovery is where it
-/// reads `supportedVersions`. The spec already exempts discover from
-/// version-SUPPORT checking for that reason; requiring the field to be present
-/// there would close the same door from the other side.
-pub const ENVELOPE_EXEMPT_METHODS: &[&str] = &["server/discover", "initialize"];
+/// A DECLARED revision this server does not speak is a different question
+/// with a different list: see [`VERSION_SUPPORT_EXEMPT_METHODS`].
+pub const ENVELOPE_EXEMPT_METHODS: &[&str] = &["initialize"];
+
+/// Methods answered even when their envelope DECLARES a revision this server
+/// does not speak.
+///
+/// `server/discover` must answer a discovery result to such a client, because
+/// that result is where the client reads `supportedVersions` and picks one —
+/// the probe says *"if the server returns a discovery result, it is modern and
+/// the client should select a mutually supported version"*. Refusing it would
+/// deny the client the very list it needs to recover. The envelope must still
+/// be PRESENT ([`ENVELOPE_EXEMPT_METHODS`]); only the value of
+/// `protocolVersion` goes unchecked here.
+///
+/// `initialize` is listed for a different reason: so that its own arm answers
+/// it whatever its envelope declares. The check runs BEFORE the dispatch, and
+/// without this entry an `initialize` carrying a `_meta` that names another
+/// revision would get `-32022` on stdio and the daemon socket, instead of the
+/// `-32601` that says the method is gone. (Over HTTP, header validation has
+/// already refused a request whose declared revision is not served.)
+pub const VERSION_SUPPORT_EXEMPT_METHODS: &[&str] = &["server/discover", "initialize"];
 
 /// The one wording both transports use when the envelope is missing.
 ///

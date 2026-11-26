@@ -162,7 +162,7 @@ def main():
     e = s.call("tools/list", meta=False)
     check("E10", e.get("error", {}).get("code") == -32602, f"no _meta.protocolVersion -> {e.get('error')}")
     e = s.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}, meta=False)
-    check("E11", e.get("error", {}).get("code") == -32022, f"initialize -> {e.get('error')}")
+    check("E11", e.get("error", {}).get("code") == -32601, f"initialize -> {e.get('error')}")
     e = s.call("bridge/nope")
     check("E12", e.get("error", {}).get("code") == -32601, f"unknown method -> {e.get('error')}")
 

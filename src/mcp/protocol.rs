@@ -212,12 +212,65 @@ impl JsonRpcError {
         }
     }
 
+    /// `-32601` for the Legacy `initialize` handshake, which 2026-07-28
+    /// removed.
+    ///
+    /// The code is the one every unimplemented method gets, so the HTTP
+    /// transport answers it `404` like the others. What sets it apart is the
+    /// payload: versioning says a modern-only server *"**SHOULD** name the
+    /// protocol versions it supports in any error it returns to an
+    /// `initialize` request"*, because a Legacy client cannot fall forward and
+    /// this may be the only diagnostic it can show. The message names the
+    /// revision for a human; `data.supported` carries the same list for a
+    /// machine, in the shape of [`Self::unsupported_protocol_version`], and
+    /// `data.requested` echoes what the client asked for.
+    ///
+    /// Spec: `/specification/2026-07-28/basic/versioning` and
+    /// `/specification/2026-07-28/basic/transports/streamable-http`.
+    #[must_use]
+    pub fn initialize_removed(requested: &str) -> Self {
+        Self {
+            code: -32601,
+            message: format!(
+                "Method not found: initialize was removed in MCP {PROTOCOL_VERSION}, the only \
+                 revision this server speaks; open with server/discover"
+            ),
+            data: Some(serde_json::json!({
+                "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": requested,
+            })),
+        }
+    }
+
     #[must_use]
     pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self {
             code: -32602,
             message: msg.into(),
             data: None,
+        }
+    }
+
+    /// `-32602` for a `resources/read` refused for its URI: an unknown scheme,
+    /// a malformed URI, a host that is not configured, and every other reason
+    /// a resource handler refuses the URI it was given (a path that is too
+    /// long or not allowed, a parameter that does not parse).
+    ///
+    /// The name is the spec's case, the one that makes the code a MUST:
+    /// *"If the requested resource does not exist, servers **MUST** return a
+    /// JSON-RPC error with code `-32602` (Invalid Params)."* The code is
+    /// [`Self::invalid_params`]'s; what this adds is `data.uri`, the shape of
+    /// the spec's own example, so a client that sent several reads can tell
+    /// which one the refusal answers. The URI is echoed exactly as received:
+    /// a client matches it against what it sent.
+    ///
+    /// Spec: `/specification/2026-07-28/server/resources`, "Error Handling".
+    #[must_use]
+    pub fn resource_not_found(msg: impl Into<String>, uri: &str) -> Self {
+        Self {
+            code: -32602,
+            message: msg.into(),
+            data: Some(serde_json::json!({ "uri": uri })),
         }
     }
 
@@ -1545,8 +1598,9 @@ pub const PROTOCOL_VERSION: &str = "2026-07-28";
 /// Every revision this server accepts, most-preferred first.
 ///
 /// Modern-only by design (3.0.0). This slice is also the `data.supported`
-/// payload of the `-32022 UnsupportedProtocolVersionError` returned to Legacy
-/// clients that still send `initialize`.
+/// payload of `-32022 UnsupportedProtocolVersionError`, and of the `-32601`
+/// returned to Legacy clients that still send `initialize`
+/// ([`JsonRpcError::initialize_removed`]).
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
 
 /// How long a client may cache a `server/discover` result, in milliseconds.
@@ -2080,6 +2134,59 @@ mod tests {
         assert_eq!(data["requested"], json!(""));
     }
 
+    /// The refusal of `initialize` is an ordinary `-32601` by its code — the
+    /// HTTP transport keys its `404` on that — and still names the revision
+    /// to use, for a human in the message and for a machine in `data`.
+    #[test]
+    fn test_error_initialize_removed() {
+        let error = JsonRpcError::initialize_removed("2025-11-25");
+
+        assert_eq!(
+            error.code,
+            JsonRpcError::method_not_found("initialize").code
+        );
+        assert!(
+            error.message.starts_with("Method not found: initialize"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains(PROTOCOL_VERSION),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("server/discover"),
+            "{}",
+            error.message
+        );
+
+        let data = error.data.expect("the supported list is the diagnostic");
+        assert_eq!(data["supported"], json!(SUPPORTED_PROTOCOL_VERSIONS));
+        assert_eq!(data["requested"], json!("2025-11-25"));
+    }
+
+    /// As for `-32022`: an empty `requested` is still a string.
+    #[test]
+    fn test_error_initialize_removed_empty_requested() {
+        let data = JsonRpcError::initialize_removed("")
+            .data
+            .expect("data payload");
+        assert_eq!(data["requested"], json!(""));
+    }
+
+    /// The URI goes back exactly as it came, whatever it holds: a client
+    /// matches it against the one it sent.
+    #[test]
+    fn test_error_resource_not_found_echoes_the_uri() {
+        let uri = "file://h\u{f4}te/a b?x=\"1\"";
+        let error = JsonRpcError::resource_not_found("no such resource", uri);
+
+        assert_eq!(error.code, -32602);
+        assert_eq!(error.message, "no such resource");
+        assert_eq!(error.data.expect("data.uri"), json!({ "uri": uri }));
+    }
+
     // ============== MCP Types Serialization Tests ==============
 
     #[test]
@@ -2231,9 +2338,9 @@ mod tests {
     ///
     /// The 2025-11-25 / 2025-06-18 / 2024-11-05 ("Legacy") revisions were
     /// dropped deliberately: there is no dual-era maintenance period. The one
-    /// remnant of Legacy is the `initialize` arm that answers `-32022` with
-    /// this very list (see `JsonRpcError::unsupported_protocol_version`),
-    /// because a Legacy client cannot fall forward on its own.
+    /// remnant of Legacy is the `initialize` arm that answers `-32601` with
+    /// this very list (see `JsonRpcError::initialize_removed`), because a
+    /// Legacy client cannot fall forward on its own.
     #[test]
     fn test_supported_protocol_versions_is_modern_only() {
         assert_eq!(PROTOCOL_VERSION, "2026-07-28");

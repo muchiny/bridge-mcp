@@ -1,6 +1,6 @@
 # MCP SSH Bridge - Development Makefile
 
-.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint
+.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance
 
 # ---------------------------------------------------------------------------
 # Guards around optional tooling.
@@ -565,6 +565,18 @@ deps-update:
 e2e-mock:
 	cargo test --test e2e_mock -- --nocapture
 
+# Official MCP conformance suite (`@modelcontextprotocol/conformance`) against
+# the real `serve-http`, for the one revision this server speaks. Not in `ci`:
+# it needs node/npm and the npm registry. The expected failures, each with its
+# reason, are in tests/conformance-baseline.yml; the `conformance-http` CI job
+# runs the same script.
+#
+# `--all-features`, like `test`, so the binary is the one `make test` already
+# built rather than a second multi-GB set of artifacts.
+conformance:
+	cargo build --all-features --bin bridge-mcp
+	scripts/conformance.sh target/debug/bridge-mcp
+
 # Docker-based E2E tests (real SSH, requires docker)
 # Not `e2e-docker: e2e-docker-up`: a failing prerequisite aborts before the
 # recipe body, so a timed-out `up --wait` would skip teardown and leave port
@@ -685,6 +697,7 @@ help:
 	@echo "  bench-save       - Save benchmark baseline"
 	@echo "  bench-compare    - Compare against saved baseline"
 	@echo "  e2e-mock         - Mock-based E2E pipeline tests (fast, no SSH)"
+	@echo "  conformance      - Official MCP conformance suite against serve-http (needs node and npm)"
 	@echo "  e2e-docker       - Docker-based E2E tests (real SSH, requires docker)"
 	@echo "  e2e-docker-up    - Start Docker SSH test server"
 	@echo "  e2e-docker-down  - Stop Docker SSH test server"

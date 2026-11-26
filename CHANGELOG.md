@@ -7,6 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The official MCP conformance suite (`@modelcontextprotocol/conformance`) now
+runs against the Streamable HTTP transport. Its first run found three places
+where this server did not follow revision 2026-07-28: a request with no
+`Origin` header was refused, `server/discover` was answered without its
+`_meta` envelope, and `initialize` was answered `200` with `-32022` where the
+revision asks for `404` with `-32601`. The three are corrected, and each
+correction is a breaking change on the wire.
+
+### Added
+
+- **`make conformance` and the `conformance-http` CI job** run the official
+  suite against the real `bridge-mcp serve-http`, for revision 2026-07-28.
+  Both run `scripts/conformance.sh`. The suite and its whole dependency tree
+  are pinned by `tests/conformance-suite/package-lock.json` and installed
+  with `npm ci`, install scripts disabled; npm and the suite run with an
+  empty environment. The server under test loads
+  `tests/conformance-config.yaml`, whose single host is unreachable, with an
+  empty `HOME` and no SSH agent. The failures the suite is expected to
+  report are listed in `tests/conformance-baseline.yml`, each with its reason
+  and a link: the scenarios that call test fixtures of the suite (`test_*`
+  tools and prompts, `test://` resources), which this server does not ship,
+  and one check that needs a reachable host. A failure that is not listed
+  fails the run, and so does a listed one that passes.
+- **`data.uri` on a refused `resources/read`.** A `-32602` that refuses a
+  `resources/read` for its URI (unknown scheme, malformed URI, host not
+  configured, path not allowed) now carries `data: { "uri": … }`, the URI as
+  received.
+- **Library API:** `JsonRpcError::initialize_removed`,
+  `JsonRpcError::resource_not_found` and
+  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS`.
+
+### Changed
+
+- **Breaking: on the HTTP transport, a request with no `Origin` header is no
+  longer refused.** In 8.0.0 and earlier it got `403 Missing Origin header`, so a
+  client that is not a browser had to invent one. The revision asks for a
+  `403` only when the header is "present and invalid". Now:
+  - an `Origin` that is present must be in `http.allowed_origins`, as before
+    (`403` otherwise). Every `Origin` header of the request is checked, and
+    one that is not readable text is refused;
+  - a request with no `Origin` is served when the `Host` it names (`Host`
+    header, or `:authority` over HTTP/2) is the host of an entry of
+    `http.allowed_origins`. With the default list that is `localhost`,
+    `127.0.0.1` and `[::1]`, on any port. Any other `Host`, and a request
+    with no `Host` at all, is refused `403`. This is what keeps a
+    DNS-rebinding page out of the `GET` routes: its same-origin `GET`
+    carries no `Origin`, and its `Host` is the page's own name.
+
+  Behind a reverse proxy, the `Host` check sees what the proxy sends. A proxy
+  that replaces `Host` with the upstream address (nginx does, unless told
+  `proxy_set_header Host $host`) makes every request look local, and the
+  check then stops nothing: forward the original `Host` and put the public
+  origin in `http.allowed_origins`. This is the one place where this release
+  protects less than 8.0.0, which refused every `Origin`-less request.
+
+  Migration: none for a client that sends an allowlisted `Origin`. A client
+  that sends no `Origin` and reaches the server under another name than
+  the default ones needs that origin in `http.allowed_origins`
+  (`http://bridge.internal`); in 8.0.0 that client was refused as well.
+  The loopback default bind and the refusal of a non-loopback bind without
+  OAuth are unchanged. Neither header is a credential.
+- **Breaking: `server/discover` without its `_meta` envelope is refused
+  `-32602`** (HTTP `400`), like every other request. In 8.0.0 and earlier a discover
+  with no `_meta`, no `protocolVersion` or no `clientCapabilities` was
+  answered with a result. Migration: send the two required keys, as the
+  revision's own example does. On stdio and the daemon socket, a discover
+  whose envelope declares a revision the server does not speak is still
+  answered, since its result is where a client reads `supportedVersions`.
+  Over HTTP the `MCP-Protocol-Version` header is validated first and such a
+  request is `400` with `-32022`, as in 8.0.0.
+- **Breaking: `initialize` is answered `-32601` (Method not found), no longer
+  `-32022`.** Over HTTP the status is `404`, where 8.0.0 answered `200`. The
+  refusal still names what to use: the message says that `initialize` was
+  removed in 2026-07-28 and to open with `server/discover`, and `data` keeps
+  `supported` and `requested`. Migration: a client that matched on `-32022`
+  to detect this case must match on `-32601` and `data.supported`. Over
+  HTTP, an `initialize` POST without the `Mcp-Method` header is refused
+  earlier, `400` with `-32020`, as in 8.0.0.
+- **Breaking (lib API):** `request_meta::missing_required_envelope_field`
+  now reports the missing field for `server/discover` too, where it returned
+  `None`: `request_meta::ENVELOPE_EXEMPT_METHODS` no longer lists that method.
+
 ## [8.0.0] - 2026-11-07
 
 **8.0.0 is a major release because of its breaking changes, and it fixes the

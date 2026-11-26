@@ -97,11 +97,10 @@ impl SessionContext {
     /// `None` — the request declared no capabilities at all — now answers
     /// `false`, and the fail-closed direction is deliberate. C3 refuses such
     /// a request at the dispatch chokepoint, so on the ordinary path this
-    /// arm is unreachable; what still reaches it is the EXEMPT methods
-    /// (`server/discover`, `initialize`), which have no envelope by
-    /// construction. Answering `true` there would hand a capability to a
-    /// client that never claimed one, on precisely the two methods that
-    /// cross the era boundary.
+    /// arm is unreachable; what still reaches it is the one EXEMPT method,
+    /// `initialize`, which has no envelope by construction. Answering `true`
+    /// there would hand a capability to a client that never claimed one, on
+    /// precisely the method that crosses the era boundary.
     ///
     /// An explicit `{}` is a different case and always was: it is an
     /// authoritative declaration of no capabilities, `Some(false)`, not an
@@ -131,11 +130,11 @@ impl SessionContext {
     /// See [`Self::supports_elicitation`] for why an absent envelope is
     /// `false` rather than a fallback.
     ///
-    /// This one has a live caller that depends on the `false`:
-    /// `route_incoming_message` asks it before spending the one-shot
-    /// one-shot roots fetch, and the first request of every Modern session
-    /// is the exempt `server/discover`. A `true` here would spend the latch
-    /// on a probe that cannot fetch.
+    /// This one has a live caller that depends on the `false`: the
+    /// `tools/call` gate (`check_destructive_elicitation` in `server.rs`)
+    /// asks it before answering a root-scoped tool with an `input_required`
+    /// for `roots/list`. A `true` for a request that declared nothing would
+    /// ask a client for roots it never offered.
     #[must_use]
     pub fn supports_roots(&self) -> bool {
         self.request_meta
@@ -225,8 +224,8 @@ mod tests {
     /// grants nothing.
     ///
     /// Not a formality. C3 refuses capability-less requests at dispatch, but
-    /// it EXEMPTS `server/discover` and `initialize`, and those reach this
-    /// accessor with no envelope. This is the test that says what they get.
+    /// it EXEMPTS `initialize`, which reaches this accessor with no envelope.
+    /// This is the test that says what it gets.
     #[test]
     fn an_absent_envelope_grants_nothing() {
         let base = SessionContext::new(dummy_writer_tx());

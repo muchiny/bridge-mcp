@@ -234,12 +234,12 @@ def run_p1(s, H):
     e = s.call_meta("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                     "clientInfo": {"name": "x", "version": "0"}}, None)
     err = e.get("error", {})
-    check("P1-09", err.get("code") == -32022 and err.get("data", {}).get("supported") == ["2026-07-28"]
+    check("P1-09", err.get("code") == -32601 and err.get("data", {}).get("supported") == ["2026-07-28"]
           and err.get("data", {}).get("requested") == "2025-06-18", f"initialize(legacy) -> {err}")
 
     e = s.call_meta("initialize", {"protocolVersion": "2026-07-28", "capabilities": {},
                                     "clientInfo": {"name": "x", "version": "0"}}, None)
-    check("P1-10", e.get("error", {}).get("code") == -32022, f"initialize(current) -> {e.get('error')}")
+    check("P1-10", e.get("error", {}).get("code") == -32601, f"initialize(current) -> {e.get('error')}")
 
     e = s.call_meta("tools/list", {}, None)
     check("P1-11", e.get("error", {}).get("code") == -32602, f"tools/list no _meta -> {e.get('error')}")

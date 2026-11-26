@@ -61,7 +61,7 @@ async fn stdio_serve_responds_to_discover() {
     let mut stdout = BufReader::new(stdout);
 
     // Send server/discover — the 2026-07-28 entry point. `initialize` now
-    // answers -32022 and would fail the serverInfo assertion below.
+    // answers -32601 and would fail the serverInfo assertion below.
     let req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\
         \"params\":{\"_meta\":{\
         \"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\

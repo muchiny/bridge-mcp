@@ -165,9 +165,11 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub oauth: HttpOAuthConfig,
 
-    /// Allowlist of `Origin` headers (anti-DNS-rebinding, MCP 2025-11-25).
-    /// Default: localhost variants only. Production servers MUST list
-    /// their public origin (e.g. `https://app.example.com`).
+    /// Allowlist of origins (anti-DNS-rebinding, MCP 2026-07-28): the
+    /// accepted `Origin` values and, for a request with no `Origin`, the
+    /// hosts accepted in `Host`. Default: localhost variants only.
+    /// Production servers MUST list their public origin (e.g.
+    /// `https://app.example.com`).
     #[serde(default = "default_http_allowed_origins")]
     pub allowed_origins: Vec<String>,
 

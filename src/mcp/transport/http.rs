@@ -51,12 +51,17 @@ use crate::mcp::request_meta::missing_required_envelope_field;
 use crate::mcp::server::McpServer;
 use crate::mcp::session_context::SessionContext;
 
-/// Default allowlist for the `Origin` header — localhost variants only.
+/// Default allowlist of origins — localhost variants only.
 ///
 /// 2026-07-28, Streamable HTTP "Security & Endpoint": *"Servers **MUST**
 /// validate the `Origin` header on all incoming connections to prevent DNS
-/// rebinding attacks."* Production deployments should override this list to
-/// include their public origin.
+/// rebinding attacks. If the `Origin` header is present and invalid, servers
+/// **MUST** respond with HTTP 403 Forbidden."* Production deployments should
+/// override this list to include their public origin.
+///
+/// The same list answers for a request that carries no `Origin`: the `Host`
+/// it was addressed to must be the authority of one of these entries (see
+/// [`origin_guard`]).
 ///
 /// The requirement was previously cited here as "MCP 2025-11-25". It is
 /// current, not inherited: the text above is on the 2026-07-28 transport page.
@@ -86,6 +91,56 @@ fn is_allowed_origin(origin: &str, allowed: &[String]) -> bool {
     })
 }
 
+/// Splits an authority into its host and its port, if it names one:
+/// `localhost:3000` is (`localhost`, `Some("3000")`), `[::1]` is (`[::1]`,
+/// `None`).
+///
+/// `None` for an empty host, an empty or non-numeric port, an unclosed IPv6
+/// bracket, or anything after a closing bracket that is not `:digits`. What
+/// does not parse is refused by [`is_allowed_host`].
+///
+/// This splits, it does not validate a host name: a string with no colon is
+/// returned whole (`localhost@attacker.example`, `localhost/`). Refusing those
+/// is the job of the comparison in [`is_allowed_host`], which is an equality
+/// with an allowlisted host and never a prefix match.
+fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    let host_len = if authority.starts_with('[') {
+        authority.find(']')?.checked_add(1)?
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
+    let (host, rest) = authority.split_at_checked(host_len)?;
+    if host.is_empty() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((host, None));
+    }
+    let port = rest.strip_prefix(':')?;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some((host, Some(port)))
+}
+
+/// Returns true if `host` — the authority a request was addressed to — is the
+/// authority of one of the `allowed` origins.
+///
+/// The scheme of the entry is ignored: a `Host` header carries none. The host
+/// name is compared ASCII case-insensitively, as DNS names are. An entry
+/// without a port admits any port, as [`is_allowed_origin`] does; an entry
+/// with one admits that port only.
+fn is_allowed_host(host: &str, allowed: &[String]) -> bool {
+    let Some((name, port)) = split_authority(host) else {
+        return false;
+    };
+    allowed
+        .iter()
+        .filter_map(|origin| origin.split_once("://"))
+        .filter_map(|(_scheme, authority)| split_authority(authority))
+        .any(|(allowed_name, allowed_port)| {
+            name.eq_ignore_ascii_case(allowed_name)
+                && allowed_port.is_none_or(|wanted| port == Some(wanted))
+        })
+}
+
 /// Configuration for the HTTP transport.
 #[derive(Debug, Clone)]
 pub struct HttpTransportConfig {
@@ -95,9 +150,10 @@ pub struct HttpTransportConfig {
     pub max_body_size: usize,
     /// OAuth configuration (disabled by default).
     pub oauth: OAuthConfig,
-    /// Allowlist of origins for the `Origin` header (anti-DNS-rebinding).
-    /// An empty list means "reject every request that carries an `Origin`",
-    /// which is rarely what you want — see `default_allowed_origins`.
+    /// Allowlist of origins (anti-DNS-rebinding): the values accepted in an
+    /// `Origin` header and, for a request that carries none, the authorities
+    /// accepted in `Host` (see `origin_guard`). An empty list refuses every
+    /// request, which is rarely what you want — see `default_allowed_origins`.
     pub allowed_origins: Vec<String>,
     /// SECURITY: bypass the loopback-or-OAuth check in `serve`. Required only
     /// when intentionally exposing the bridge on a public interface without
@@ -128,33 +184,102 @@ pub struct HttpTransportState {
 
 /// Anti-DNS-rebinding gate (2026-07-28 §"Streamable HTTP / Security & Endpoint").
 ///
-/// Requests with no `Origin` are rejected with HTTP 403 — non-browser MCP
-/// clients on a network attacker's path could otherwise impersonate
-/// loopback callers. Requests with an `Origin` not in the configured
-/// allowlist also receive HTTP 403 with a JSON-RPC error body (no `id`),
-/// as the spec mandates.
+/// **An `Origin` that is present must be allowlisted**, or the request gets
+/// HTTP 403 with a JSON-RPC error body (no `id`): *"If the `Origin` header is
+/// present and invalid, servers **MUST** respond with HTTP 403 Forbidden."*
+///
+/// **A request with no `Origin` is served**, provided the `Host` it was
+/// addressed to is the authority of an allowlisted origin. In 8.0.0 and
+/// earlier it was refused outright, and that broke every client that is not a
+/// browser: the spec asks nothing of an absent `Origin`, MCP clients outside a
+/// browser send none, and neither does the official conformance suite.
+///
+/// The `Host` condition is what keeps the gate closed for the browser request
+/// that carries no `Origin` and whose answer a page can READ: a same-origin
+/// `GET`. That is exactly what a DNS-rebinding page sends — it has rebound
+/// its own name to `127.0.0.1`, so the browser considers the request
+/// same-origin — and its `Host` is the attacker's name, not `localhost`. A
+/// `POST` needs no such help, a browser attaches `Origin` to every one of
+/// them; the `GET` routes (`/health`, `/.well-known/*`) do. The official SDKs
+/// make the same split: absent `Origin` passes, `Host` is validated.
+///
+/// Two limits of that condition:
+///
+/// - A page can still make a browser SEND an `Origin`-less `GET` under an
+///   allowlisted `Host`: a navigation, an `<img>`, a `no-cors` fetch to
+///   `http://127.0.0.1:<port>/health`. It is served, and the answer stays
+///   opaque to the page; at most the page may learn that something answers
+///   on the port. No `GET` route has a side effect.
+/// - The check sees the `Host` the server RECEIVES. Behind a reverse proxy
+///   that replaces it with the upstream address (nginx does by default),
+///   every request arrives as `127.0.0.1:<port>` and a rebound name cannot be
+///   told from a legitimate one. Such a deployment must forward the original
+///   `Host` and allowlist its public origin, or filter `Host` at the proxy.
+///
+/// Neither header is a credential. A client that is not a browser sets both
+/// freely, so this gate stops a hostile PAGE and nothing else: who may reach
+/// the port is decided by the loopback bind and by OAuth (`refuse_unsafe_bind`).
 async fn origin_guard(
     State(state): State<Arc<HttpTransportState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let origin_header = request
-        .headers()
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let allowed = &state.config.allowed_origins;
 
-    match origin_header {
-        Some(o) if is_allowed_origin(&o, &state.config.allowed_origins) => next.run(request).await,
-        Some(o) => {
-            warn!(origin = %o, "Rejected request with invalid Origin header");
-            forbidden(&format!("Origin '{o}' is not allowed"))
-        }
-        None => {
-            warn!("Rejected request with no Origin header");
-            forbidden("Missing Origin header (anti-DNS-rebinding)")
+    // Every `Origin` value, not the first: one header is all a browser sends,
+    // so a second one is not a browser's, and it must not be the value that
+    // escapes the check. A value that is not text is refused as well — read
+    // as "absent" it would take the `Host` path below.
+    let mut has_origin = false;
+    for value in request.headers().get_all(axum::http::header::ORIGIN) {
+        has_origin = true;
+        let Ok(origin) = value.to_str() else {
+            warn!("Rejected request with an unreadable Origin header");
+            return forbidden("Origin header is not valid");
+        };
+        if !is_allowed_origin(origin, allowed) {
+            warn!(origin = %origin, "Rejected request with invalid Origin header");
+            return forbidden(&format!("Origin '{origin}' is not allowed"));
         }
     }
+    if has_origin {
+        return next.run(request).await;
+    }
+
+    // No `Origin`: the request is same-origin with the authority it was
+    // addressed to, so that authority is what must be allowlisted. HTTP/1.1
+    // carries it in `Host`, HTTP/2 in `:authority`, which hyper exposes on the
+    // URI; whichever are present must ALL be allowed, and at least one must be.
+    let mut has_authority = false;
+    let hosts = request
+        .headers()
+        .get_all(axum::http::header::HOST)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .chain(
+            request
+                .uri()
+                .authority()
+                .map(|authority| Some(authority.as_str())),
+        );
+    for host in hosts {
+        has_authority = true;
+        if !host.is_some_and(|h| is_allowed_host(h, allowed)) {
+            warn!(
+                host = host.unwrap_or("<unreadable>"),
+                "Rejected request with no Origin header and a Host that is not allowed"
+            );
+            return forbidden(
+                "Host is not allowed for a request without an Origin header \
+                 (anti-DNS-rebinding); add its origin to http.allowed_origins",
+            );
+        }
+    }
+    if !has_authority {
+        warn!("Rejected request with neither an Origin nor a Host header");
+        return forbidden("Missing Host header (anti-DNS-rebinding)");
+    }
+    next.run(request).await
 }
 
 /// A JSON-RPC error body carried by HTTP `400`.
@@ -251,9 +376,10 @@ fn build_router_inner(
         }
     }
 
-    // Discovery and health endpoints (not behind OAuth, but still
-    // protected by the Origin gate so a malicious cross-origin page
-    // cannot enumerate them).
+    // Discovery and health endpoints (not behind OAuth, but still behind
+    // `origin_guard`, so a malicious page cannot read them: a cross-origin
+    // read carries a foreign `Origin`, and a DNS-rebinding one a foreign
+    // `Host`).
     let discovery_router = Router::new()
         .route("/.well-known/mcp.json", get(handle_mcp_discovery))
         .route(
@@ -1387,9 +1513,9 @@ mod tests {
             .pointer("/error/message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // Named, not merely "some error": with no Origin header this request
-        // is refused by the anti-DNS-rebinding guard long before the parser,
-        // and the test would pass without ever reaching the code it covers.
+        // Named, not merely "some error": a request the anti-DNS-rebinding
+        // guard refuses never reaches the parser, and the test would pass
+        // without ever reaching the code it covers.
         assert!(
             message.contains("duplicate field"),
             "HTTP must refuse it for the SAME reason stdio does, got {value}"
@@ -1456,28 +1582,439 @@ mod tests {
         assert_ne!(response.status(), StatusCode::FORBIDDEN);
     }
 
-    #[tokio::test]
-    async fn test_origin_guard_rejects_no_origin_header() {
-        use axum::body::Body;
-        use axum::http::Request;
-        use tower::ServiceExt;
+    /// A `GET /health` with the given headers and no `Origin`, sent to `uri`.
+    fn health_get(uri: &str, hosts: &[&str]) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().method("GET").uri(uri);
+        for host in hosts {
+            builder = builder.header("host", *host);
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
 
-        // Vuln 1 (audit 2026-05-09): a request with no Origin must be
-        // rejected. The previous behaviour (forwarding unconditionally)
-        // let any non-browser network attacker reach the MCP endpoints.
-        let response = build_test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
-                    .unwrap(),
-            )
+    /// The `error.message` of a JSON-RPC error body, empty if there is none.
+    async fn error_message(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap_or_default();
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
 
+    /// `build_test_router` with `http.allowed_origins` set, as a deployment
+    /// reached under its own name sets it.
+    fn build_test_router_allowing(origins: &[&str]) -> Router {
+        let (server, _default_router) = test_server_and_router();
+        build_router(
+            server,
+            HttpTransportConfig {
+                allowed_origins: origins.iter().map(|origin| (*origin).to_string()).collect(),
+                ..HttpTransportConfig::default()
+            },
+        )
+    }
+
+    /// A request with no `Origin` is SERVED when the `Host` it was addressed
+    /// to is allowlisted: this is every MCP client that is not a browser, and
+    /// the official conformance suite.
+    ///
+    /// In 8.0.0 and earlier it was refused `403 Missing Origin header`. The spec
+    /// asks for a 403 only when the header is "present and invalid".
+    ///
+    /// Asserted on a served `server/discover`, not on "anything but 403": a
+    /// request the guard let through and the handler then refused would pass
+    /// the weaker assertion without proving the client can work.
+    #[tokio::test]
+    async fn test_origin_guard_serves_a_request_without_origin_on_an_allowed_host() {
+        use tower::ServiceExt;
+
+        for host in [
+            "127.0.0.1:3000",
+            "localhost:3000",
+            "[::1]:3000",
+            "LOCALHOST",
+        ] {
+            let mut request = modern_post(
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+            );
+            request.headers_mut().remove("origin");
+            request.headers_mut().insert("host", host.parse().unwrap());
+
+            let response = build_test_router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "Host: {host}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value["result"]["supportedVersions"],
+                serde_json::json!(["2026-07-28"]),
+                "Host: {host}: {value}"
+            );
+        }
+    }
+
+    /// The DNS-rebinding request the `Host` condition exists for: a
+    /// same-origin browser `GET`, which carries no `Origin`, addressed to the
+    /// attacker's own name rebound to this machine. Every `GET` route is
+    /// covered, since these are the routes a browser reaches without `Origin`.
+    #[tokio::test]
+    async fn test_origin_guard_refuses_a_rebinding_get_on_every_get_route() {
+        use tower::ServiceExt;
+
+        for route in [
+            "/health",
+            "/.well-known/mcp.json",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/mcp",
+        ] {
+            let response = build_test_router()
+                .oneshot(health_get(route, &["attacker.example.com:3000"]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET {route}");
+            // The wording is the one README's troubleshooting entry quotes,
+            // and it names the key an operator has to edit.
+            let message = error_message(response).await;
+            assert!(
+                message.starts_with("Host is not allowed for a request without an Origin header")
+                    && message.contains("http.allowed_origins"),
+                "GET {route}: {message}"
+            );
+        }
+    }
+
+    /// The same `GET`, addressed to this server under its own name, is served.
+    /// Without this, the previous test is equally satisfied by a guard that
+    /// refuses every request.
+    #[tokio::test]
+    async fn test_origin_guard_serves_a_get_without_origin_on_an_allowed_host() {
+        use tower::ServiceExt;
+
+        let response = build_test_router()
+            .oneshot(health_get("/health", &["127.0.0.1:3000"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Lookalike and malformed `Host` values are refused. Each of these would
+    /// be accepted by a prefix or substring comparison.
+    #[tokio::test]
+    async fn test_origin_guard_refuses_lookalike_hosts() {
+        use tower::ServiceExt;
+
+        for host in [
+            "localhost.attacker.example.com",
+            "localhost.attacker.example.com:3000",
+            "attacker.example.com.localhost.evil",
+            "127.0.0.1.attacker.example.com",
+            "localhost:3000.attacker.example.com",
+            "localhost@attacker.example.com",
+            "attacker.example.com@localhost",
+            "localhost:",
+            "localhost:3000:1",
+            "[::1",
+            "[::1]x",
+            "[::2]:3000",
+            "",
+        ] {
+            let response = build_test_router()
+                .oneshot(health_get("/health", &[host]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "Host: {host:?}");
+        }
+    }
+
+    /// No `Origin` and nothing naming the authority either: refused. There is
+    /// nothing to check, and a request that cannot be checked is not served.
+    #[tokio::test]
+    async fn test_origin_guard_refuses_a_request_with_neither_origin_nor_host() {
+        use tower::ServiceExt;
+
+        let response = build_test_router()
+            .oneshot(health_get("/health", &[]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let message = error_message(response).await;
+        assert!(message.starts_with("Missing Host header"), "{message}");
+    }
+
+    /// `http.allowed_origins` is the list for BOTH halves of the guard, and
+    /// setting it replaces the default instead of adding to it.
+    ///
+    /// Every other guard test runs on the default list. A deployment reached
+    /// under a name sets its own, and what it relies on is pinned here: an
+    /// entry with a port admits that port only, an entry without one admits
+    /// any, the loopback names of the default stop being accepted, and an
+    /// empty list refuses every request.
+    #[tokio::test]
+    async fn test_origin_guard_follows_a_configured_allowlist() {
+        use tower::ServiceExt;
+
+        const ALLOWED: &[&str] = &["https://bridge.example.com:8443", "http://internal.example"];
+        let with_origin = |host: &str, origin: &'static str| {
+            let mut request = health_get("/health", &[host]);
+            request
+                .headers_mut()
+                .insert("origin", axum::http::HeaderValue::from_static(origin));
+            request
+        };
+
+        let served = [
+            health_get("/health", &["bridge.example.com:8443"]),
+            health_get("/health", &["internal.example"]),
+            health_get("/health", &["internal.example:9000"]),
+            // A present Origin decides alone, whatever the Host.
+            with_origin("attacker.example.com", "https://bridge.example.com:8443"),
+            with_origin("attacker.example.com", "http://internal.example:9000"),
+        ];
+        for request in served {
+            let shape = format!("{:?}", request.headers());
+            let response = build_test_router_allowing(ALLOWED)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{shape}");
+        }
+
+        let refused = [
+            // The port of the entry is part of it.
+            health_get("/health", &["bridge.example.com"]),
+            health_get("/health", &["bridge.example.com:443"]),
+            with_origin("bridge.example.com:8443", "https://bridge.example.com"),
+            // The default list is gone, not extended.
+            health_get("/health", &["127.0.0.1:3000"]),
+            health_get("/health", &["localhost"]),
+            with_origin("bridge.example.com:8443", "http://localhost"),
+        ];
+        for request in refused {
+            let shape = format!("{:?}", request.headers());
+            let response = build_test_router_allowing(ALLOWED)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{shape}");
+        }
+
+        for request in [
+            health_get("/health", &["127.0.0.1:3000"]),
+            with_origin("127.0.0.1:3000", "http://localhost"),
+        ] {
+            let shape = format!("{:?}", request.headers());
+            let response = build_test_router_allowing(&[])
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "an empty list admits nothing: {shape}"
+            );
+        }
+    }
+
+    /// Every authority the request names must be allowed, not just one of
+    /// them: a second `Host` header, or an HTTP/2 `:authority` (which hyper
+    /// exposes on the URI) that disagrees with `Host`.
+    #[tokio::test]
+    async fn test_origin_guard_checks_every_authority_the_request_names() {
+        use tower::ServiceExt;
+
+        let refused = [
+            health_get("/health", &["127.0.0.1:3000", "attacker.example.com"]),
+            health_get("/health", &["attacker.example.com", "127.0.0.1:3000"]),
+            health_get("http://attacker.example.com/health", &[]),
+            health_get("http://attacker.example.com/health", &["127.0.0.1:3000"]),
+            health_get("http://127.0.0.1:3000/health", &["attacker.example.com"]),
+        ];
+        for request in refused {
+            let shape = format!("{} {:?}", request.uri(), request.headers());
+            let response = build_test_router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{shape}");
+        }
+
+        let served = [
+            health_get("http://127.0.0.1:3000/health", &[]),
+            health_get("http://localhost:3000/health", &["127.0.0.1:3000"]),
+        ];
+        for request in served {
+            let shape = format!("{} {:?}", request.uri(), request.headers());
+            let response = build_test_router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{shape}");
+        }
+    }
+
+    /// An `Origin` that is present decides alone. An allowed `Host` does not
+    /// rescue a foreign `Origin`, and a foreign `Host` does not sink an
+    /// allowed one: a page of an allowlisted origin may address this server
+    /// under any name, and every deployment that works on 8.0.0 keeps working.
+    #[tokio::test]
+    async fn test_origin_guard_lets_a_present_origin_decide_alone() {
+        use tower::ServiceExt;
+
+        let mut foreign_origin = health_get("/health", &["127.0.0.1:3000"]);
+        foreign_origin
+            .headers_mut()
+            .insert("origin", "http://attacker.example.com".parse().unwrap());
+        let response = build_test_router().oneshot(foreign_origin).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let mut allowed_origin = health_get("/health", &["bridge.internal.example:3000"]);
+        allowed_origin
+            .headers_mut()
+            .insert("origin", "http://localhost:5173".parse().unwrap());
+        let response = build_test_router().oneshot(allowed_origin).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// An `Origin` that cannot be read is refused, not treated as absent: read
+    /// as absent it would be served on the strength of its `Host`.
+    #[tokio::test]
+    async fn test_origin_guard_refuses_an_unreadable_origin() {
+        use tower::ServiceExt;
+
+        let mut request = health_get("/health", &["127.0.0.1:3000"]);
+        request.headers_mut().insert(
+            "origin",
+            axum::http::HeaderValue::from_bytes(b"http://localhost\xff").unwrap(),
+        );
+        let response = build_test_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A second `Origin` header cannot ride on an allowed first one, in
+    /// either order.
+    #[tokio::test]
+    async fn test_origin_guard_checks_every_origin_header() {
+        use tower::ServiceExt;
+
+        for origins in [
+            ["http://localhost:5173", "http://attacker.example.com"],
+            ["http://attacker.example.com", "http://localhost:5173"],
+        ] {
+            let mut request = health_get("/health", &["127.0.0.1:3000"]);
+            for origin in origins {
+                request
+                    .headers_mut()
+                    .append("origin", origin.parse().unwrap());
+            }
+            let response = build_test_router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origins:?}");
+        }
+    }
+
+    /// An allowlist entry that names a port admits that port only; one that
+    /// names none admits any, as it does for `Origin`.
+    #[test]
+    fn test_is_allowed_host_honours_the_port_of_the_entry() {
+        let allowed = vec![
+            "https://app.example.com:8443".to_string(),
+            "http://localhost".to_string(),
+        ];
+        assert!(is_allowed_host("app.example.com:8443", &allowed));
+        assert!(is_allowed_host("APP.Example.com:8443", &allowed));
+        assert!(!is_allowed_host("app.example.com", &allowed));
+        assert!(!is_allowed_host("app.example.com:443", &allowed));
+        assert!(is_allowed_host("localhost", &allowed));
+        assert!(is_allowed_host("localhost:1", &allowed));
+        assert!(!is_allowed_host("example.com:8443", &allowed));
+    }
+
+    /// An empty allowlist admits nothing, and an entry with no scheme is not
+    /// an origin: it names no host to accept.
+    #[test]
+    fn test_is_allowed_host_admits_nothing_it_was_not_given() {
+        assert!(!is_allowed_host("localhost:3000", &[]));
+        assert!(!is_allowed_host("localhost", &["localhost".to_string()]));
+        assert!(!is_allowed_host("", &["http://".to_string()]));
+    }
+
+    #[test]
+    fn test_split_authority() {
+        assert_eq!(split_authority("localhost"), Some(("localhost", None)));
+        assert_eq!(
+            split_authority("localhost:3000"),
+            Some(("localhost", Some("3000")))
+        );
+        assert_eq!(split_authority("[::1]"), Some(("[::1]", None)));
+        assert_eq!(split_authority("[::1]:3000"), Some(("[::1]", Some("3000"))));
+        for malformed in [
+            "",
+            ":3000",
+            "localhost:",
+            "localhost:x",
+            "a:1:2",
+            "[::1",
+            "[::1]x",
+        ] {
+            assert_eq!(split_authority(malformed), None, "{malformed:?}");
+        }
+    }
+
+    /// What `is_allowed_host` admits on the default list, restated without
+    /// `split_authority`: one of the three loopback names, in any case, alone
+    /// or followed by `:` and digits. Nothing before, nothing after.
+    fn is_default_loopback_authority(host: &str) -> bool {
+        ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| {
+            host.get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && host.get(name.len()..).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.strip_prefix(':').is_some_and(|port| {
+                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+        })
+    }
+
+    proptest::proptest! {
+        /// The `Host` gate admits exactly the loopback authorities, for ANY
+        /// input: no panic on a string that is not a header value, and no
+        /// string outside the set gets in by prefix, suffix or lookalike.
+        ///
+        /// Two generators, because an arbitrary string almost never comes
+        /// near an accepted shape: the second starts from a real loopback
+        /// name and damages it at both ends.
+        #[test]
+        fn is_allowed_host_admits_exactly_the_loopback_authorities(
+            host in proptest::prop_oneof![
+                "\\PC*",
+                "[.@x\\[]{0,2}([lL][oO][cC][aA][lL][hH][oO][sS][tT]|127\\.0\\.0\\.1|\\[::1\\]|\\[::1)(:[0-9]{0,5})?[.@:x/\\]]{0,2}",
+            ],
+        ) {
+            proptest::prop_assert_eq!(
+                is_allowed_host(&host, &default_allowed_origins()),
+                is_default_loopback_authority(&host),
+                "{:?}",
+                host
+            );
+        }
+
+        /// An entry that names a port admits that port and no other; the same
+        /// host without a port, or a longer name ending the same way, is
+        /// refused.
+        #[test]
+        fn is_allowed_host_matches_the_port_of_a_ported_entry(
+            wanted in 0u32..=65_535,
+            got in 0u32..=65_535,
+        ) {
+            let allowed = [format!("https://bridge.example.com:{wanted}")];
+            proptest::prop_assert_eq!(
+                is_allowed_host(&format!("bridge.example.com:{got}"), &allowed),
+                wanted == got
+            );
+            proptest::prop_assert!(!is_allowed_host("bridge.example.com", &allowed));
+            // Built outside the macro: `prop_assert!` turns its condition into
+            // a format string, and the braces of an inner `format!` with it.
+            let longer_name = format!("bridge.example.com.attacker.example:{wanted}");
+            proptest::prop_assert!(!is_allowed_host(&longer_name, &allowed));
+        }
     }
 
     #[tokio::test]
@@ -2030,8 +2567,7 @@ mod tests {
     /// So the assertion is `-32020`, and asserting it is what makes the
     /// ORDERING observable from outside: with the checks the other way round
     /// this same request answers `-32022` and the test reds. Until this
-    /// landed, the HTTP path answered `-32022` and was non-conformant, which
-    /// `handle_initialize`'s doc comment said in as many words.
+    /// landed, the HTTP path answered `-32022` and was non-conformant.
     #[tokio::test]
     async fn test_legacy_initialize_over_http_is_400_and_32020_not_32022() {
         use axum::body::Body;
@@ -2067,6 +2603,102 @@ mod tests {
              means the two checks are the wrong way round, which the \\
              compatibility matrix resolves against: {json}"
         );
+    }
+
+    /// The other `initialize`: one whose headers ARE the modern ones, so
+    /// header validation has nothing to refuse and the request reaches
+    /// dispatch. `initialize` does not exist in 2026-07-28, and Streamable
+    /// HTTP leaves no choice for a method the server does not implement:
+    /// `404 Not Found` and `-32601`.
+    ///
+    /// In 8.0.0 and earlier this answered `200` and `-32022`, i.e. as a server that
+    /// implements `initialize` and merely dislikes the version. The official
+    /// conformance suite fails that
+    /// (`sep-2575-http-server-method-not-found-404-initialize`).
+    ///
+    /// The revision is still named, in the message and in `data.supported`:
+    /// that half is what a Legacy client can show its user.
+    #[tokio::test]
+    async fn test_initialize_with_modern_headers_is_404_and_names_the_revision() {
+        use tower::ServiceExt;
+
+        let bodies = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1.0.0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        ];
+        for body in bodies {
+            let response = build_test_router()
+                .oneshot(modern_post(body))
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], serde_json::json!(-32601), "{json}");
+            assert_eq!(
+                json["error"]["data"]["supported"],
+                serde_json::json!(["2026-07-28"]),
+                "{json}"
+            );
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("2026-07-28") && m.contains("server/discover")),
+                "{json}"
+            );
+        }
+    }
+
+    /// `server/discover` without its envelope is malformed like any other
+    /// request: `400 Bad Request` and `-32602`, for each of the three ways to
+    /// omit it. The headers are the modern ones, so the refusal is the
+    /// envelope's and not header validation's.
+    ///
+    /// In 8.0.0 and earlier a bare discover was answered `200` with a result. The
+    /// official conformance suite checks these three shapes on this very
+    /// method (`sep-2575-request-meta-invalid-*`,
+    /// `sep-2575-http-server-meta-invalid-400`).
+    #[tokio::test]
+    async fn test_discover_without_its_envelope_is_400_and_32602() {
+        use tower::ServiceExt;
+
+        let bodies = [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
+                "protocolVersion",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                "protocolVersion",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+                "clientCapabilities",
+            ),
+        ];
+        for (body, missing) in bodies {
+            let response = build_test_router()
+                .oneshot(modern_post(body))
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], serde_json::json!(-32602), "{json}");
+            assert_eq!(json["id"], serde_json::json!(1), "{json}");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(missing)),
+                "the refusal names the missing key `{missing}`: {json}"
+            );
+        }
     }
 
     /// A missing `Mcp-Method` on an otherwise well-formed Modern request.

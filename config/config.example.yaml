@@ -746,6 +746,12 @@ tool_groups:
 # http:
 #   bind: "127.0.0.1:3000"
 #   max_body_size: 1048576       # 1 MiB
+#   # DNS-rebinding protection. An `Origin` header must be one of these; a
+#   # request with no `Origin` (any client that is not a browser) must name
+#   # the host of one of these in `Host`. Default: localhost, 127.0.0.1 and
+#   # [::1], http and https, any port. Setting the key REPLACES that default.
+#   # Behind a reverse proxy, have it forward the original `Host` (nginx:
+#   # `proxy_set_header Host $host`) and list the public origin here.
 #   allowed_origins:
 #     - "https://app.example.com"
 #   oauth:

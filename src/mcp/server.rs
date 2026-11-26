@@ -27,7 +27,9 @@ use super::completion_provider::{DefaultCompletionProvider, MAX_COMPLETIONS};
 use super::logger::McpLogger;
 use super::progress::ProgressReporter;
 use super::protocol::{JsonRpcMessage, RootEntry, RootsListResult};
-use super::request_meta::{ENVELOPE_EXEMPT_METHODS, RequestMeta, missing_required_envelope_field};
+use super::request_meta::{
+    RequestMeta, VERSION_SUPPORT_EXEMPT_METHODS, missing_required_envelope_field,
+};
 use super::request_state::{RequestStateSigner, params_digest};
 use super::session_context::SessionContext;
 use super::subscriptions::{NotificationTopic, SubscriptionRegistry, SubscriptionsListenParams};
@@ -2482,16 +2484,18 @@ impl McpServer {
         // pick another. Collapsing them would hand a recoverable client the
         // unrecoverable message.
         //
-        // The same two methods are exempt, for the same reason and one extra.
+        // Two methods are exempt from THIS check, and the list is not the one
+        // the presence gate above uses (`VERSION_SUPPORT_EXEMPT_METHODS`).
         // `server/discover` must answer a DISCOVERY RESULT even to a client
         // declaring a version this server does not speak, because that result
         // is where the client reads `supportedVersions` and picks one — the
         // probe says "if the server returns a discovery result, it is modern
         // and the client should select a mutually supported version".
         // Refusing it would deny the client the very list it needs to
-        // recover. `initialize` already answers -32022 from its own arm,
-        // carrying the Legacy-shaped `requested`.
-        if !ENVELOPE_EXEMPT_METHODS.contains(&request.method.as_str())
+        // recover. Its envelope must still be present: C3 above has already
+        // refused a discover without one. `initialize` is refused from its
+        // own arm, whatever revision it names.
+        if !VERSION_SUPPORT_EXEMPT_METHODS.contains(&request.method.as_str())
             && let Some(declared) = request_meta.protocol_version.as_deref()
             && !SUPPORTED_PROTOCOL_VERSIONS.contains(&declared)
         {
@@ -2818,8 +2822,9 @@ impl McpServer {
     /// `notifications/initialized` no longer exist — `server/discover` opens
     /// the connection instead (see `handle_discover`).
     ///
-    /// The arm is kept, rather than falling through to `-32601 Method not
-    /// found`, because a Legacy client cannot fall *forward* on its own. The
+    /// The arm is kept, rather than falling through to the generic `-32601
+    /// Method not found`, because a Legacy client cannot fall *forward* on its
+    /// own and the generic refusal names no revision. The
     /// spec's compatibility contract is a client-side probe
     /// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
     /// Compatibility"): *"Clients supporting both modern and legacy MCP
@@ -2840,34 +2845,31 @@ impl McpServer {
     /// *contain*, not which code it carries; `data.supported` is that naming,
     /// in machine-readable form.
     ///
-    /// **Which code is transport-dependent, and this function is only correct
-    /// for stdio.** The Compatibility Matrix addresses this exact row —
-    /// Legacy client, Modern server — and splits it by transport: *"stdio: the
-    /// server rejects `initialize` with a JSON-RPC error; the exact code is
-    /// implementation-defined (`initialize` is an unknown method and the
-    /// request also lacks the required `_meta` fields). HTTP: the request is
-    /// missing the required headers and is rejected per server validation with
-    /// `400 Bad Request`."*
+    /// **The code is `-32601`, on every transport.** The Compatibility Matrix
+    /// addresses this exact row — Legacy client, Modern server — and splits it
+    /// by transport: *"stdio: the server rejects `initialize` with a JSON-RPC
+    /// error; the exact code is implementation-defined (`initialize` is an
+    /// unknown method and the request also lacks the required `_meta` fields).
+    /// HTTP: the request is missing the required headers and is rejected per
+    /// server validation with `400 Bad Request`."*
     ///
-    /// So on stdio the code is unconstrained and `-32022` is a free, strictly
-    /// more informative choice. Over HTTP the matrix resolves it to Server
-    /// Validation, i.e. `-32020 HeaderMismatch` — a Legacy `initialize` POST
-    /// carries no `Mcp-Method`, and a missing required standard header is a
-    /// validation failure that **MUST** be answered `400` plus that code.
+    /// Over HTTP that leaves two cases. A Legacy `initialize` POST carries no
+    /// `Mcp-Method`, and `check_modern_headers` in `transport::http` refuses it
+    /// before dispatch with `400` and `-32020 HeaderMismatch`: it never reaches
+    /// this arm. A POST that DOES carry the modern headers reaches it, and for
+    /// that one Streamable HTTP leaves no choice: *"If the server does not
+    /// implement the requested RPC method, it **MUST** respond with `404 Not
+    /// Found` and a JSON-RPC error with code `-32601` (`Method not found`)."*
+    /// `handle_post` turns the `-32601` into the `404`.
     ///
-    /// Not because `-32022` would VIOLATE something: that clause used to stand
-    /// here and it overshot. A Legacy client at 2025-06-18 or later does send
-    /// `MCP-Protocol-Version`, so its POST trips both MUSTs at once — missing
-    /// header AND unsupported version — and the spec states no precedence
-    /// between them. The matrix is what settles it, not a prohibition.
-    ///
-    /// `check_modern_headers` in `transport::http` implements that, rejecting
-    /// before dispatch reaches this arm.
-    ///
-    /// This paragraph carried the `-32020` claim UNCITED for a release cycle,
-    /// which is how invented protocol ships. The code is
-    /// `HEADER_MISMATCH = -32020` in the published schema, and its provenance
-    /// now lives with the constant.
+    /// In 8.0.0 and earlier this arm answered `-32022`, on the reasoning that stdio
+    /// leaves the code free and that code is more informative. Over HTTP it
+    /// went out as `200`, i.e. as a server that implements `initialize` and
+    /// merely dislikes the version — the official conformance suite
+    /// (`sep-2575-http-server-method-not-found-404-initialize`) fails that.
+    /// One code on both transports, and the informative part moved into the
+    /// message and `data` (`JsonRpcError::initialize_removed`), which is where
+    /// the SHOULD above puts it.
     ///
     /// The requested version is read straight off the raw `Value` rather than
     /// through `InitializeParams`, so a payload that fails deserialization —
@@ -2885,7 +2887,7 @@ impl McpServer {
              (use server/discover)"
         );
 
-        JsonRpcResponse::error(id, JsonRpcError::unsupported_protocol_version(requested))
+        JsonRpcResponse::error(id, JsonRpcError::initialize_removed(requested))
     }
 
     async fn handle_tools_list(
@@ -3715,12 +3717,16 @@ impl McpServer {
                 // and `-32602` was actively harmful. A dedicated
                 // `-32000..=-32099` code with `error.data.retryAfter` is
                 // filed for 3.0.0.
+                //
+                // Both `-32602` arms carry `data.uri`, the shape of the spec's
+                // example for a resource that does not exist (Resources,
+                // "Error Handling").
                 let error = match &e {
                     crate::error::BridgeError::McpInvalidRequest(msg) => {
-                        JsonRpcError::invalid_params(msg.clone())
+                        JsonRpcError::resource_not_found(msg.clone(), &read_params.uri)
                     }
                     crate::error::BridgeError::UnknownHost { .. } => {
-                        JsonRpcError::invalid_params(e.to_string())
+                        JsonRpcError::resource_not_found(e.to_string(), &read_params.uri)
                     }
                     _ => JsonRpcError::internal_error(e.to_string()),
                 };
@@ -4748,18 +4754,18 @@ mod tests {
         );
     }
 
-    /// A Legacy client that still opens with `initialize` gets `-32022` with
-    /// the supported-version list — not `-32601`, and not a fake handshake.
+    /// A Legacy client that still opens with `initialize` gets `-32601` — the
+    /// method does not exist in 2026-07-28 — and the refusal names the revision
+    /// that does work, in the message and in `data.supported`. Not a fake
+    /// handshake, and not the bare "Method not found: initialize" the generic
+    /// arm would give.
     ///
-    /// The arm exists at all because of the 2026-07-28 client-side probe
-    /// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
-    /// Compatibility"): a dual-era client sends `server/discover` first, and
-    /// reads "discovery result = modern", "specific modern protocol error =
-    /// modern but wrong version", "anything else = legacy". A Legacy-only
-    /// client never probes; `-32022` is the only response that tells it which
-    /// revision would have worked.
+    /// A dual-era client never sees this: it probes with `server/discover`
+    /// first (`/specification/2026-07-28/basic/transports/stdio`, "Backward
+    /// Compatibility"). A Legacy-only client never probes, so this error is
+    /// the only place it can learn which revision would have worked.
     #[tokio::test]
-    async fn test_legacy_initialize_returns_unsupported_protocol_version() {
+    async fn test_legacy_initialize_is_method_not_found_and_names_the_revision() {
         let server = create_test_server();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -4776,8 +4782,17 @@ mod tests {
 
         assert!(response.result.is_none(), "initialize must not succeed");
         let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
-        assert_eq!(error.message, "Unsupported protocol version");
+        assert_eq!(error.code, -32601);
+        assert!(
+            error.message.starts_with("Method not found: initialize"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("2026-07-28") && error.message.contains("server/discover"),
+            "the message is all a Legacy client may show its user: {}",
+            error.message
+        );
 
         let data = error.data.expect("data payload");
         assert_eq!(data["supported"], json!(["2026-07-28"]));
@@ -4803,11 +4818,11 @@ mod tests {
         let response = server.handle_request(request).await;
 
         let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
+        assert_eq!(error.code, -32601);
         assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
     }
 
-    /// No params at all: still `-32022`, with an empty `requested`.
+    /// No params at all: still `-32601`, with an empty `requested`.
     #[tokio::test]
     async fn test_legacy_initialize_without_params() {
         let server = create_test_server();
@@ -4821,7 +4836,7 @@ mod tests {
         let response = server.handle_request(request).await;
 
         let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
+        assert_eq!(error.code, -32601);
         assert_eq!(error.data.unwrap()["requested"], json!(""));
     }
 
@@ -4868,7 +4883,7 @@ mod tests {
             .await
             .expect("only subscriptions/listen answers nothing");
 
-        assert_eq!(response.error.expect("must error").code, -32022);
+        assert_eq!(response.error.expect("must error").code, -32601);
         assert!(
             !session.supports_elicitation(),
             "a rejected handshake granted elicitation"
@@ -11459,6 +11474,40 @@ rbac:
         assert!(response.error.is_none());
     }
 
+    /// A `resources/read` whose URI names nothing this server can read is
+    /// `-32602`, never an empty `contents`, and the error carries the URI it
+    /// answers in `data.uri` — exactly as received, since a client matches it
+    /// against what it sent.
+    ///
+    /// Two URIs because two arms produce the refusal: an unknown scheme
+    /// (`McpInvalidRequest`) and a host that is not configured (`UnknownHost`).
+    #[tokio::test]
+    async fn a_resource_that_does_not_exist_is_32602_and_names_its_uri() {
+        let server = create_test_server();
+        for uri in [
+            "test://nonexistent-resource-for-conformance-testing",
+            "file://no-such-host/etc/hostname",
+        ] {
+            let response = server
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(1)),
+                    method: "resources/read".to_string(),
+                    params: Some(params_declaring_nothing(json!({ "uri": uri }))),
+                })
+                .await;
+
+            assert!(response.result.is_none(), "{uri}: {:?}", response.result);
+            let error = response.error.expect("a refusal");
+            assert_eq!(error.code, -32602, "{uri}: {error:?}");
+            assert_eq!(
+                error.data.expect("data.uri")["uri"],
+                json!(uri),
+                "{uri}: the URI is echoed as received"
+            );
+        }
+    }
+
     // ============== Build Server Extensions Tests ==============
 
     #[tokio::test]
@@ -12104,35 +12153,77 @@ rbac:
         );
     }
 
-    /// EXEMPTION 1, and its reason is an interop contract rather than
-    /// convenience.
+    /// `server/discover` is NOT exempt: its envelope is required like any
+    /// other request's, and each of the three ways to omit it is `-32602`.
     ///
-    /// The client-side probe reads "a discovery result = modern", "a specific
-    /// modern protocol error = modern but wrong version", and "other errors =
-    /// LEGACY, fall back to `initialize`". A `-32602` is an "other error", so
-    /// gating discover would make every dual-era client classify this Modern
-    /// server as Legacy, send `initialize`, get `-32022`, and give up.
-    ///
-    /// Asserted on the RESULT, not on "no error": a server that answered
-    /// `-32601` would also have `error.is_some()` false-negative-free but
-    /// would fail the probe just the same.
+    /// It was exempt in 8.0.0 and earlier, on the reasoning that a dual-era client
+    /// reads a `-32602` on its probe as "Legacy server". Only a client that
+    /// probes WITHOUT its envelope meets that refusal, and the per-request
+    /// protocol fields table carves out no method: "A request missing any
+    /// required field is malformed; the server MUST reject it with JSON-RPC
+    /// error code -32602". The official conformance suite checks exactly
+    /// these three shapes on `server/discover`
+    /// (`sep-2575-request-meta-invalid-missing-meta`,
+    /// `-missing-protocol-version`, `-missing-client-capabilities`).
     #[tokio::test]
-    async fn server_discover_is_exempt_so_the_client_probe_still_works() {
+    async fn server_discover_without_its_envelope_is_refused_like_any_request() {
         let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "server/discover".to_string(),
-            params: None,
-        };
+        let shapes = [
+            ("no params", None, "protocolVersion"),
+            (
+                "no protocolVersion",
+                Some(json!({
+                    "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
+                })),
+                "protocolVersion",
+            ),
+            (
+                "no clientCapabilities",
+                Some(json!({
+                    "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+                })),
+                "clientCapabilities",
+            ),
+        ];
 
-        let response = server.handle_request(request).await;
-        assert!(
-            response.error.is_none(),
-            "a bare server/discover must not be refused — the probe reads any \
-             error other than -32022 as `this server is Legacy`: {:?}",
-            response.error
-        );
+        for (shape, params, missing) in shapes {
+            let response = server
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(1)),
+                    method: "server/discover".to_string(),
+                    params,
+                })
+                .await;
+            assert!(
+                response.result.is_none(),
+                "{shape}: discover must not answer"
+            );
+            let error = response.error.expect("a malformed discover is refused");
+            assert_eq!(error.code, -32602, "{shape}: {error:?}");
+            assert!(
+                error.message.contains(missing),
+                "{shape}: the refusal names the missing key: {}",
+                error.message
+            );
+        }
+    }
+
+    /// The other half: a discover that DOES carry its envelope is answered
+    /// with a discovery RESULT, which is what the client-side probe reads as
+    /// "this server is modern".
+    #[tokio::test]
+    async fn server_discover_with_its_envelope_answers_the_client_probe() {
+        let server = create_test_server();
+        let response = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "server/discover".to_string(),
+                params: Some(params_declaring_nothing(json!({}))),
+            })
+            .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
         assert_eq!(
             response.result.expect("a discovery result")["resultType"],
             json!("complete"),
@@ -12140,7 +12231,7 @@ rbac:
         );
     }
 
-    /// EXEMPTION 2, failing in the opposite direction from exemption 1.
+    /// THE exemption: `initialize`.
     ///
     /// A Legacy client has no `_meta` by construction — it predates the
     /// envelope. Versioning says a modern-only server SHOULD name the
@@ -12168,11 +12259,13 @@ rbac:
             .error
             .expect("Legacy initialize is still refused, just not by C3");
         assert_eq!(
-            error.code, -32022,
+            error.code, -32601,
             "C3 must not shadow the one error a Legacy client can act on: {error:?}"
         );
         assert_eq!(
-            error.data.expect("-32022 must carry the supported list")["supported"],
+            error
+                .data
+                .expect("the refusal must carry the supported list")["supported"],
             json!(["2026-07-28"]),
             "the SHOULD is about NAMING the versions, so the payload is the test"
         );
@@ -12302,7 +12395,7 @@ rbac:
                 jsonrpc: "2.0".to_string(),
                 id: Some(json!(1)),
                 method: "server/discover".to_string(),
-                params: None,
+                params: Some(params_declaring_nothing(json!({}))),
             })
             .await
             .result
@@ -12342,7 +12435,7 @@ rbac:
                 jsonrpc: "2.0".to_string(),
                 id: Some(json!(1)),
                 method: "server/discover".to_string(),
-                params: None,
+                params: Some(params_declaring_nothing(json!({}))),
             })
             .await
             .result
@@ -12448,8 +12541,9 @@ rbac:
     }
 
     /// `server/discover` answers a DISCOVERY RESULT even to a client declaring
-    /// a revision this server does not speak, and the exemption is not
-    /// symmetry with the capability gate — it has its own reason.
+    /// a revision this server does not speak. That is its entry in
+    /// `VERSION_SUPPORT_EXEMPT_METHODS`, a different list from the envelope
+    /// gate's, with its own reason.
     ///
     /// The discovery result is where a client reads `supportedVersions` and
     /// picks one; the probe says "if the server returns a discovery result, it
@@ -12464,8 +12558,14 @@ rbac:
             jsonrpc: "2.0".to_string(),
             id: Some(json!(1)),
             method: "server/discover".to_string(),
+            // A COMPLETE envelope whose revision is wrong. Both keys must be
+            // present — a discover missing one is refused `-32602` like any
+            // request — so what this pins is that the VALUE goes unchecked.
             params: Some(json!({
-                "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" }
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "1999-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
             })),
         };
 
@@ -12479,6 +12579,43 @@ rbac:
             response.result.expect("a discovery result")["supportedVersions"],
             json!(["2026-07-28"]),
             "and the list is the whole point of answering"
+        );
+    }
+
+    /// `initialize` answers `-32601` whatever revision its ENVELOPE declares.
+    ///
+    /// The version-support check runs before the dispatch, so only the entry
+    /// of `initialize` in `VERSION_SUPPORT_EXEMPT_METHODS` keeps a client that
+    /// sends it with a `_meta` naming another revision from getting `-32022`:
+    /// a code that says "wrong version" about a method no version of this
+    /// server implements. The other `initialize` tests send no `_meta`, as a
+    /// Legacy client does, and stay green without that entry.
+    #[tokio::test]
+    async fn initialize_declaring_an_unserved_revision_is_still_method_not_found() {
+        let server = create_test_server();
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "initialize".to_string(),
+            params: Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "1999-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            })),
+        };
+
+        let error = server
+            .handle_request(request)
+            .await
+            .error
+            .expect("initialize is refused");
+        assert_eq!(error.code, -32601, "{}", error.message);
+        assert_eq!(
+            error.data.expect("the error names what is served")["supported"],
+            json!(["2026-07-28"]),
         );
     }
 
