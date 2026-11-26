@@ -182,7 +182,8 @@ pub const GUARD_HEAD: &str = "if [ -f ";
 /// Fixed text of a vault guard between its first and second quoted words.
 pub const GUARD_FIND: &str = " ] && [ -n \"$(find -L ";
 /// Fixed text of a vault guard between its second and third quoted words.
-pub const GUARD_TAIL: &str = " -prune ! -perm -100 ! -perm -010 ! -perm -001 -print 2>/dev/null)\" ]; then :; else echo ";
+pub const GUARD_TAIL: &str =
+    " -prune ! -perm -100 ! -perm -010 ! -perm -001 -print 2>/dev/null)\" ]; then :; else echo ";
 /// The refusal that ends a vault guard: stop the shell with status 2, so
 /// nothing after the guard runs.
 pub const GUARD_EXIT: &str = " >&2; exit 2; fi";
@@ -385,7 +386,9 @@ mod tests {
 
     #[test]
     fn take_word_refuses_syntax_outside_quotes() {
-        for bad in ["a;b", "a|b", "a&b", "a<b", "a>b", "a(b", "a)b", "a`b", "$a", "a\nb"] {
+        for bad in [
+            "a;b", "a|b", "a&b", "a<b", "a>b", "a(b", "a)b", "a`b", "$a", "a\nb",
+        ] {
             assert_eq!(take_word(bad), None, "{bad:?}");
         }
         // Inside quotes the same characters are text, except the backslash
@@ -588,10 +591,7 @@ pub fn shell_shape(command: &str) -> Option<ShellShape> {
     }
     flush!();
 
-    Some(ShellShape {
-        skeleton,
-        literals,
-    })
+    Some(ShellShape { skeleton, literals })
 }
 
 /// Assert that swapping `benign` for `hostile` changed the command's text and
@@ -621,7 +621,7 @@ pub fn assert_same_shell_skeleton(benign_cmd: &str, hostile_cmd: &str, context: 
 mod shape_tests {
     use super::*;
 
-/// A NUL in the caller's value does NOT corrupt a skeleton comparison.
+    /// A NUL in the caller's value does NOT corrupt a skeleton comparison.
     ///
     /// Worth pinning because the plan this work follows says the opposite —
     /// it records `assert_same_shell_skeleton` as unusable when the value may
@@ -659,7 +659,6 @@ mod shape_tests {
             h.literals
         );
     }
-
 
     #[test]
     fn a_pipeline_keeps_its_own_operators() {
@@ -796,8 +795,9 @@ pub fn powershell_words(input: &str) -> Option<Vec<String>> {
                 }
             }
             // Control operators and expansions: not a plain word list.
-            ';' | '|' | '&' | '<' | '>' | '\n' | '\r' | '(' | ')' | '{' | '}' | '@' | ','
-            | '$' => return None,
+            ';' | '|' | '&' | '<' | '>' | '\n' | '\r' | '(' | ')' | '{' | '}' | '@' | ',' | '$' => {
+                return None;
+            }
             // Single quotes: everything literal, a pair is its second character.
             q if PS_SQ.contains(&q) => {
                 has_word = true;
@@ -899,8 +899,8 @@ pub fn powershell_shape(command: &str) -> Option<ShellShape> {
                 }
                 None => return None,
             },
-            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '@' | ',' | '$' | '\n'
-            | '\r' | ' ' | '\t' => {
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '@' | ',' | '$' | '\n' | '\r'
+            | ' ' | '\t' => {
                 flush!();
                 skeleton.push(c);
             }
@@ -912,10 +912,7 @@ pub fn powershell_shape(command: &str) -> Option<ShellShape> {
     }
     flush!();
 
-    Some(ShellShape {
-        skeleton,
-        literals,
-    })
+    Some(ShellShape { skeleton, literals })
 }
 
 /// [`assert_survives_as_one_word`], for a `PowerShell` command line.
@@ -944,10 +941,9 @@ pub fn assert_survives_as_one_word_ps(command: &str, needle: &str, context: &str
 ///
 /// Panics when either command is unscannable, or when the skeletons differ.
 pub fn assert_same_powershell_skeleton(benign_cmd: &str, hostile_cmd: &str, context: &str) {
-    let (Some(benign), Some(hostile)) = (
-        powershell_shape(benign_cmd),
-        powershell_shape(hostile_cmd),
-    ) else {
+    let (Some(benign), Some(hostile)) =
+        (powershell_shape(benign_cmd), powershell_shape(hostile_cmd))
+    else {
         panic!("{context}: emitted a PowerShell line pwsh cannot parse: {hostile_cmd:?}");
     };
     assert_eq!(
@@ -1041,7 +1037,10 @@ mod arrival_tests {
         let caught_ps = std::panic::catch_unwind(|| {
             assert_arrives_as_text_ps("Get-Service -Name a; id", "a; id", "bare");
         });
-        assert!(caught_ps.is_err(), "a bare operator must fail the PowerShell oracle");
+        assert!(
+            caught_ps.is_err(),
+            "a bare operator must fail the PowerShell oracle"
+        );
     }
 
     /// The PowerShell doubling rule, end to end through the arrival oracle.
@@ -1116,7 +1115,9 @@ mod powershell_tests {
 
     #[test]
     fn an_unpaired_unicode_quote_ends_the_literal() {
-        assert!(powershell_words("Get-Process -Name 'a\u{2019}; Write-Output x; \u{2019}'").is_none());
+        assert!(
+            powershell_words("Get-Process -Name 'a\u{2019}; Write-Output x; \u{2019}'").is_none()
+        );
     }
 
     #[test]
@@ -1131,9 +1132,13 @@ mod powershell_tests {
     #[test]
     fn the_shape_scanner_reads_the_same_quotes() {
         let benign = powershell_shape("Get-Process -Name 'ab'").expect("scannable");
-        let doubled = powershell_shape("Get-Process -Name 'a\u{2019}\u{2019}b'").expect("scannable");
+        let doubled =
+            powershell_shape("Get-Process -Name 'a\u{2019}\u{2019}b'").expect("scannable");
         assert_eq!(benign.skeleton, doubled.skeleton);
-        assert_eq!(doubled.literals.last().map(String::as_str), Some("a\u{2019}b"));
+        assert_eq!(
+            doubled.literals.last().map(String::as_str),
+            Some("a\u{2019}b")
+        );
         let split = powershell_shape("Get-Process -Name 'a\u{2019}; Write-Output x; \u{2019}'")
             .expect("scannable");
         assert_ne!(benign.skeleton, split.skeleton);
@@ -1157,12 +1162,18 @@ mod powershell_tests {
 
     #[test]
     fn a_pipeline_keeps_its_own_operators() {
-        let shape =
-            powershell_shape("Get-Service -Name 'x' | Select-Object Name,Status").unwrap();
+        let shape = powershell_shape("Get-Service -Name 'x' | Select-Object Name,Status").unwrap();
         assert_eq!(shape.skeleton, "\0 \0 \0 | \0 \0,\0");
         assert_eq!(
             shape.literals,
-            vec!["Get-Service", "-Name", "x", "Select-Object", "Name", "Status"]
+            vec![
+                "Get-Service",
+                "-Name",
+                "x",
+                "Select-Object",
+                "Name",
+                "Status"
+            ]
         );
     }
 

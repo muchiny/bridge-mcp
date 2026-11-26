@@ -40,9 +40,7 @@ fuzz_target!(|data: (&str, &str)| {
         // `test` and `reload` branch on the three server names they know, and
         // those branches emit different (constant) commands. Only compare
         // shapes when both sides took the unknown-server branch.
-        if matches!(name, "test" | "reload")
-            && matches!(server, "nginx" | "apache2" | "httpd")
-        {
+        if matches!(name, "test" | "reload") && matches!(server, "nginx" | "apache2" | "httpd") {
             // A known name selects a constant: assert it IS one.
             assert!(
                 shell_shape(&hostile).is_some(),
@@ -54,8 +52,7 @@ fuzz_target!(|data: (&str, &str)| {
     }
 
     // Whatever the caller passed must arrive as text, not as a fragment of it.
-    let sites =
-        NginxCommandBuilder::build_list_sites_command(Some("nginx"), Some(config_dir));
+    let sites = NginxCommandBuilder::build_list_sites_command(Some("nginx"), Some(config_dir));
     let shape = shell_shape(&sites)
         .unwrap_or_else(|| panic!("list_sites emitted an unscannable command: {sites:?}"));
     assert!(

@@ -1,7 +1,7 @@
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use bridge_mcp::domain::use_cases::tunnel::{TunnelDirection, TunnelInfo, TunnelManager};
+use libfuzzer_sys::fuzz_target;
 use std::time::Instant;
 
 fuzz_target!(|data: (u8, u16, u16, &str)| {
@@ -39,11 +39,17 @@ fuzz_target!(|data: (u8, u16, u16, &str)| {
         if result.is_ok() {
             // Listing should contain our tunnel
             let tunnels = manager.list().await;
-            assert!(!tunnels.is_empty(), "Must have at least one tunnel after register");
+            assert!(
+                !tunnels.is_empty(),
+                "Must have at least one tunnel after register"
+            );
 
             // Closing should succeed for our tunnel
             let close_result = manager.close(&tunnel_id).await;
-            assert!(close_result.is_ok(), "Close of registered tunnel must succeed");
+            assert!(
+                close_result.is_ok(),
+                "Close of registered tunnel must succeed"
+            );
 
             // After close, listing should be empty
             let tunnels = manager.list().await;

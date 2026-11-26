@@ -1,9 +1,9 @@
 #![no_main]
+use bridge_mcp::domain::use_cases::cron::{
+    CronCommandBuilder, validate_cron_comment, validate_cron_schedule,
+};
 use bridge_mcp_fuzz::assert_arrives_as_text;
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::domain::use_cases::cron::{
-    validate_cron_comment, validate_cron_schedule, CronCommandBuilder,
-};
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,

@@ -125,6 +125,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      # The fuzz harness is a workspace of its own, which `--all` does not reach.
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
   github-org:
     name: GitHub org spelling

@@ -75,10 +75,8 @@ fuzz_target!(|data: &[u8]| {
     let Some(name_bytes) = take(&mut rest, name_len) else {
         return;
     };
-    let (Ok(name), Ok(payload)) = (
-        std::str::from_utf8(name_bytes),
-        std::str::from_utf8(rest),
-    ) else {
+    let (Ok(name), Ok(payload)) = (std::str::from_utf8(name_bytes), std::str::from_utf8(rest))
+    else {
         return;
     };
 

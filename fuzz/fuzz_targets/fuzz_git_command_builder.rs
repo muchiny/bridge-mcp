@@ -1,7 +1,7 @@
 #![no_main]
+use bridge_mcp::domain::use_cases::git::GitCommandBuilder;
 use bridge_mcp_fuzz::assert_arrives_as_text;
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::domain::use_cases::git::GitCommandBuilder;
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,
@@ -222,8 +222,7 @@ fuzz_target!(|data: &str| {
     );
 
     // clone
-    let cmd =
-        GitCommandBuilder::build_clone_command(data, Some(data), Some(data), Some(1), true);
+    let cmd = GitCommandBuilder::build_clone_command(data, Some(data), Some(data), Some(1), true);
     assert_arrives_as_text(&cmd, data, "clone");
 
     // branch

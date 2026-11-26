@@ -47,9 +47,9 @@ fuzz_target!(|data: &str| {
     // defect and be red on healthy code.
     let number = &data[..data.len() - unit.len_utf8()];
     if parsed.is_ok() {
-        let n = number
-            .parse::<i64>()
-            .unwrap_or_else(|e| panic!("{data:?} parsed, but its prefix {number:?} is not an i64: {e}"));
+        let n = number.parse::<i64>().unwrap_or_else(|e| {
+            panic!("{data:?} parsed, but its prefix {number:?} is not an i64: {e}")
+        });
         assert!(
             n >= 0,
             "{data:?} carries a negative magnitude ({n}) and must not parse: \

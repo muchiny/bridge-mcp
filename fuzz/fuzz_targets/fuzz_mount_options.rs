@@ -129,7 +129,8 @@ fuzz_target!(|data: &str| {
             .collect();
         let cephx = |v: &str| {
             (1..=40).contains(&v.len())
-                && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
         };
         assert!(
             matches!(secrets.as_slice(), [Some(value)] if cephx(value)),

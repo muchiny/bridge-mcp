@@ -1,8 +1,8 @@
 #![no_main]
 
+use bridge_mcp::KubernetesCommandBuilder;
 use bridge_mcp_fuzz::assert_arrives_as_text;
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::KubernetesCommandBuilder;
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,
@@ -55,36 +55,36 @@ fuzz_target!(|data: &str| {
     // 1. build_get_command
     let cmd = KubernetesCommandBuilder::build_get_command(
         Some("kubectl"),
-        data,         // resource
-        Some(data),   // name
-        Some(data),   // namespace
-        true,         // all_namespaces
-        Some(data),   // label_selector
-        Some(data),   // field_selector
-        Some(data),   // output
-        Some(data),   // sort_by
-        false,        // raw
-        false,        // show_labels
-        false,        // show_kind
-        None,         // chunk_size
+        data,       // resource
+        Some(data), // name
+        Some(data), // namespace
+        true,       // all_namespaces
+        Some(data), // label_selector
+        Some(data), // field_selector
+        Some(data), // output
+        Some(data), // sort_by
+        false,      // raw
+        false,      // show_labels
+        false,      // show_kind
+        None,       // chunk_size
     );
     assert_arrives_as_text(&cmd, data, "get");
 
     // 2. build_logs_command
     let cmd = KubernetesCommandBuilder::build_logs_command(
         Some("kubectl"),
-        data,         // pod
-        Some(data),   // namespace
-        Some(data),   // container
-        Some(100),    // tail
-        Some(data),   // since
-        true,         // previous
-        true,         // timestamps
-        None,         // label_selector
-        false,        // all_containers
-        None,         // max_log_requests
-        false,        // prefix
-        None,         // since_time
+        data,       // pod
+        Some(data), // namespace
+        Some(data), // container
+        Some(100),  // tail
+        Some(data), // since
+        true,       // previous
+        true,       // timestamps
+        None,       // label_selector
+        false,      // all_containers
+        None,       // max_log_requests
+        false,      // prefix
+        None,       // since_time
     );
     assert_arrives_as_text(&cmd, data, "logs");
 
@@ -176,14 +176,17 @@ fuzz_target!(|data: &str| {
         Some("kubectl"),
         "svc/web",
         "8080:80",
-        Some(data),   // probe_path
+        Some(data), // probe_path
         5,
-        Some(data),   // namespace
+        Some(data), // namespace
         None,
-        Some(data),   // context
+        Some(data), // context
     ) {
         assert_arrives_as_text(&cmd, data, "port_forward");
-        assert!(cmd.contains(" curl -q -sS -m 5 "), "probe curl without -q: {cmd:?}");
+        assert!(
+            cmd.contains(" curl -q -sS -m 5 "),
+            "probe curl without -q: {cmd:?}"
+        );
         assert!(!cmd.contains(" curl -sS"), "probe curl without -q: {cmd:?}");
     }
 
@@ -201,7 +204,7 @@ fuzz_target!(|data: &str| {
         Some("/healthz"),
         5,
         None,
-        Some(data),   // address
+        Some(data), // address
         None,
     );
     assert_eq!(
@@ -217,14 +220,17 @@ fuzz_target!(|data: &str| {
     // 12. build_traefik_introspect_command: same two properties.
     if let Ok(cmd) = KubernetesCommandBuilder::build_traefik_introspect_command(
         Some("kubectl"),
-        data,         // api_path
-        Some(data),   // namespace
+        data,       // api_path
+        Some(data), // namespace
         8080,
         5,
-        Some(data),   // context
+        Some(data), // context
     ) {
         assert_arrives_as_text(&cmd, data, "traefik_introspect");
-        assert!(cmd.contains(" curl -q -sS -m 8 "), "curl without -q: {cmd:?}");
+        assert!(
+            cmd.contains(" curl -q -sS -m 8 "),
+            "curl without -q: {cmd:?}"
+        );
         assert!(!cmd.contains(" curl -sS"), "curl without -q: {cmd:?}");
     }
 

@@ -42,14 +42,25 @@ fuzz_target!(|data: (&str, &str)| {
 
     // ── `--` stops the manager reading operands as options ────────────
     for (name, cmd) in [
-        ("search", PackageCommandBuilder::build_search_command(Some("apt"), value)),
-        ("install", PackageCommandBuilder::build_install_command(Some("apt"), value)),
-        ("remove", PackageCommandBuilder::build_remove_command(Some("apt"), value)),
+        (
+            "search",
+            PackageCommandBuilder::build_search_command(Some("apt"), value),
+        ),
+        (
+            "install",
+            PackageCommandBuilder::build_install_command(Some("apt"), value),
+        ),
+        (
+            "remove",
+            PackageCommandBuilder::build_remove_command(Some("apt"), value),
+        ),
     ] {
         let shape = shell_shape(&cmd)
             .unwrap_or_else(|| panic!("{name}: emitted an unscannable command: {cmd:?}"));
         let Some(pos) = shape.literals.iter().position(|l| l == "--") else {
-            panic!("{name}: no `--` before the operand, so {value:?} can be read as an option: {cmd:?}");
+            panic!(
+                "{name}: no `--` before the operand, so {value:?} can be read as an option: {cmd:?}"
+            );
         };
         assert_eq!(
             shape.literals.get(pos + 1).map(String::as_str),
@@ -72,7 +83,9 @@ fuzz_target!(|data: (&str, &str)| {
         let shape = shell_shape(&cmd)
             .unwrap_or_else(|| panic!("list: emitted an unscannable command: {cmd:?}"));
         let Some(pos) = shape.literals.iter().position(|l| l == "-e") else {
-            panic!("list: filter {value:?} was not passed as `-e PATTERN`, so grep reads it as an option: {cmd:?}");
+            panic!(
+                "list: filter {value:?} was not passed as `-e PATTERN`, so grep reads it as an option: {cmd:?}"
+            );
         };
         assert_eq!(
             shape.literals.get(pos + 1).map(String::as_str),

@@ -1,8 +1,6 @@
 #![no_main]
 
-use bridge_mcp::domain::use_cases::network::{
-    NetworkCommandBuilder, validate_network_target,
-};
+use bridge_mcp::domain::use_cases::network::{NetworkCommandBuilder, validate_network_target};
 use bridge_mcp_fuzz::{assert_survives_as_one_word, shell_words};
 use libfuzzer_sys::fuzz_target;
 
@@ -37,7 +35,9 @@ fuzz_target!(|data: (&str, &str, &str, bool)| {
     let conn =
         NetworkCommandBuilder::build_connections_command(Some(selector), Some(value), listening);
     let Some(words) = shell_words(&conn) else {
-        panic!("connections: protocol {selector:?} / state {value:?} produced shell syntax: {conn:?}");
+        panic!(
+            "connections: protocol {selector:?} / state {value:?} produced shell syntax: {conn:?}"
+        );
     };
     assert_eq!(
         words,

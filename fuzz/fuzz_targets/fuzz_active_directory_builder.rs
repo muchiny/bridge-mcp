@@ -1,9 +1,9 @@
 #![no_main]
+use bridge_mcp::domain::use_cases::active_directory::{
+    ActiveDirectoryCommandBuilder, validate_ad_identity,
+};
 use bridge_mcp_fuzz::{assert_arrives_as_text_ps, powershell_shape};
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::domain::use_cases::active_directory::{
-    validate_ad_identity, ActiveDirectoryCommandBuilder,
-};
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,

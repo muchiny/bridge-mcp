@@ -195,13 +195,16 @@ lint-stable:
 	RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target-stable \
 		cargo clippy --all-targets --all-features -- -D warnings
 
-# Format code
+# Format code. The fuzz harness is a workspace of its own, which `--all`
+# does not reach.
 fmt:
 	cargo fmt --all
+	cargo fmt --manifest-path fuzz/Cargo.toml
 
 # Check formatting
 fmt-check:
 	cargo fmt --all -- --check
+	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
 # Rustdoc as a lint: broken intra-doc links, bare URLs, invalid HTML
 doc-check:
@@ -415,10 +418,18 @@ mutants-db:
 	fi
 
 # Mutation testing of a single file: make mutants-file FILE=src/domain/output_cache.rs
+# Two optional settings, for a file whose mutants need them:
+#   FEATURES  the cargo features to build with (the HTTP transport is behind `http`).
+#   TESTS     run, against each mutant, only the tests of the library whose name
+#             contains one of these words. One test binary to link and a fraction
+#             of the suite: a mutant reported MISSED may still be caught by a test
+#             that was not run, so the CI job (--in-diff, whole suite) stays the
+#             reference.
+#   make mutants-file FILE=src/mcp/server/sdk.rs FEATURES=http TESTS='mcp::server::sdk mcp::transport::http'
 mutants-file:
-	@test -n "$(FILE)" || (echo "Usage: make mutants-file FILE=src/path/to/file.rs" && exit 1)
+	@test -n "$(FILE)" || (echo "Usage: make mutants-file FILE=src/path/to/file.rs [FEATURES=...] [TESTS='...']" && exit 1)
 	@if command -v cargo-mutants >/dev/null 2>&1; then \
-		$(MUTANTS_SAFE) --file "$(FILE)"; \
+		$(MUTANTS_SAFE) --file "$(FILE)" $(if $(FEATURES),--features $(FEATURES)) $(if $(TESTS),-- --lib $(TESTS)); \
 	else \
 		echo "cargo-mutants not installed, skipping. cargo install --locked cargo-mutants"; \
 	fi
