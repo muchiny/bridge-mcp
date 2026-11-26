@@ -21,6 +21,10 @@
 //!   registry delivers.
 //! - **The concurrency bound** (`limits.max_concurrent_commands`), taken here
 //!   for every request except `tasks/*`.
+//! - **Reading a connection no faster than it is served, and ending its
+//!   subscriptions with its input.** The SDK starts a task for every request
+//!   it reads and queues every answer it writes, with no bound on either.
+//!   See [`ServedLines`].
 //! - **The envelope of every request on a byte stream.** See [`OnAStream`].
 //! - **Telling malformed params from an unknown method.** See
 //!   [`BridgeHandler::on_custom_request`].
@@ -32,13 +36,13 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
     CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
-    DiscoverResult, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-    GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams, InitializeResult,
-    InputRequiredResult, JsonRpcMessage, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, RequestId,
-    ServerCapabilities, ServerConfig, ServerNotification, ServerResult, SubscriptionFilter,
-    UpdateTaskParams,
+    DiscoverResult, ErrorCode, GetExtensions, GetPromptRequestParams, GetPromptResponse,
+    GetPromptResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
+    InitializeResult, InputRequiredResult, JsonRpcMessage, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    RequestId, ServerCapabilities, ServerConfig, ServerNotification, ServerResult,
+    SubscriptionFilter, UpdateTaskParams,
 };
 use rmcp::service::{
     MaybeSendFuture, NotificationContext, Peer, RequestContext, RoleServer, RxJsonRpcMessage,
@@ -51,7 +55,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{RwLock, SemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, warn};
 
@@ -72,6 +76,19 @@ const SUPPORTED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
 
 /// Capacity of the notification channel of one request or one subscription.
 const NOTIFICATION_BUFFER: usize = 100;
+
+/// Subscriptions one connection may hold open at once.
+///
+/// A subscription is the one request that lasts for as long as its client
+/// wants. Its bound is below the window of its connection ([`ServedLines`]),
+/// so that a connection can never fill that window with requests that only
+/// a line the server has stopped reading could end.
+const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
+
+/// Requests of one connection that may be in flight beyond the commands
+/// `limits.max_concurrent_commands` lets run and the subscriptions it may
+/// hold: those waiting for a slot, and `tasks/*`, which take none.
+const WAITING_REQUESTS_PER_CONNECTION: usize = 16;
 
 /// Method of the notification `SubscriptionRegistry` publishes for a watched
 /// resource. Pinned against the registry's own constructor by a test.
@@ -173,15 +190,24 @@ impl BridgeHandler {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let transport = EndingWithInput {
-            lines: AsyncRwTransport::new_server(reader, writer),
-            listening: Vec::new(),
-            input_ended: false,
-        };
+        let commands = self
+            .server
+            .config
+            .read()
+            .await
+            .limits
+            .max_concurrent_commands;
+        let window = commands
+            .saturating_add(SUBSCRIPTIONS_PER_CONNECTION)
+            .saturating_add(WAITING_REQUESTS_PER_CONNECTION);
+        let transport = ServedLines::new(AsyncRwTransport::new_server(reader, writer), window);
         // A child, because the SDK cancels the token it is given when the
         // connection it serves ends.
         let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
-            OnAStream(self),
+            OnAStream {
+                handler: self,
+                subscriptions: Semaphore::new(SUBSCRIPTIONS_PER_CONNECTION),
+            },
             transport,
             None,
             shutdown.child_token(),
@@ -264,7 +290,30 @@ impl BridgeHandler {
 /// nothing, and leaves out the identity every other result of this server
 /// carries in its `_meta`. Tasks exist on a byte stream only (an answer-only
 /// exchange never starts one), so this is where the acknowledgement gets it.
-struct OnAStream(BridgeHandler);
+///
+/// And one bound is kept here: a connection holds at most
+/// [`SUBSCRIPTIONS_PER_CONNECTION`] subscriptions open. One more is refused,
+/// `-32600`, before the SDK acknowledges it.
+struct OnAStream {
+    handler: BridgeHandler,
+    /// One permit for each subscription this connection holds open.
+    subscriptions: Semaphore,
+}
+
+impl OnAStream {
+    /// The place of one more subscription on this connection.
+    fn subscription_slot(&self) -> Result<SemaphorePermit<'_>, ErrorData> {
+        self.subscriptions.try_acquire().map_err(|_| {
+            ErrorData::invalid_request(
+                format!(
+                    "this connection already holds {SUBSCRIPTIONS_PER_CONNECTION} \
+                     subscriptions: end one before opening another"
+                ),
+                None,
+            )
+        })
+    }
+}
 
 /// Whether `request` is an `initialize`, read by the SDK as such or not: one
 /// whose params the older revisions themselves would refuse is a custom
@@ -297,7 +346,14 @@ impl Service<RoleServer> for OnAStream {
                 ));
             }
         }
-        let mut result = Service::handle_request(&self.0, request, context).await?;
+        // Held for as long as the subscription is open: until the SDK
+        // returns from serving it.
+        let _subscription = if matches!(request, ClientRequest::SubscriptionsListenRequest(_)) {
+            Some(self.subscription_slot()?)
+        } else {
+            None
+        };
+        let mut result = Service::handle_request(&self.handler, request, context).await?;
         if let ServerResult::TaskAckResult(acknowledgement) = &mut result {
             acknowledgement
                 .meta
@@ -314,21 +370,42 @@ impl Service<RoleServer> for OnAStream {
         notification: ClientNotification,
         context: NotificationContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        Service::handle_notification(&self.0, notification, context).await
+        Service::handle_notification(&self.handler, notification, context).await
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerHandler::get_info(&self.0)
+        ServerHandler::get_info(&self.handler)
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        ServerHandler::supported_protocol_versions(&self.0)
+        ServerHandler::supported_protocol_versions(&self.handler)
     }
 }
 
-/// The SDK's line transport, with one rule added: when the input of a
-/// connection ends, the subscriptions open on it are cancelled, as
-/// `notifications/cancelled` from their client would cancel them.
+/// The SDK's line transport, as this server serves a connection: with two
+/// rules about the requests read from it.
+///
+/// # It is read no faster than it is served
+///
+/// The SDK starts a task for each request it reads, and queues each answer
+/// it writes until the client has read it, with no bound on either. A client
+/// that writes requests faster than they are served, or that does not read
+/// its answers, would have the server hold every one of them. What has to
+/// stop is the reading: at most `window` requests are in flight, and one read
+/// while the window is full waits in `waiting`, with nothing read behind it.
+///
+/// A request holds its place ([`Place`]) from the line that carries it until
+/// both ends of it are over: its handler has returned, and its answer is
+/// written, or its client has cancelled it. Anything that is not a request
+/// is passed on as it is read, so a client that stays within the window can
+/// always cancel what it asked.
+///
+/// A request that reuses the id of a request still in flight is ignored.
+/// The SDK would run both, write the first answer and drop the second, and
+/// lose the means to cancel the first; nothing could be answered under that
+/// id that would not read as the answer of the other.
+///
+/// # Its subscriptions end with its input
 ///
 /// The revision says a subscription ends when its transport closes, and that
 /// such an end "carries no response": the completion result is for a
@@ -338,17 +415,69 @@ impl Service<RoleServer> for OnAStream {
 /// answers. A `subscriptions/listen` is in flight for as long as its client
 /// wants it, so an idle connection with one subscription open would take
 /// those seconds to end, and a stdio server would outlive its client by as
-/// much. Cancelling the subscription is what the SDK already knows how to do
-/// without answering it.
-struct EndingWithInput<T> {
+/// much. So when the input ends, the subscriptions open on it are cancelled,
+/// as `notifications/cancelled` from their client would cancel them: that is
+/// what the SDK already knows how to do without answering.
+struct ServedLines<T> {
     lines: T,
-    /// Ids of the `subscriptions/listen` requests read from this connection
-    /// and neither cancelled by its client nor answered since.
-    listening: Vec<RequestId>,
+    /// One permit for each place in the window.
+    window: Arc<Semaphore>,
+    /// The requests read from this connection and neither cancelled by its
+    /// client nor answered since, in the order they were read.
+    in_flight: Vec<InFlight>,
+    /// A request read while the window was full.
+    waiting: Option<RxJsonRpcMessage<RoleServer>>,
     input_ended: bool,
 }
 
-impl<T: Transport<RoleServer>> Transport<RoleServer> for EndingWithInput<T> {
+struct InFlight {
+    id: RequestId,
+    /// Whether it is a `subscriptions/listen`.
+    subscription: bool,
+    place: Place,
+}
+
+/// The place a request holds in the window of its connection, free again
+/// once every copy of it is dropped.
+///
+/// One copy stays with the transport, until the answer is written or the
+/// request cancelled. The other travels with the request: the SDK moves what
+/// a request carries into the context of its handler, and drops that context
+/// when the handler returns.
+#[derive(Clone)]
+struct Place {
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl<T> ServedLines<T> {
+    /// `lines`, with at most `window` requests in flight.
+    fn new(lines: T, window: usize) -> Self {
+        Self {
+            lines,
+            window: Arc::new(Semaphore::new(window.min(Semaphore::MAX_PERMITS))),
+            in_flight: Vec::new(),
+            waiting: None,
+            input_ended: false,
+        }
+    }
+
+    /// The cancellation of one subscription still open, or `None` once there
+    /// is none left: the end of the input, as the SDK reads it.
+    fn cancel_next_subscription(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let last = self
+            .in_flight
+            .iter()
+            .rposition(|known| known.subscription)?;
+        let id = self.in_flight.remove(last).id;
+        Some(JsonRpcMessage::notification(
+            ClientNotification::CancelledNotification(CancelledNotification::new(
+                CancelledNotificationParam::new(Some(id), Some("the connection ended".to_owned())),
+            )),
+        ))
+    }
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
     type Error = T::Error;
 
     fn send(
@@ -360,57 +489,79 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndingWithInput<T> {
             JsonRpcMessage::Error(error) => error.id.as_ref(),
             JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => None,
         };
-        if let Some(answered) = answered {
-            self.listening.retain(|id| id != answered);
+        // The place of an answered request is kept until its answer is
+        // written: an answer its client has not read is still held here.
+        let place = answered.and_then(|id| {
+            let at = self.in_flight.iter().position(|known| known.id == *id)?;
+            Some(self.in_flight.remove(at).place)
+        });
+        let write = self.lines.send(item);
+        async move {
+            let outcome = write.await;
+            drop(place);
+            outcome
         }
-        self.lines.send(item)
     }
 
+    /// The SDK polls this in a `select!` and drops it when another branch is
+    /// ready first. Nothing is lost then: a request waiting for its place
+    /// waits in `self`.
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        if !self.input_ended {
+        if self.input_ended {
+            return self.cancel_next_subscription();
+        }
+        while self.waiting.is_none() {
             let Some(message) = self.lines.receive().await else {
                 self.input_ended = true;
                 return self.cancel_next_subscription();
             };
             match &message {
-                JsonRpcMessage::Request(request)
-                    if matches!(
-                        request.request,
-                        ClientRequest::SubscriptionsListenRequest(_)
-                    ) =>
-                {
-                    self.listening.push(request.id.clone());
+                JsonRpcMessage::Request(request) => {
+                    if self.in_flight.iter().any(|known| known.id == request.id) {
+                        warn!(
+                            id = ?request.id,
+                            "a request reuses the id of a request still in flight; ignored"
+                        );
+                        continue;
+                    }
+                    self.waiting = Some(message);
                 }
                 JsonRpcMessage::Notification(notification) => {
                     if let ClientNotification::CancelledNotification(cancelled) =
                         &notification.notification
                         && let Some(cancelled) = &cancelled.params.request_id
                     {
-                        self.listening.retain(|id| id != cancelled);
+                        self.in_flight.retain(|known| known.id != *cancelled);
                     }
+                    return Some(message);
                 }
-                _ => {}
+                JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => return Some(message),
             }
-            return Some(message);
         }
-        self.cancel_next_subscription()
+        let place = Place {
+            _permit: Arc::clone(&self.window)
+                .acquire_owned()
+                .await
+                .ok()
+                .map(Arc::new),
+        };
+        let mut message = self.waiting.take()?;
+        if let JsonRpcMessage::Request(request) = &mut message {
+            request.request.extensions_mut().insert(place.clone());
+            self.in_flight.push(InFlight {
+                id: request.id.clone(),
+                subscription: matches!(
+                    request.request,
+                    ClientRequest::SubscriptionsListenRequest(_)
+                ),
+                place,
+            });
+        }
+        Some(message)
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.lines.close()
-    }
-}
-
-impl<T> EndingWithInput<T> {
-    /// The cancellation of one subscription still open, or `None` once there
-    /// is none left: the end of the input, as the SDK reads it.
-    fn cancel_next_subscription(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let id = self.listening.pop()?;
-        Some(JsonRpcMessage::notification(
-            ClientNotification::CancelledNotification(CancelledNotification::new(
-                CancelledNotificationParam::new(Some(id), Some("the connection ended".to_owned())),
-            )),
-        ))
     }
 }
 
@@ -511,6 +662,39 @@ async fn forward(peer: &Peer<RoleServer>, notification: JsonRpcNotification) -> 
             warn!(%error, "a notification does not fit the protocol model; dropped");
             true
         }
+    }
+}
+
+/// Forward to its caller what a request queues for it, until `answered` is
+/// cancelled and the queue is empty: what a call queued before it answered
+/// goes out before its answer.
+///
+/// Returns the queue, for what a task may still send after the answer. Or
+/// `None` when `cancelled` is first, by the client or because its connection
+/// ended: the answer will not be written, and a client that does not read
+/// must not keep the request open.
+async fn forward_until(
+    peer: &Peer<RoleServer>,
+    mut notifications: mpsc::Receiver<JsonRpcNotification>,
+    answered: &CancellationToken,
+    cancelled: &CancellationToken,
+) -> Option<mpsc::Receiver<JsonRpcNotification>> {
+    let forwarding = async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(message) = notifications.recv() => {
+                    forward(peer, message).await;
+                }
+                () = answered.cancelled() => break,
+            }
+        }
+        notifications
+    };
+    tokio::select! {
+        biased;
+        () = cancelled.cancelled() => None,
+        notifications = forwarding => Some(notifications),
     }
 }
 
@@ -691,7 +875,7 @@ impl ServerHandler for BridgeHandler {
     ) -> Result<CallToolResponse, ErrorData> {
         let span = request_span(&context, "tools/call");
         async {
-            let _permit = self.permit(&context).await?;
+            let permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
             if self.exchange == Exchange::AnswerOnly {
                 // No session: the tool is given no client capability and no
@@ -709,36 +893,41 @@ impl ServerHandler for BridgeHandler {
                     .await;
                 return into_call_tool_response(response);
             }
-            let (notification_tx, mut notifications) = mpsc::channel(NOTIFICATION_BUFFER);
+            let (notification_tx, notifications) = mpsc::channel(NOTIFICATION_BUFFER);
             let session = self.session(&context, notification_tx);
 
-            let response = {
-                let call = self.server.handle_tools_call(
-                    request_id(&context),
-                    Some(params),
-                    Some(context.ct.clone()),
-                    Some(&session),
-                );
-                tokio::pin!(call);
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(message) = notifications.recv() => {
-                            forward(&context.peer, message).await;
-                        }
-                        response = &mut call => break response,
-                    }
-                }
+            // The call and the forwarding of what it queues advance together:
+            // a client slow to read its notifications delays neither the
+            // tool, nor its timeout, nor its cancellation.
+            let answered = CancellationToken::new();
+            let call = async {
+                let response = self
+                    .server
+                    .handle_tools_call(
+                        request_id(&context),
+                        Some(params),
+                        Some(context.ct.clone()),
+                        Some(&session),
+                    )
+                    .await;
+                // The command is over, and its slot goes back now: what is
+                // left is waiting for the client to read, and no other
+                // request may wait on that.
+                drop(permit);
+                drop(session);
+                answered.cancel();
+                response
             };
-            drop(session);
+            let (response, notifications) = tokio::join!(
+                call,
+                forward_until(&context.peer, notifications, &answered, &context.ct),
+            );
 
-            // What the call queued before it answered goes out before its answer.
-            while let Ok(message) = notifications.try_recv() {
-                forward(&context.peer, message).await;
-            }
             // A call turned into a task leaves a worker holding a sender: its
             // status notifications follow for as long as the peer takes them.
-            if !notifications.is_closed() {
+            if let Some(mut notifications) = notifications
+                && !notifications.is_closed()
+            {
                 let peer = context.peer.clone();
                 tokio::spawn(async move {
                     while let Some(message) = notifications.recv().await {
@@ -989,6 +1178,10 @@ mod tests {
     /// How long a test waits before it concludes that nothing is coming.
     const SILENCE: Duration = Duration::from_millis(300);
 
+    /// A pipe too small for one message: the server writes only as fast as
+    /// the test reads, as it would to a client that is slow to read.
+    const NARROW_PIPE: usize = 64;
+
     /// A client on an in-memory pipe, speaking raw JSON-RPC lines to a
     /// [`BridgeHandler`] served the way production serves a connection
     /// ([`BridgeHandler::serve_stream`]): what goes through it is what a
@@ -1012,7 +1205,12 @@ mod tests {
 
         /// A connection of a listener whose shutdown token is `shutdown`.
         fn serve_until(handler: BridgeHandler, shutdown: CancellationToken) -> Self {
-            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            Self::serve_on(handler, shutdown, 1 << 20)
+        }
+
+        /// The same, on a pipe that holds `pipe` bytes in each direction.
+        fn serve_on(handler: BridgeHandler, shutdown: CancellationToken, pipe: usize) -> Self {
+            let (client_io, server_io) = tokio::io::duplex(pipe);
             let (server_reader, server_writer) = tokio::io::split(server_io);
             let served = tokio::spawn(async move {
                 handler
@@ -1412,6 +1610,45 @@ mod tests {
                 } }),
                 "clientCapabilities",
             ),
+            // A key that is there with a value of the wrong kind declares
+            // nothing either.
+            (
+                "a protocolVersion that is a number",
+                json!({ "_meta": {
+                    keys::PROTOCOL_VERSION: 7,
+                    keys::CLIENT_CAPABILITIES: {},
+                } }),
+                "protocolVersion",
+            ),
+            (
+                "a protocolVersion that is null",
+                json!({ "_meta": {
+                    keys::PROTOCOL_VERSION: null,
+                    keys::CLIENT_CAPABILITIES: {},
+                } }),
+                "protocolVersion",
+            ),
+            (
+                "clientCapabilities that are a list",
+                json!({ "_meta": {
+                    keys::PROTOCOL_VERSION: "2026-07-28",
+                    keys::CLIENT_CAPABILITIES: [],
+                } }),
+                "clientCapabilities",
+            ),
+            (
+                "clientCapabilities that are text",
+                json!({ "_meta": {
+                    keys::PROTOCOL_VERSION: "2026-07-28",
+                    keys::CLIENT_CAPABILITIES: "elicitation",
+                } }),
+                "clientCapabilities",
+            ),
+            (
+                "a _meta that is null",
+                json!({ "_meta": null }),
+                "protocolVersion",
+            ),
         ];
         for method in ["tools/list", "server/discover"] {
             for (shape, params, missing) in &shapes {
@@ -1455,6 +1692,34 @@ mod tests {
         // omission, and the request is served.
         let reply = wire.request("tools/list", with_envelope(json!({}))).await;
         assert!(reply["result"]["tools"].is_array(), "{reply}");
+    }
+
+    /// A `_meta` that is not an object is not a request the SDK reads at
+    /// all: `-32600`, under no id, like any line that is not a message.
+    /// Nothing of it runs.
+    #[tokio::test]
+    async fn a_meta_that_is_not_an_object_makes_a_line_that_is_not_a_message() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        for meta in [json!("2026-07-28"), json!([])] {
+            wire.ask(
+                "tools/call",
+                json!({ "name": "ssh_status", "arguments": {}, "_meta": meta }),
+            )
+            .await;
+            let reply = wire.next().await;
+            assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
+            assert!(reply.get("id").is_none(), "{reply}");
+            assert!(reply.get("result").is_none(), "{reply}");
+        }
+        assert_eq!(wire.next_if_any().await, None);
+        assert_eq!(
+            server
+                .metrics
+                .tool_calls_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     /// The methods the revision does not have, and the ones this server does
@@ -2467,10 +2732,293 @@ mod tests {
             .expect("the task serving the connection should not panic");
     }
 
+    fn tool_calls(server: &McpServer) -> u64 {
+        server
+            .metrics
+            .tool_calls_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A confirmation counts on the exchange that asked for it, and on no
+    /// other. The signed state of a confirmation names no caller, so the one
+    /// a full exchange obtained, replayed with its answer on an answer-only
+    /// exchange of the same server, must run nothing: an answer-only exchange
+    /// refuses before it reads any answer.
+    #[tokio::test]
+    async fn a_confirmation_obtained_on_a_full_exchange_is_refused_on_an_answer_only_one() {
+        let server = shared_server();
+        let mut full = Wire::open(Arc::clone(&server));
+        let asked = full
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        let state = asked["result"]["requestState"]
+            .as_str()
+            .expect("a full exchange signs the state of its question")
+            .to_owned();
+        let mut confirmed = destructive_call_from_a_confirming_client();
+        confirmed["requestState"] = json!(state);
+        confirmed["inputResponses"] = json!({
+            McpServer::CONFIRM_KEY: { "action": "accept", "content": { "confirm": true } },
+        });
+
+        let mut answer_only = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server)));
+        let reply = answer_only.request("tools/call", confirmed.clone()).await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("cannot be confirmed"), "{reply}");
+        assert_eq!(tool_calls(&server), 0, "the tool must not have run");
+
+        // The control: that state and that answer are what the full exchange
+        // waits for. There the tool runs, and fails on its unknown host.
+        let reply = full.request("tools/call", confirmed).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!text.contains("confirm"), "{reply}");
+        assert_eq!(tool_calls(&server), 1, "{reply}");
+    }
+
+    /// A call does not wait for its client to read. With a client that reads
+    /// nothing, the tool runs to its end and its slot of the concurrency
+    /// bound goes back; what it queued is written as the client reads, before
+    /// its answer.
+    #[tokio::test]
+    async fn a_call_gives_its_slot_back_while_its_client_reads_nothing() {
+        let server = shared_server();
+        let free = server.concurrent_limit.available_permits();
+        let mut wire = Wire::serve_on(
+            BridgeHandler::new(Arc::clone(&server)),
+            CancellationToken::new(),
+            NARROW_PIPE,
+        );
+        let mut params = with_envelope(json!({
+            "name": "ssh_docker_ps",
+            "arguments": { "host": "no-such-host" },
+        }));
+        params["_meta"]["progressToken"] = json!("p-1");
+        let id = wire.ask("tools/call", params).await;
+
+        tokio::time::timeout(WIRE_TIMEOUT, async {
+            while tool_calls(&server) == 0 || server.concurrent_limit.available_permits() != free {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call should end and free its slot although nothing is read");
+
+        let mut progress = 0;
+        let reply = loop {
+            let message = wire.next().await;
+            if message.get("id") == Some(&id) {
+                break message;
+            }
+            if message["method"] == json!("notifications/progress") {
+                progress += 1;
+            }
+        };
+        assert_eq!(progress, 3, "the progress comes before the answer");
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    }
+
+    /// A connection holds a bounded number of subscriptions. One more is
+    /// refused before anything is acknowledged; the place of a subscription
+    /// that ended is free again; another connection has its own.
+    #[tokio::test]
+    async fn a_connection_holds_a_bounded_number_of_subscriptions() {
+        async fn listen(wire: &mut Wire) -> Value {
+            let id = wire.ask("subscriptions/listen", listening_to_tools()).await;
+            let acknowledged = wire.next().await;
+            assert_eq!(
+                acknowledged["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "{acknowledged}"
+            );
+            id
+        }
+
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let mut open = Vec::new();
+        for _ in 0..SUBSCRIPTIONS_PER_CONNECTION {
+            open.push(listen(&mut wire).await);
+        }
+        assert_eq!(server.subscriptions.len(), SUBSCRIPTIONS_PER_CONNECTION);
+
+        let reply = wire
+            .request("subscriptions/listen", listening_to_tools())
+            .await;
+        assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
+        assert_eq!(server.subscriptions.len(), SUBSCRIPTIONS_PER_CONNECTION);
+
+        wire.notify("notifications/cancelled", json!({ "requestId": open[0] }))
+            .await;
+        tokio::time::timeout(WIRE_TIMEOUT, async {
+            while server.subscriptions.len() == SUBSCRIPTIONS_PER_CONNECTION {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the cancelled subscription should end");
+        listen(&mut wire).await;
+
+        let mut other = Wire::open(Arc::clone(&server));
+        listen(&mut other).await;
+        assert_eq!(server.subscriptions.len(), SUBSCRIPTIONS_PER_CONNECTION + 1);
+    }
+
+    /// A client that does not read its answers is not read from: the server
+    /// holds the requests of its window, and no more. Once the client reads,
+    /// every request it wrote is answered.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_its_answers_is_not_read_from() {
+        const ASKED: usize = 400;
+        let server = shared_server();
+        let window = server.config.read().await.limits.max_concurrent_commands
+            + SUBSCRIPTIONS_PER_CONNECTION
+            + WAITING_REQUESTS_PER_CONNECTION;
+        let Wire {
+            mut lines,
+            mut writer,
+            served: _served,
+            ..
+        } = Wire::serve_on(
+            BridgeHandler::new(server),
+            CancellationToken::new(),
+            NARROW_PIPE,
+        );
+
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writing = tokio::spawn({
+            let written = Arc::clone(&written);
+            async move {
+                for id in 1..=ASKED {
+                    let mut line = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "unknown/method",
+                        "params": with_envelope(json!({})),
+                    })
+                    .to_string();
+                    line.push('\n');
+                    writer
+                        .write_all(line.as_bytes())
+                        .await
+                        .expect("the connection should stay open");
+                    written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // The input stays open until the answers are read.
+                writer
+            }
+        });
+
+        // The server stops reading: the client can write no further.
+        let held = tokio::time::timeout(WIRE_TIMEOUT, async {
+            loop {
+                let before = written.load(std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(SILENCE).await;
+                if written.load(std::sync::atomic::Ordering::Relaxed) == before {
+                    break before;
+                }
+            }
+        })
+        .await
+        .expect("the client should be stopped before it has written everything");
+        // The window, the request waiting for a place in it, and one whose
+        // last bytes are still in the pipe.
+        assert!(
+            held <= window + 2,
+            "{held} requests were taken from a client that reads nothing (window: {window})"
+        );
+
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < ASKED {
+            let line = tokio::time::timeout(WIRE_TIMEOUT, lines.next_line())
+                .await
+                .expect("the server should answer as the client reads")
+                .expect("the server output should be readable")
+                .expect("the server should not have closed its output");
+            let reply: Value = serde_json::from_str(&line).expect("one JSON value per line");
+            assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+            answered.insert(reply["id"].as_u64().expect("the id of a request"));
+        }
+        assert_eq!(answered.len(), ASKED);
+        let _writer = writing.await.expect("the writer should not panic");
+    }
+
+    /// A request cannot be put out of its client's reach by a second one
+    /// under the same id. The SDK would run both and keep the means to
+    /// cancel the second only; here the second is ignored, and a
+    /// cancellation still stops the first.
+    #[tokio::test]
+    async fn a_request_reusing_an_id_in_flight_is_ignored() {
+        let server = shared_server();
+        let slots = every_slot(&server).await;
+        let mut wire = Wire::open(Arc::clone(&server));
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": "same",
+            "method": "tools/call",
+            "params": with_envelope(json!({ "name": "ssh_status", "arguments": {} })),
+        });
+        wire.send(&call).await;
+        wire.send(&call).await;
+        wire.notify("notifications/cancelled", json!({ "requestId": "same" }))
+            .await;
+        // The control of the cancellation: a request that is kept.
+        let kept = wire.ask("tools/list", with_envelope(json!({}))).await;
+        assert_eq!(
+            wire.next_if_any().await,
+            None,
+            "everything waits for a slot"
+        );
+        drop(slots);
+
+        let reply = wire.next().await;
+        assert_eq!(reply["id"], kept, "{reply}");
+        assert_eq!(
+            wire.next_if_any().await,
+            None,
+            "nothing under the reused id"
+        );
+        assert_eq!(tool_calls(&server), 0, "neither call may have run");
+
+        // The id is free again once its request is over.
+        wire.send(&call).await;
+        let reply = wire.answer_to(&json!("same")).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(tool_calls(&server), 1);
+    }
+
     /// A scripted line transport: hands out `incoming`, then reports the end
-    /// of its input for good.
+    /// of its input for good. What it is sent is written when its client
+    /// reads: `read` holds one permit for each message that client reads.
     struct Scripted {
         incoming: std::collections::VecDeque<RxJsonRpcMessage<RoleServer>>,
+        read: Arc<Semaphore>,
+    }
+
+    impl Scripted {
+        /// A script whose client reads whatever it is sent.
+        fn of(incoming: impl IntoIterator<Item = RxJsonRpcMessage<RoleServer>>) -> Self {
+            Self {
+                incoming: incoming.into_iter().collect(),
+                read: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+            }
+        }
+
+        /// The same script, whose client reads nothing until `read` is
+        /// given permits.
+        fn of_a_client_that_does_not_read(
+            incoming: impl IntoIterator<Item = RxJsonRpcMessage<RoleServer>>,
+        ) -> Self {
+            Self {
+                read: Arc::new(Semaphore::new(0)),
+                ..Self::of(incoming)
+            }
+        }
     }
 
     impl Transport<RoleServer> for Scripted {
@@ -2480,7 +3028,13 @@ mod tests {
             &mut self,
             _item: TxJsonRpcMessage<RoleServer>,
         ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-            std::future::ready(Ok(()))
+            let read = Arc::clone(&self.read);
+            async move {
+                if let Ok(permit) = read.acquire_owned().await {
+                    permit.forget();
+                }
+                Ok(())
+            }
         }
 
         fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleServer>>> + Send {
@@ -2496,43 +3050,63 @@ mod tests {
         serde_json::from_value(message).expect("a message a client may send")
     }
 
+    fn scripted_request(id: u32, method: &str, params: &Value) -> RxJsonRpcMessage<RoleServer> {
+        incoming(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+    }
+
+    fn scripted_cancellation(id: u32) -> RxJsonRpcMessage<RoleServer> {
+        incoming(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id },
+        }))
+    }
+
+    fn scripted_answer(id: i64) -> TxJsonRpcMessage<RoleServer> {
+        JsonRpcMessage::error(
+            ErrorData::internal_error("answered", None),
+            Some(RequestId::Number(id)),
+        )
+    }
+
+    /// The ids of the requests `transport` counts in flight, and of those
+    /// that are subscriptions.
+    fn in_flight<T>(transport: &ServedLines<T>) -> (Vec<RequestId>, Vec<RequestId>) {
+        let ids = |subscriptions_only: bool| {
+            transport
+                .in_flight
+                .iter()
+                .filter(|known| known.subscription || !subscriptions_only)
+                .map(|known| known.id.clone())
+                .collect()
+        };
+        (ids(false), ids(true))
+    }
+
+    /// Whether `transport` hands out nothing for now.
+    async fn reads_nothing<T: Transport<RoleServer>>(transport: &mut ServedLines<T>) -> bool {
+        tokio::time::timeout(SILENCE, transport.receive())
+            .await
+            .is_err()
+    }
+
     /// At the end of the input, exactly the subscriptions still open are
     /// cancelled: not one its client cancelled, not one that was answered,
     /// not an ordinary request. And a subscription that ended is forgotten,
     /// so a long connection does not accumulate them.
     #[tokio::test]
     async fn only_the_subscriptions_still_open_are_cancelled_at_the_end_of_the_input() {
-        let listen = |id: u32| {
-            incoming(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "subscriptions/listen",
-                "params": listening_to_tools(),
-            }))
-        };
-        let mut transport = EndingWithInput {
-            lines: Scripted {
-                incoming: [
-                    listen(1),
-                    listen(2),
-                    incoming(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/cancelled",
-                        "params": { "requestId": 1 },
-                    })),
-                    incoming(json!({
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/list",
-                        "params": with_envelope(json!({})),
-                    })),
-                    listen(4),
-                ]
-                .into(),
-            },
-            listening: Vec::new(),
-            input_ended: false,
-        };
+        let listen = |id: u32| scripted_request(id, "subscriptions/listen", &listening_to_tools());
+        let mut transport = ServedLines::new(
+            Scripted::of([
+                listen(1),
+                listen(2),
+                scripted_cancellation(1),
+                scripted_request(3, "tools/list", &with_envelope(json!({}))),
+                listen(4),
+            ]),
+            8,
+        );
 
         for _ in 0..5 {
             transport
@@ -2540,20 +3114,23 @@ mod tests {
                 .await
                 .expect("the script has five messages");
         }
+        let (all, subscriptions) = in_flight(&transport);
         assert_eq!(
-            transport.listening,
-            [RequestId::Number(2), RequestId::Number(4)]
+            all,
+            [
+                RequestId::Number(2),
+                RequestId::Number(3),
+                RequestId::Number(4)
+            ]
         );
+        assert_eq!(subscriptions, [RequestId::Number(2), RequestId::Number(4)]);
 
         // The server ends subscription 2 itself: it is answered.
         transport
-            .send(JsonRpcMessage::error(
-                ErrorData::internal_error("ended by the server", None),
-                Some(RequestId::Number(2)),
-            ))
+            .send(scripted_answer(2))
             .await
             .expect("the script accepts everything");
-        assert_eq!(transport.listening, [RequestId::Number(4)]);
+        assert_eq!(in_flight(&transport).1, [RequestId::Number(4)]);
 
         let cancellation = transport
             .receive()
@@ -2564,6 +3141,106 @@ mod tests {
             json!(4)
         );
         assert!(transport.receive().await.is_none());
+        assert!(transport.receive().await.is_none());
+        // The ordinary request is left to be answered.
+        assert_eq!(in_flight(&transport).0, [RequestId::Number(3)]);
+    }
+
+    /// The window of a connection, one event at a time. A request holds its
+    /// place until its handler has returned (here: until the message the
+    /// transport handed out is dropped) AND its answer is written or its
+    /// client has cancelled it. While the window is full the next request
+    /// waits, and nothing is read behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_holds_its_place_until_it_is_served_and_its_answer_is_read() {
+        let request = |id: u32| scripted_request(id, "tools/list", &with_envelope(json!({})));
+        let id_of = |message: &RxJsonRpcMessage<RoleServer>| {
+            serde_json::to_value(message).expect("a message")["id"].clone()
+        };
+        let lines = Scripted::of_a_client_that_does_not_read([
+            request(1),
+            request(2),
+            request(3),
+            scripted_cancellation(3),
+            request(4),
+            request(5),
+        ]);
+        let read = Arc::clone(&lines.read);
+        let mut transport = ServedLines::new(lines, 2);
+
+        let first = transport.receive().await.expect("request 1");
+        let second = transport.receive().await.expect("request 2");
+        assert!(
+            reads_nothing(&mut transport).await,
+            "the window is full: request 3 waits"
+        );
+
+        // Request 1 is served and answered, but its client has not read the
+        // answer: the server still holds it.
+        drop(first);
+        let writing = tokio::spawn(transport.send(scripted_answer(1)));
+        assert!(reads_nothing(&mut transport).await);
+        read.add_permits(1);
+        writing
+            .await
+            .expect("the write should not panic")
+            .expect("the script accepts everything");
+        let third = transport.receive().await.expect("request 3");
+        assert_eq!(id_of(&third), json!(3));
+
+        // What is not a request is read with the window full: this is the
+        // cancellation of request 3. Its handler has not returned yet.
+        let cancellation = transport.receive().await.expect("the cancellation");
+        assert_eq!(
+            serde_json::to_value(&cancellation).expect("a message")["params"]["requestId"],
+            json!(3)
+        );
+        assert!(reads_nothing(&mut transport).await, "request 4 waits");
+        drop(third);
+        let fourth = transport.receive().await.expect("request 4");
+        assert_eq!(id_of(&fourth), json!(4));
+
+        // Request 2: its handler returns first, and its answer is written
+        // after.
+        drop(second);
+        assert!(reads_nothing(&mut transport).await, "request 5 waits");
+        read.add_permits(1);
+        transport
+            .send(scripted_answer(2))
+            .await
+            .expect("the script accepts everything");
+        let fifth = transport.receive().await.expect("request 5");
+        assert_eq!(id_of(&fifth), json!(5));
+
+        assert!(transport.receive().await.is_none(), "the end of the input");
+    }
+
+    /// A request under the id of a request still in flight is not handed to
+    /// the SDK. The id is free again once its request is answered.
+    #[tokio::test]
+    async fn a_request_under_an_id_in_flight_is_not_handed_out() {
+        let request = |id: u32| scripted_request(id, "tools/list", &with_envelope(json!({})));
+        let mut transport = ServedLines::new(
+            Scripted::of([request(1), request(1), request(2), request(1)]),
+            8,
+        );
+
+        let _first = transport.receive().await.expect("request 1");
+        let _second = transport.receive().await.expect("request 2");
+        assert_eq!(
+            in_flight(&transport).0,
+            [RequestId::Number(1), RequestId::Number(2)]
+        );
+
+        transport
+            .send(scripted_answer(1))
+            .await
+            .expect("the script accepts everything");
+        let _again = transport.receive().await.expect("request 1, asked again");
+        assert_eq!(
+            in_flight(&transport).0,
+            [RequestId::Number(2), RequestId::Number(1)]
+        );
         assert!(transport.receive().await.is_none());
     }
 }

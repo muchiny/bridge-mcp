@@ -166,6 +166,19 @@ refused over HTTP. What a client sees change is listed under Changed.
     a `notifications/cancelled` or a `tasks/cancel` sent meanwhile waited
     behind the request it was meant to stop. A request cancelled while it
     waits for a slot never starts.
+  - The reading keeps a bound, wider than that of 8.0.0. A connection has at
+    most `limits.max_concurrent_commands` + 32 requests in flight, a request
+    being in flight from the line that carries it until its handler has
+    returned and its answer is written, or its client has cancelled it. The
+    request after those, and whatever follows it, is read when one of them
+    is over. A client that reads its answers does not meet that bound; one
+    that writes requests without reading their answers is no longer read
+    from, where 8.0.0 stopped at its 100 queued answers.
+  - A connection holds at most 16 subscriptions open. One more is answered
+    `-32600`, before anything is acknowledged. 8.0.0 set no limit.
+  - A request that reuses the id of a request of the same connection still
+    in flight is ignored, and logged: it is not run, and it is not answered,
+    as an answer under that id would read as the answer of the first.
   - When the client closes its side, the calls in flight have 5 s to answer
     (2 s in 8.0.0), then they are cancelled; 8.0.0 left them running until
     the process ended. Subscriptions end at once and are not answered.
@@ -225,6 +238,35 @@ refused over HTTP. What a client sees change is listed under Changed.
   parser and dispatcher. The first now checks that no line makes the
   connection stop serving, and that a line is answered with a result only
   when it is one JSON object naming `jsonrpc`, `id` and `method` once each.
+- **A log record is one line.** The control characters of a field value (a
+  line break, an escape sequence) are written escaped (`\n`, `\u{1b}`) in
+  the log on stderr. Field names, the message and the colours of a terminal
+  log are unchanged.
+
+### Fixed
+
+- **A subscription stopped receiving its notifications when another
+  connection that held a subscription under the same request id ended.** A
+  dead subscription was pruned by its id, which a client chooses, so two
+  connections could share one. It is pruned by its channel.
+
+### Security
+
+- **A value could forge a log line.** The id of a request, an argument of a
+  tool or the error text of a remote host was written to the log as it came:
+  one holding a line break ended its record and started what read as
+  another, at the level and with the text of its author's choice. See "A log
+  record is one line" above.
+- **A destructive-tool confirmation is refused on a transport that cannot
+  ask for one, before any answer is read.** Over HTTP a destructive tool is
+  refused while `security.require_elicitation_on_destructive` is on, but the
+  refusal came after the answers of the request were read: a call carrying
+  an accepted confirmation and its signed `requestState` was run. The state
+  names no caller, so a state signed for a stdio or daemon client of an
+  instance sharing its `MCP_REQUEST_STATE_KEY` with the HTTP one, replayed
+  over HTTP within its five minutes for the same tool and arguments,
+  confirmed the call there. Present since the confirmation became a round
+  trip (3.0.0).
 
 ## [8.0.0] - 2026-11-07
 

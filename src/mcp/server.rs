@@ -876,6 +876,22 @@ impl McpServer {
             return Confirmation::NotRequired;
         }
 
+        // Fail closed without a session, and BEFORE any answer is read. The
+        // gate cannot prove the caller can be asked, so it does not run the
+        // tool. This is what makes the HTTP transport refuse destructive tools
+        // outright: its requests are dispatched with no session.
+        //
+        // The order is the property. A signed state binds no caller
+        // (`request_principal`), so a confirmation obtained on a transport
+        // that may ask would otherwise be honoured, replayed with its state,
+        // on one that may not.
+        let Some(session) = session else {
+            return Confirmation::Refused(format!(
+                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
+                 enabled, but no session context is available — the operation cannot be confirmed."
+            ));
+        };
+
         if let Some(answer) = answers.get(Self::CONFIRM_KEY) {
             // BOTH halves, via one predicate: the action must be `accept` AND
             // the form's `confirm` must be true. Reading only the action would
@@ -903,16 +919,6 @@ impl McpServer {
             });
         }
 
-        // Fail closed without a session, exactly as before. The gate cannot
-        // prove the caller can be asked, so it does not run the tool. Note this
-        // is what makes the HTTP transport refuse destructive tools outright
-        // today: ordinary POSTs dispatch with no session.
-        let Some(session) = session else {
-            return Confirmation::Refused(format!(
-                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
-                 enabled, but no session context is available — the operation cannot be confirmed."
-            ));
-        };
         // "Servers MUST NOT send an `inputRequests` that the client has not
         // declared support for in its capabilities. For example, if a client
         // does not declare support for `elicitation`, the server MUST NOT

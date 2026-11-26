@@ -236,25 +236,28 @@ impl SubscriptionRegistry {
     }
 
     /// Fire-and-forget delivery. A full channel drops the message (the
-    /// client refreshes on demand); a closed channel prunes the entry so
+    /// client refreshes on demand); a closed channel prunes its entries so
     /// dead subscriptions cannot accumulate.
+    ///
+    /// A dead subscription is one whose CHANNEL is closed. Its id says
+    /// nothing: a request id is chosen by its client, so two connections
+    /// may each hold a subscription `1`, and the end of one is not the end
+    /// of the other.
     fn deliver<F>(&self, targets: &[(Value, mpsc::Sender<JsonRpcNotification>)], make: F) -> usize
     where
         F: Fn(&Value) -> JsonRpcNotification,
     {
         let mut delivered = 0;
-        let mut dead = Vec::new();
+        let mut any_closed = false;
         for (id, tx) in targets {
             match tx.try_send(make(id)) {
                 Ok(()) => delivered += 1,
-                Err(TrySendError::Closed(_)) => dead.push(id.clone()),
+                Err(TrySendError::Closed(_)) => any_closed = true,
                 Err(TrySendError::Full(_)) => {}
             }
         }
-        if !dead.is_empty()
-            && let Ok(mut entries) = self.entries.lock()
-        {
-            entries.retain(|e| !dead.contains(&e.id));
+        if any_closed && let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|e| !e.tx.is_closed());
         }
         delivered
     }
@@ -375,6 +378,30 @@ mod tests {
 
         assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 0);
         assert_eq!(reg.len(), 0, "a dead subscription must be pruned");
+    }
+
+    /// Two connections may each hold a subscription under the same id: a
+    /// client chooses the id of its request. The end of one connection
+    /// prunes its subscription and leaves the other's alone.
+    #[test]
+    fn a_dead_subscription_is_pruned_without_the_live_one_of_the_same_id() {
+        let reg = SubscriptionRegistry::new();
+        let (tx_gone, rx_gone) = ch();
+        let (tx_live, mut rx_live) = ch();
+        reg.register(serde_json::json!(1), tools_only(), tx_gone);
+        reg.register(serde_json::json!(1), tools_only(), tx_live);
+        drop(rx_gone);
+
+        assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
+        assert_eq!(reg.len(), 1, "only the dead subscription is pruned");
+        assert!(rx_live.try_recv().is_ok());
+
+        assert_eq!(
+            reg.publish_topic(NotificationTopic::ToolsListChanged),
+            1,
+            "the live subscription is still served"
+        );
+        assert!(rx_live.try_recv().is_ok());
     }
 
     #[test]

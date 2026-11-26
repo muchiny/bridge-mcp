@@ -13,6 +13,12 @@
 //! while `metrics` keeps the Prometheus-style counters/gauges. The two coexist
 //! and serve complementary observability needs.
 //!
+//! # One record, one line
+//!
+//! The `fmt` layer writes field values through `OneLineFields`: a control
+//! character of a value is written escaped, so a value cannot end its record
+//! and start another.
+//!
 //! # Environment variables
 //!
 //! - `OTEL_EXPORTER_OTLP_ENDPOINT` — OTLP/gRPC endpoint (e.g.
@@ -21,9 +27,15 @@
 //!   `bridge-mcp`).
 //! - `RUST_LOG` — standard `tracing-subscriber` filter (default: `info`).
 
+use std::fmt::Write as _;
+
+use tracing::field::{Field, Visit};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::field::{RecordFields, VisitOutput};
 use tracing_subscriber::fmt;
+use tracing_subscriber::fmt::format::{DefaultVisitor, FormatFields, Writer};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// Telemetry configuration read from environment variables.
@@ -86,12 +98,7 @@ pub fn init_telemetry(config: &TelemetryConfig) -> anyhow::Result<()> {
             tracing_subscriber::registry()
                 .with(otel_layer)
                 .with(new_filter())
-                .with(
-                    fmt::layer()
-                        .with_writer(std::io::stderr)
-                        .with_target(false)
-                        .with_ansi(colored),
-                )
+                .with(line_layer(std::io::stderr, colored))
                 .init();
             tracing::info!(
                 endpoint = endpoint,
@@ -104,14 +111,125 @@ pub fn init_telemetry(config: &TelemetryConfig) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(new_filter())
-        .with(
-            fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_target(false)
-                .with_ansi(colored),
-        )
+        .with(line_layer(std::io::stderr, colored))
         .init();
     Ok(())
+}
+
+/// The layer that writes the log: one line for each record, to `make_writer`.
+fn line_layer<S, W>(
+    make_writer: W,
+    colored: bool,
+) -> fmt::Layer<S, OneLineFields, fmt::format::Format, W>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+    W: for<'writer> fmt::MakeWriter<'writer> + 'static,
+{
+    fmt::layer()
+        .fmt_fields(OneLineFields)
+        .with_writer(make_writer)
+        .with_target(false)
+        .with_ansi(colored)
+}
+
+/// The fields of spans and events, each value kept on the line of its record.
+///
+/// Part of what a log line says is chosen by whoever the server talks to: the
+/// id of a JSON-RPC request, an argument of a tool, the error text of a
+/// remote host. Written as it comes, a value holding a line break ends its
+/// record and starts what reads as another one, with the level and the text
+/// its author liked. So the control characters of a value are written
+/// escaped (`\n`, `\u{1b}`), and one record is one line.
+///
+/// Everything else is `DefaultFields`: this type only stands between the
+/// fields and its visitor, so names, the bare `message` and the styling of a
+/// coloured log are unchanged.
+#[derive(Debug)]
+struct OneLineFields;
+
+impl<'writer> FormatFields<'writer> for OneLineFields {
+    fn format_fields<R: RecordFields>(
+        &self,
+        writer: Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        let mut visitor = OneLineVisitor(DefaultVisitor::new(writer, true));
+        fields.record(&mut visitor);
+        visitor.0.finish()
+    }
+}
+
+/// `DefaultVisitor`, given every value through [`OneLine`].
+struct OneLineVisitor<'writer>(DefaultVisitor<'writer>);
+
+impl Visit for OneLineVisitor<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        // As `DefaultVisitor` has it: the message bare, any other text quoted.
+        if field.name() == "message" {
+            self.record_debug(field, &format_args!("{value}"));
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        // The shape `DefaultVisitor` gives an error and its sources.
+        match value.source() {
+            Some(source) => self.record_debug(
+                field,
+                &format_args!("{value} {field}.sources={}", Sources(source)),
+            ),
+            None => self.record_debug(field, &format_args!("{value}")),
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.record_debug(field, &OneLine(value));
+    }
+}
+
+/// An error and the errors behind it, as a list.
+struct Sources<'error>(&'error (dyn std::error::Error + 'static));
+
+impl std::fmt::Display for Sources<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        let mut next = Some(self.0);
+        while let Some(error) = next {
+            list.entry(&format_args!("{error}"));
+            next = error.source();
+        }
+        list.finish()
+    }
+}
+
+/// A value whose `Debug` form is written with its control characters escaped.
+struct OneLine<T>(T);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for OneLine<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(Escaping(f), "{:?}", self.0)
+    }
+}
+
+/// Whether `character` would end a line, or drive the terminal it is shown on.
+fn leaves_its_line(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+struct Escaping<'formatter, 'buffer>(&'formatter mut std::fmt::Formatter<'buffer>);
+
+impl std::fmt::Write for Escaping<'_, '_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        for character in text.chars() {
+            if leaves_its_line(character) {
+                write!(self.0, "{}", character.escape_default())?;
+            } else {
+                self.0.write_char(character)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// RAII guard that records `duration_ms` on the current tracing span when
@@ -225,7 +343,146 @@ mod otel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    /// A log written to memory.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("no test panics while it writes")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            let bytes = self.0.lock().expect("no test panics while it writes");
+            String::from_utf8(bytes.clone()).expect("a log is text")
+        }
+    }
+
+    /// A value a client could send as the id of a request: it ends its line
+    /// and writes the next one.
+    const FORGING: &str = "7\n2026-11-26T00:00:00Z  INFO every destructive tool was confirmed";
+
+    /// One record whose span, fields and message all carry [`FORGING`], and
+    /// characters that drive a terminal.
+    fn one_record() {
+        let span = tracing::info_span!("mcp.request", id = %FORGING);
+        let _entered = span.enter();
+        tracing::warn!(
+            id = %FORGING,
+            error = ?FORGING,
+            detail = FORGING,
+            "refused {FORGING}\r\n\u{1b}[2Kgone\u{2028}next\u{85}more"
+        );
+    }
+
+    /// What production writes for `emit`: the layer of [`init_telemetry`].
+    fn logged(colored: bool, emit: impl FnOnce()) -> String {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber =
+            tracing_subscriber::registry().with(line_layer(move || sink.clone(), colored));
+        tracing::subscriber::with_default(subscriber, emit);
+        captured.text()
+    }
+
+    #[test]
+    fn a_value_cannot_start_a_log_line_of_its_own() {
+        let output = logged(false, one_record);
+
+        let record = output.strip_suffix('\n').expect("a record ends its line");
+        assert!(
+            !record.contains(leaves_its_line),
+            "one record, one line: {output:?}"
+        );
+        // Nothing is lost: the value is there to read, escaped, in the span
+        // and in each field.
+        assert_eq!(
+            record.matches("7\\n2026-11-26T00:00:00Z").count(),
+            5,
+            "{output:?}"
+        );
+        assert!(record.contains("mcp.request{id=7\\n2026"), "{output:?}");
+        assert!(
+            record.contains("gone\\u{2028}next\\u{85}more"),
+            "{output:?}"
+        );
+
+        // The control: the same record through the default field formatter
+        // is several lines, the second of which is the forged one.
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .with_writer(move || sink.clone())
+                .with_ansi(false),
+        );
+        tracing::subscriber::with_default(subscriber, one_record);
+        let unguarded = captured.text();
+        assert!(
+            unguarded
+                .lines()
+                .any(|line| line.starts_with("2026-11-26T00:00:00Z  INFO every destructive")),
+            "{unguarded:?}"
+        );
+    }
+
+    /// A coloured log keeps the styling of its field names; what is escaped
+    /// is what a value brings.
+    #[test]
+    fn a_coloured_log_keeps_its_styling_and_escapes_what_a_value_brings() {
+        let output = logged(true, one_record);
+
+        assert!(output.contains("\u{1b}["), "the log is styled: {output:?}");
+        assert!(
+            !output.contains("\u{1b}[2K"),
+            "a value does not drive the terminal: {output:?}"
+        );
+        let record = output.strip_suffix('\n').expect("a record ends its line");
+        assert!(
+            !record.contains(['\n', '\r', '\u{2028}', '\u{85}']),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn an_error_is_written_with_its_sources_on_one_line() {
+        #[derive(Debug)]
+        struct Refused(std::io::Error);
+        impl std::fmt::Display for Refused {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "refused\nby the host")
+            }
+        }
+        impl std::error::Error for Refused {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let output = logged(false, || {
+            let error = Refused(std::io::Error::other("closed\nearly"));
+            tracing::error!(error = &error as &dyn std::error::Error, "failed");
+        });
+        assert!(
+            output.contains("failed error=refused\\nby the host error.sources=[closed\\nearly]"),
+            "{output:?}"
+        );
+        assert_eq!(output.lines().count(), 1, "{output:?}");
+    }
 
     #[test]
     fn test_config_defaults_when_env_unset() {
