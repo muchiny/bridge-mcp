@@ -1448,7 +1448,9 @@ mod tests {
 
     use super::super::tests::{create_test_server, test_config};
     use super::*;
-    use crate::mcp::protocol::{JsonRpcNotification, SUPPORTED_PROTOCOL_VERSIONS};
+    use crate::mcp::protocol::{
+        JsonRpcNotification, SUPPORTED_PROTOCOL_VERSIONS, TaskNotificationParams,
+    };
     use crate::mcp::request_meta::keys;
 
     const WIRE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -4753,5 +4755,604 @@ mod tests {
         assert!(transport.receive().await.is_none());
         assert_eq!(in_flight(&transport).0, Vec::<RequestId>::new());
         assert_eq!(transport.minted, u64::MAX);
+    }
+
+    // ─── Whole messages ──────────────────────────────────────────────
+    //
+    // The tests above read one member of a message. These read all of it:
+    // whatever model builds a message, a client must be written the same
+    // members, under the same names, with the same values.
+
+    /// The `_meta` of a result: the server's name, as every result but
+    /// discovery carries it.
+    fn names_the_server() -> Value {
+        json!({
+            keys::SERVER_INFO: {
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "_meta": {
+                    crate::mcp::protocol::BUILD_META_KEY: {
+                        "rev": crate::mcp::protocol::BUILD_REV,
+                        "version": SERVER_VERSION,
+                    },
+                },
+            },
+        })
+    }
+
+    /// `message` without what changes from one run to the next: the two
+    /// dates of a task, which must be there and be text.
+    fn without_its_dates(mut message: Value, task: &str) -> Value {
+        let at = if message.get("result").is_some() {
+            "result"
+        } else {
+            "params"
+        };
+        for date in ["createdAt", "lastUpdatedAt"] {
+            let removed = message[at]
+                .as_object_mut()
+                .and_then(|members| members.remove(date));
+            assert!(
+                removed.as_ref().is_some_and(Value::is_string),
+                "{task}: {date} is {removed:?}"
+            );
+        }
+        message
+    }
+
+    /// The call every test below makes when it wants a tool to fail without
+    /// a network: read-only, on a host the configuration does not have.
+    fn failing_call() -> Value {
+        with_envelope(json!({
+            "name": "ssh_docker_ps",
+            "arguments": { "host": "no-such-host" },
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_call_tells_its_caller_of_its_progress_and_its_log_in_these_messages() {
+        let mut wire = Wire::open(shared_server());
+        let mut params = failing_call();
+        params["_meta"]["progressToken"] = json!("p-1");
+        params["_meta"][keys::LOG_LEVEL] = json!("debug");
+        let (mut notifications, reply) = wire.exchange("tools/call", params).await;
+
+        // How long the call took is the one member that varies.
+        let log = notifications
+            .iter_mut()
+            .find(|message| message["method"] == json!("notifications/message"))
+            .expect("a log line");
+        let took = log["params"]["data"]["duration_ms"].take();
+        assert!(took.is_u64(), "{took}");
+
+        let progress = |step: f64, message: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": "p-1",
+                    "progress": step,
+                    "total": 3.0,
+                    "message": message,
+                },
+            })
+        };
+        assert_eq!(
+            notifications,
+            [
+                progress(1.0, "Preparing execution..."),
+                progress(2.0, "Executing ssh_docker_ps..."),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {
+                        "level": "error",
+                        "logger": "bridge-mcp",
+                        "data": {
+                            "event": "tool_failed",
+                            "tool": "ssh_docker_ps",
+                            "error": "Unknown host: no-such-host",
+                            "duration_ms": null,
+                        },
+                    },
+                }),
+                progress(3.0, "Failed: Unknown host: no-such-host"),
+            ]
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "_meta": names_the_server(),
+                    "resultType": "complete",
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "Unknown host: no-such-host" }],
+                },
+            })
+        );
+
+        // A token that is a number stays one.
+        let mut params = failing_call();
+        params["_meta"]["progressToken"] = json!(7);
+        let (notifications, _) = wire.exchange("tools/call", params).await;
+        assert_eq!(notifications.len(), 3, "{notifications:?}");
+        assert_eq!(
+            notifications[0],
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": 7,
+                    "progress": 1.0,
+                    "total": 3.0,
+                    "message": "Preparing execution...",
+                },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_is_answered_in_these_messages_whatever_its_state() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let owner = Principal::Stdio;
+        let tasks = &server.task_store;
+        let (working, _) = tasks.create_task(&owner).await.expect("a task");
+        let (completed, _) = tasks.create_task(&owner).await.expect("a task");
+        let (failed, _) = tasks.create_task(&owner).await.expect("a task");
+        let done = json!({ "content": [{ "type": "text", "text": "done" }], "isError": false });
+        let cancelled = json!({ "code": -32800, "message": "Request cancelled by client" });
+        tasks.complete_task(&completed, done.clone()).await;
+        tasks
+            .fail_task(
+                &failed,
+                "Task was cancelled during execution.",
+                cancelled.clone(),
+            )
+            .await;
+
+        let task = |id: &str, status: &str, says: &str| {
+            json!({
+                "_meta": names_the_server(),
+                "resultType": "complete",
+                "taskId": id,
+                "status": status,
+                "statusMessage": says,
+                "pollIntervalMs": 2000,
+                "ttlMs": 3_600_000,
+            })
+        };
+        let mut expected_completed = task(&completed, "completed", "Task completed successfully.");
+        expected_completed["result"] = done;
+        let mut expected_failed = task(&failed, "failed", "Task was cancelled during execution.");
+        expected_failed["error"] = cancelled;
+        let asked = [
+            (
+                &working,
+                task(&working, "working", "Task is being processed."),
+            ),
+            (&completed, expected_completed),
+            (&failed, expected_failed),
+        ];
+        for (id, expected) in asked {
+            let reply = wire
+                .request("tasks/get", with_tasks_envelope(json!({ "taskId": id })))
+                .await;
+            let reply = without_its_dates(reply, id);
+            assert_eq!(reply["result"], expected, "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+
+        // The two methods that answer nothing answer the server's name, and
+        // that the result is whole.
+        let acknowledged = json!({ "_meta": names_the_server(), "resultType": "complete" });
+        let reply = wire
+            .request(
+                "tasks/update",
+                with_tasks_envelope(json!({ "taskId": working, "inputResponses": {} })),
+            )
+            .await;
+        assert_eq!(reply["result"], acknowledged, "{reply}");
+        let reply = wire
+            .request(
+                "tasks/cancel",
+                with_tasks_envelope(json!({ "taskId": working })),
+            )
+            .await;
+        assert_eq!(reply["result"], acknowledged, "{reply}");
+
+        let reply = wire
+            .request(
+                "tasks/get",
+                with_tasks_envelope(json!({ "taskId": working })),
+            )
+            .await;
+        assert_eq!(
+            without_its_dates(reply, &working)["result"],
+            task(&working, "cancelled", "Task was cancelled by request.")
+        );
+
+        let id = wire
+            .ask(
+                "tasks/get",
+                with_tasks_envelope(json!({ "taskId": "no-such-task" })),
+            )
+            .await;
+        assert_eq!(
+            wire.answer_to(&id).await,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": "Task not found: no-such-task" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn every_served_method_answers_a_whole_result_under_these_members() {
+        const LIST: &str = "_meta cacheScope resultType ttlMs";
+        let mut wire = Wire::open(shared_server());
+        // Each method, what it is asked, and the members of its result
+        // beside those of `LIST`, or beside `_meta` and `resultType`.
+        let calls = [
+            (
+                "server/discover",
+                json!({}),
+                Some("capabilities instructions supportedVersions"),
+            ),
+            ("tools/list", json!({}), Some("tools")),
+            ("prompts/list", json!({}), Some("prompts")),
+            ("resources/list", json!({}), Some("resources")),
+            (
+                "resources/templates/list",
+                json!({}),
+                Some("resourceTemplates"),
+            ),
+            (
+                "resources/read",
+                json!({ "uri": "history://recent" }),
+                Some("contents"),
+            ),
+            (
+                "tools/call",
+                json!({ "name": "ssh_status", "arguments": {} }),
+                None,
+            ),
+            (
+                "prompts/get",
+                json!({ "name": "system-health", "arguments": { "host": "no-such-host" } }),
+                None,
+            ),
+            (
+                "completion/complete",
+                json!({
+                    "ref": { "type": "ref/prompt", "name": "diagnose_host" },
+                    "argument": { "name": "environment", "value": "" },
+                }),
+                None,
+            ),
+        ];
+        let own = [
+            ("tools/call", "content"),
+            ("prompts/get", "messages"),
+            ("completion/complete", "completion"),
+        ];
+        for (method, params, listed) in calls {
+            let reply = wire.request(method, with_envelope(params)).await;
+            let result = reply["result"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{method}: {reply}"));
+            let mut expected: Vec<&str> = match listed {
+                Some(members) => LIST.split(' ').chain(members.split(' ')).collect(),
+                None => own
+                    .iter()
+                    .filter(|(of, _)| *of == method)
+                    .map(|(_, member)| *member)
+                    .chain(["_meta", "resultType"])
+                    .collect(),
+            };
+            expected.sort_unstable();
+            let mut written: Vec<&str> = result.keys().map(String::as_str).collect();
+            written.sort_unstable();
+            assert_eq!(written, expected, "{method}");
+            assert_eq!(result["resultType"], json!("complete"), "{method}");
+            if method == "server/discover" {
+                let mut identity: Vec<&str> = result["_meta"][keys::SERVER_INFO]
+                    .as_object()
+                    .expect("the identity of discovery")
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                identity.sort_unstable();
+                assert_eq!(
+                    identity,
+                    [
+                        "_meta",
+                        "description",
+                        "icons",
+                        "name",
+                        "version",
+                        "websiteUrl"
+                    ]
+                );
+                assert_eq!(
+                    result["_meta"].as_object().map(serde_json::Map::len),
+                    Some(1)
+                );
+            } else {
+                assert_eq!(result["_meta"], names_the_server(), "{method}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_asks_or_runs_as_a_task_answers_in_these_messages() {
+        let mut wire = Wire::open(shared_server());
+        let mut reply = wire
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        let state = reply["result"]["requestState"].take();
+        assert!(
+            state.as_str().is_some_and(|state| !state.is_empty()),
+            "{state}"
+        );
+        assert_eq!(
+            reply["result"],
+            json!({
+                "_meta": names_the_server(),
+                "resultType": "input_required",
+                "requestState": null,
+                "inputRequests": {
+                    "confirm_destructive": {
+                        "method": "elicitation/create",
+                        "params": {
+                            "mode": "form",
+                            "message": "Confirm destructive operation: `ssh_exec`\n\n**Arguments:**\n```json\n{\"command\":\"id\",\"host\":\"no-such-host\"}\n```\n\n**Command:**\n```sh\nid\n```\n\nProceed?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "required": ["confirm"],
+                                "properties": {
+                                    "confirm": {
+                                        "type": "boolean",
+                                        "default": false,
+                                        "description": "Set to true to execute the destructive operation",
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            })
+        );
+
+        let mut wire = Wire::open(shared_server());
+        let (mut told, reply) = wire
+            .exchange(
+                "tools/call",
+                with_tasks_envelope(json!({
+                    "name": "ssh_vuln_scan",
+                    "arguments": { "host": "no-such-host" },
+                })),
+            )
+            .await;
+        while told.len() < 2 {
+            told.push(wire.next().await);
+        }
+        let task = reply["result"]["taskId"]
+            .as_str()
+            .expect("the id of the task")
+            .to_owned();
+        let handle = |status: &str, says: &str| {
+            json!({
+                "taskId": task,
+                "status": status,
+                "statusMessage": says,
+                "pollIntervalMs": 2000,
+                "ttlMs": 3_600_000,
+            })
+        };
+        let mut answered = handle("working", "Task is being processed.");
+        answered["_meta"] = names_the_server();
+        answered["resultType"] = json!("task");
+        assert_eq!(without_its_dates(reply, &task)["result"], answered);
+
+        let mut ended = handle("completed", "Task completed with a tool error.");
+        ended["result"] = json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "Unknown host: no-such-host" }],
+        });
+        let expected = [handle("working", "Task is being processed."), ended];
+        for (notification, params) in told.into_iter().zip(expected) {
+            assert_eq!(
+                without_its_dates(notification, &task),
+                json!({ "jsonrpc": "2.0", "method": "notifications/tasks", "params": params })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn each_refusal_of_the_application_keeps_its_code_its_message_and_its_data() {
+        let mut wire = Wire::open(shared_server());
+        let mut answered_with_a_bad_state = destructive_call_from_a_confirming_client();
+        answered_with_a_bad_state["requestState"] = json!("not-a-state");
+        answered_with_a_bad_state["inputResponses"] = json!({});
+        let unknown_tool = json!({
+            "code": -32602,
+            "message": "Unknown tool: no_such_tool. Use mcp_search_tools to discover valid names.",
+        });
+        let refusals = [
+            (
+                "resources/read",
+                with_envelope(json!({ "uri": "nope://x" })),
+                json!({
+                    "code": -32602,
+                    "message": "Unsupported resource scheme: nope",
+                    "data": { "uri": "nope://x" },
+                }),
+            ),
+            (
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy", "version": "1" },
+                }),
+                json!({
+                    "code": -32601,
+                    "message": "Method not found: initialize was removed in MCP 2026-07-28, the only revision this server speaks; open with server/discover",
+                    "data": { "supported": ["2026-07-28"], "requested": "2025-06-18" },
+                }),
+            ),
+            (
+                "tools/call",
+                with_envelope(json!({ "name": "no_such_tool", "arguments": {} })),
+                unknown_tool.clone(),
+            ),
+            (
+                "tools/call",
+                with_tasks_envelope(json!({ "name": "no_such_tool", "arguments": {} })),
+                unknown_tool,
+            ),
+            (
+                "tools/call",
+                answered_with_a_bad_state,
+                json!({
+                    "code": -32602,
+                    "message": "`requestState` is not valid for this request. Re-send the original request with no `requestState` and no `inputResponses` to start a fresh round trip.",
+                }),
+            ),
+            (
+                "prompts/get",
+                with_envelope(json!({ "name": "no-such-prompt" })),
+                json!({
+                    "code": -32602,
+                    "message": "MCP invalid request: Unknown prompt: no-such-prompt",
+                }),
+            ),
+        ];
+        for (method, params, error) in refusals {
+            let id = wire.ask(method, params).await;
+            assert_eq!(
+                wire.answer_to(&id).await,
+                json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_is_told_in_these_messages() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let asked = json!({
+            "toolsListChanged": true,
+            "promptsListChanged": true,
+            "resourcesListChanged": true,
+            "resourceSubscriptions": ["history://recent"],
+        });
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "subscriptions/listen",
+            "params": with_envelope(json!({ "notifications": asked })),
+        }))
+        .await;
+        let told = |method: &str, mut params: Value| {
+            params["_meta"] = json!({ keys::SUBSCRIPTION_ID: "sub-1" });
+            json!({ "jsonrpc": "2.0", "method": method, "params": params })
+        };
+        assert_eq!(
+            wire.next().await,
+            told(
+                "notifications/subscriptions/acknowledged",
+                json!({ "notifications": asked })
+            )
+        );
+
+        for (topic, method) in [
+            (
+                NotificationTopic::ToolsListChanged,
+                "notifications/tools/list_changed",
+            ),
+            (
+                NotificationTopic::PromptsListChanged,
+                "notifications/prompts/list_changed",
+            ),
+            (
+                NotificationTopic::ResourcesListChanged,
+                "notifications/resources/list_changed",
+            ),
+        ] {
+            assert_eq!(server.subscriptions.publish_topic(topic), 1);
+            assert_eq!(wire.next().await, told(method, json!({})));
+        }
+        assert_eq!(
+            server
+                .subscriptions
+                .publish_resource_updated("history://recent"),
+            1
+        );
+        assert_eq!(
+            wire.next().await,
+            told(
+                "notifications/resources/updated",
+                json!({ "uri": "history://recent" })
+            )
+        );
+    }
+
+    /// What a client reads of the notification of `params`: the message the
+    /// server builds for it, once through the SDK's model and back.
+    fn task_notification_as_written(params: &TaskNotificationParams) -> Value {
+        let built = JsonRpcNotification::task_notification(params);
+        let decoded: ServerNotification =
+            serde_json::from_value(json!({ "method": built.method, "params": built.params }))
+                .expect("the notification should fit the model of the SDK");
+        serde_json::to_value(decoded).expect("the SDK should write what it read")
+    }
+
+    /// A task fails only when its call is cancelled while it runs, which no
+    /// test can time on a wire. Its notification is therefore read where it
+    /// is built: it carries the error the call would have answered, as
+    /// `tasks/get` does, and no result.
+    #[tokio::test]
+    async fn a_task_that_failed_is_told_with_the_error_of_its_call() {
+        let server = shared_server();
+        let (task, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .expect("a task");
+        let cancelled = json!({ "code": -32800, "message": "Request cancelled by client" });
+        let info = server
+            .task_store
+            .fail_task(
+                &task,
+                "Task was cancelled during execution.",
+                cancelled.clone(),
+            )
+            .await
+            .expect("the task that failed");
+
+        let written = task_notification_as_written(&TaskNotificationParams::new(
+            info,
+            Some(cancelled.clone()),
+        ));
+        assert_eq!(
+            without_its_dates(written, &task),
+            json!({
+                "method": "notifications/tasks",
+                "params": {
+                    "taskId": task,
+                    "status": "failed",
+                    "statusMessage": "Task was cancelled during execution.",
+                    "pollIntervalMs": 2000,
+                    "ttlMs": 3_600_000,
+                    "error": cancelled,
+                },
+            })
+        );
     }
 }

@@ -4336,4 +4336,89 @@ mod tests {
 
         hold.await.expect("the blocking hold must not panic");
     }
+
+    /// The refusals this transport writes itself, in front of the SDK, as
+    /// whole bodies: a client must read the same members, under the same
+    /// names, whatever model builds them.
+    #[tokio::test]
+    async fn the_refusals_written_in_front_of_the_sdk_are_these_bodies() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        async fn read(response: Response) -> (StatusCode, Option<String>, Value) {
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let json = serde_json::from_slice(&body).expect("a JSON body");
+            (status, content_type, json)
+        }
+
+        let response = build_test_router()
+            .oneshot(health_get("/health", &[]))
+            .await
+            .expect("an answer");
+        assert_eq!(
+            read(response).await,
+            (
+                StatusCode::FORBIDDEN,
+                Some("application/json".to_owned()),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32600,
+                        "message": "Missing Host header (anti-DNS-rebinding)",
+                    },
+                }),
+            )
+        );
+
+        for id in [serde_json::json!(1), serde_json::json!("first")] {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy", "version": "1" },
+                },
+            });
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::from(call.to_string()))
+                        .expect("a request"),
+                )
+                .await
+                .expect("an answer");
+            assert_eq!(
+                read(response).await,
+                (
+                    StatusCode::NOT_FOUND,
+                    Some("application/json".to_owned()),
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": "Method not found: initialize was removed in MCP 2026-07-28, the only revision this server speaks; open with server/discover",
+                            "data": { "supported": ["2026-07-28"], "requested": "2025-11-25" },
+                        },
+                    }),
+                )
+            );
+        }
+    }
 }
