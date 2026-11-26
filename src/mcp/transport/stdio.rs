@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 
 use super::{Session, Transport};
+use crate::domain::Principal;
 
 /// Single-session stdio transport built on `tokio::io::{stdin,stdout}`.
 pub struct StdioTransport {
@@ -39,10 +40,12 @@ impl Transport for StdioTransport {
         }
         self.accepted = true;
 
-        Some(Session {
-            reader: Box::new(tokio::io::stdin()),
-            writer: Box::new(tokio::io::stdout()),
-        })
+        // The one client of a stdio server is the process that started it.
+        Some(Session::new(
+            Box::new(tokio::io::stdin()),
+            Box::new(tokio::io::stdout()),
+            Principal::Stdio,
+        ))
     }
 
     async fn shutdown(&self) {
@@ -71,8 +74,8 @@ mod tests {
         let mut t = StdioTransport::new();
 
         // First accept must return Some
-        let session = t.accept().await;
-        assert!(session.is_some());
+        let session = t.accept().await.expect("the one session");
+        assert_eq!(session.principal, Principal::Stdio);
 
         // Second accept must return None (single-session contract)
         let second = t.accept().await;

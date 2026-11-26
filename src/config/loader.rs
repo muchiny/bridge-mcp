@@ -557,11 +557,12 @@ fn validate_sanitize_patterns(config: &Config) -> Result<()> {
 ///
 /// `rbac.enabled` is the security case. `RbacConfig` parses into a fully-formed
 /// `RbacEnforcer` implementing deny-over-allow — and nothing in the request
-/// path ever calls `is_allowed`. There is no principal to check against:
-/// neither `ToolContext`, `SessionContext` nor `Session` carries a subject, and
-/// the one transport that authenticates discards its claims
-/// (`src/mcp/transport/oauth.rs`). Accepting `true` hands over an access
-/// control that grants everything.
+/// path ever calls `is_allowed`. A transport does say who the caller of a
+/// request is (`domain::Principal`: on `Session` and `SessionContext` for
+/// stdio and the daemon socket, from the validated token over HTTP), and
+/// that says whose a task or a signed state is and nothing more: no role is
+/// looked up for it, and no tool call is checked against one. Accepting
+/// `true` hands over an access control that grants everything.
 ///
 /// `http.session_timeout_seconds` and `http.max_sessions` governed the
 /// `Mcp-Session-Id` lifecycle that 3.0.0 deleted along with the rest of the

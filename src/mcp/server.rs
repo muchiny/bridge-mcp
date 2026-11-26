@@ -12,7 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, ConfigWatcher};
 use crate::domain::output_truncator::truncate_chars;
-use crate::domain::{ExecuteCommandUseCase, OutputCache, TaskStore, TunnelManager};
+use crate::domain::{ExecuteCommandUseCase, OutputCache, Principal, TaskStore, TunnelManager};
 use crate::error::Result;
 use crate::mcp::instructions;
 use crate::ports::ExecutorRouter;
@@ -27,13 +27,13 @@ use super::completion_provider::{DefaultCompletionProvider, MAX_COMPLETIONS};
 use super::logger::McpLogger;
 use super::progress::ProgressReporter;
 use super::protocol::{RootEntry, RootsListResult};
-use super::request_state::{RequestStateSigner, params_digest};
+use super::request_state::{RequestStateSigner, StateError, params_digest};
 use super::session_context::SessionContext;
 use super::subscriptions::{NotificationTopic, SubscriptionRegistry};
 use super::transport::{Session, Transport, stdio::StdioTransport};
 
 mod sdk;
-pub use sdk::BridgeHandler;
+pub use sdk::{BridgeHandler, CallerOf};
 
 use super::history::CommandHistory;
 use super::prompt_registry::{PromptRegistry, create_default_prompt_registry};
@@ -281,24 +281,6 @@ enum Confirmation {
     Ask(Value),
     /// Do not run the tool, and say why.
     Refused(String),
-}
-
-/// The authenticated principal to bind a `requestState` to.
-///
-/// Empty today on every transport that reaches the gate, and structurally so
-/// rather than by oversight:
-///
-/// - stdio and the daemon socket authenticate nobody. There is no principal to
-///   bind, and the check is vacuously satisfied.
-/// - HTTP authenticates via OAuth, but ordinary POSTs dispatch with no
-///   `SessionContext` at all, so the gate refuses destructive tools outright
-///   before any state is issued. It never reaches this function.
-///
-/// The field is bound into the MAC regardless, so the cross-principal check
-/// activates the day a transport supplies one instead of needing to be
-/// remembered then. This is the line to change.
-const fn request_principal(_session: Option<&SessionContext>) -> &'static str {
-    ""
 }
 
 pub struct McpServer {
@@ -622,15 +604,22 @@ impl McpServer {
             return SealedResume::None;
         }
 
-        let principal = request_principal(session);
+        // A state is issued to the caller of a session, and a request
+        // without one has no caller it could be checked against. It is left
+        // to the gate, which refuses the state.
+        let Some(session) = session else {
+            return SealedResume::None;
+        };
         let digest = params_digest(&json!({
             "name": call_params.name,
             "arguments": call_params.arguments,
         }));
-        let context = match self
-            .request_state
-            .verify(state, principal, "tools/call", &digest)
-        {
+        let context = match self.request_state.verify(
+            state,
+            &session.principal.binding(),
+            "tools/call",
+            &digest,
+        ) {
             Ok(context) => context,
             Err(err) => {
                 warn!(reason = ?err, "Rejected a requestState carrying a sealed result");
@@ -707,6 +696,9 @@ impl McpServer {
         session: Option<&SessionContext>,
         result: &ToolCallResult,
     ) -> Option<InputRequiredResult> {
+        // The state is bound to the caller it is issued to: only a session
+        // names one.
+        let session = session?;
         if ctx.mrtr.is_empty() {
             return None;
         }
@@ -723,7 +715,7 @@ impl McpServer {
         }
 
         let state = self.request_state.issue(
-            request_principal(session),
+            &session.principal.binding(),
             "tools/call",
             digest,
             json!({ Self::SEALED_RESULT: sealed }),
@@ -775,8 +767,12 @@ impl McpServer {
         call_params: &ToolCallParams,
         session: Option<&SessionContext>,
     ) -> ConfirmGate {
+        let Some(session) = session else {
+            return self.gate_without_a_session(call_params).await;
+        };
         let tool_name = call_params.name.as_str();
-        let principal = request_principal(session);
+        // Whom every state of this call is issued to, and checked against.
+        let principal = session.principal.binding();
         // The "identifier for the originating request" the spec asks be bound
         // into the state. Tool name AND arguments: same tool with different
         // arguments is a different operation, so a confirmation for
@@ -793,9 +789,9 @@ impl McpServer {
         // opinion about what it should be allowed to do.
         let answers = match call_params.request_state.as_deref() {
             Some(state) => {
-                if let Err(err) = self
-                    .request_state
-                    .verify(state, principal, "tools/call", &digest)
+                if let Err(err) =
+                    self.request_state
+                        .verify(state, &principal, "tools/call", &digest)
                 {
                     warn!(
                         tool = tool_name,
@@ -823,9 +819,7 @@ impl McpServer {
         }
 
         let mut roots = Vec::new();
-        if Self::ROOT_SCOPED_TOOLS.contains(&tool_name)
-            && session.is_some_and(SessionContext::supports_roots)
-        {
+        if Self::ROOT_SCOPED_TOOLS.contains(&tool_name) && session.supports_roots() {
             if let Some(answer) = answers.get(Self::ROOTS_KEY) {
                 // A malformed `ListRootsResult` yields no roots, which means no
                 // scoping — the same place a client that declares nothing ends
@@ -846,7 +840,7 @@ impl McpServer {
             return ConfirmGate::Proceed { roots };
         }
         let state = self.request_state.issue(
-            principal,
+            &principal,
             "tools/call",
             &digest,
             json!({ "tool": tool_name }),
@@ -854,43 +848,60 @@ impl McpServer {
         ConfirmGate::NeedInput(Box::new(InputRequiredResult::with_requests(pending, state)))
     }
 
-    /// The destructive-confirmation half of [`Self::check_destructive_elicitation`].
-    async fn confirmation_needed(
-        &self,
-        call_params: &ToolCallParams,
-        session: Option<&SessionContext>,
-        answers: &serde_json::Map<String, Value>,
-    ) -> Confirmation {
+    /// The gate of a request that has no session: its caller can be asked
+    /// nothing, and no answer of its own is read.
+    ///
+    /// This is what makes the HTTP transport refuse destructive tools
+    /// outright: its requests are dispatched with no session. It fails
+    /// closed twice over.
+    ///
+    /// - A state is issued to the caller of a session and to nobody else, so
+    ///   one presented here was issued to somebody else, if it was issued at
+    ///   all: a confirmation obtained on a transport that may ask is not
+    ///   honoured, replayed with its state, on one that may not.
+    /// - A tool that needs a confirmation is refused, as nobody can give it.
+    async fn gate_without_a_session(&self, call_params: &ToolCallParams) -> ConfirmGate {
+        let tool_name = call_params.name.as_str();
+        if call_params.request_state.is_some() {
+            warn!(
+                tool = tool_name,
+                "Rejected a requestState presented by a caller that can be asked nothing"
+            );
+            return ConfirmGate::BadState(StateError::WrongPrincipal.client_message());
+        }
+        if self.requires_confirmation(tool_name).await {
+            return ConfirmGate::Refuse(format!(
+                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
+                 enabled, but no session context is available — the operation cannot be confirmed."
+            ));
+        }
+        ConfirmGate::Proceed { roots: Vec::new() }
+    }
+
+    /// Whether `tool_name` runs only once its caller has confirmed it: it is
+    /// destructive, and the policy asks for the confirmation.
+    async fn requires_confirmation(&self, tool_name: &str) -> bool {
         let require = {
             let cfg = self.config.read().await;
             cfg.security.require_elicitation_on_destructive
         };
-        if !require {
-            return Confirmation::NotRequired;
-        }
-        let tool_name = call_params.name.as_str();
-        if !super::registry::tool_annotations(tool_name)
-            .destructive_hint
-            .unwrap_or(false)
-        {
-            return Confirmation::NotRequired;
-        }
+        require
+            && super::registry::tool_annotations(tool_name)
+                .destructive_hint
+                .unwrap_or(false)
+    }
 
-        // Fail closed without a session, and BEFORE any answer is read. The
-        // gate cannot prove the caller can be asked, so it does not run the
-        // tool. This is what makes the HTTP transport refuse destructive tools
-        // outright: its requests are dispatched with no session.
-        //
-        // The order is the property. A signed state binds no caller
-        // (`request_principal`), so a confirmation obtained on a transport
-        // that may ask would otherwise be honoured, replayed with its state,
-        // on one that may not.
-        let Some(session) = session else {
-            return Confirmation::Refused(format!(
-                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
-                 enabled, but no session context is available — the operation cannot be confirmed."
-            ));
-        };
+    /// The destructive-confirmation half of [`Self::check_destructive_elicitation`].
+    async fn confirmation_needed(
+        &self,
+        call_params: &ToolCallParams,
+        session: &SessionContext,
+        answers: &serde_json::Map<String, Value>,
+    ) -> Confirmation {
+        let tool_name = call_params.name.as_str();
+        if !self.requires_confirmation(tool_name).await {
+            return Confirmation::NotRequired;
+        }
 
         if let Some(answer) = answers.get(Self::CONFIRM_KEY) {
             // BOTH halves, via one predicate: the action must be `accept` AND
@@ -1689,7 +1700,7 @@ impl McpServer {
         backstop: tokio_util::sync::CancellationToken,
     ) {
         info!("MCP session started");
-        BridgeHandler::new(self)
+        BridgeHandler::new(self, session.principal)
             .serve_stream(session.reader, session.writer, &backstop)
             .await;
         info!("MCP session ended");
@@ -1708,6 +1719,14 @@ impl McpServer {
     #[cfg(all(test, feature = "http"))]
     pub(crate) fn live_subscription_count(&self) -> usize {
         self.subscriptions.len()
+    }
+
+    /// The task store, for the HTTP test that a task is answered to the
+    /// bearer it belongs to: no request of that transport starts a task, so
+    /// the test has no other way to have one.
+    #[cfg(all(test, feature = "http"))]
+    pub(crate) fn task_store_for_test(&self) -> &TaskStore {
+        &self.task_store
     }
 
     /// Name this server in the `_meta` of a result.
@@ -2230,6 +2249,7 @@ impl McpServer {
         // propagate the request-level `cancel_token` here because the task
         // lives beyond the enclosing request.
         if super::task_policy::is_long_running(&call_params.name)
+            && let Some(session) = session
             && Self::request_declares_tasks_extension(session)
         {
             // The progress token is deliberately NOT forwarded: it is not
@@ -2453,21 +2473,26 @@ impl McpServer {
     ///
     /// A session with no `request_meta` at all (the non-MCP internal call
     /// path) declares nothing, so it is `false` — never a handle.
-    fn request_declares_tasks_extension(session: Option<&SessionContext>) -> bool {
+    fn request_declares_tasks_extension(session: &SessionContext) -> bool {
         session
-            .and_then(|s| s.request_meta.as_ref())
+            .request_meta
+            .as_ref()
             .is_some_and(|meta| meta.declares_extension(super::protocol::extensions::TASKS))
     }
 
     /// Handle a server-elected task: create the task, spawn a background
     /// worker, and return the flat task handle immediately.
+    ///
+    /// The task is its caller's (`session.principal`): nobody else is told of
+    /// it, by `tasks/*` or by a notification. Only a request with a session
+    /// starts one, so a task always has an owner.
     #[allow(clippy::too_many_lines)]
     async fn handle_tools_call_async(
         &self,
         tool_name: String,
         arguments: Option<Value>,
         id: Option<Value>,
-        session: Option<&SessionContext>,
+        session: &SessionContext,
     ) -> JsonRpcResponse {
         // Get the handler first to validate the tool exists. Must agree with
         // the synchronous path: an unregistered name is -32602, not an
@@ -2484,7 +2509,8 @@ impl McpServer {
         // `None`: the server picks the TTL unilaterally (spec 5.9). The
         // client used to propose one through `params.task.ttl` and the store
         // capped it; there is no client proposal left to cap.
-        let Some((task_id, cancel_token)) = self.task_store.create_task().await else {
+        let owner = &session.principal;
+        let Some((task_id, cancel_token)) = self.task_store.create_task(owner).await else {
             return JsonRpcResponse::error(
                 id,
                 JsonRpcError::internal_error("Task limit reached, try again later"),
@@ -2492,7 +2518,7 @@ impl McpServer {
         };
 
         // Get the initial task info for the response
-        let Some(task_info) = self.task_store.get_task(&task_id).await else {
+        let Some(task_info) = self.task_store.get_task(owner, &task_id).await else {
             return JsonRpcResponse::error(
                 id,
                 JsonRpcError::internal_error("Task created but expired immediately (TTL too low)"),
@@ -2517,19 +2543,14 @@ impl McpServer {
         let concurrent_limit = Arc::clone(&self.concurrent_limit);
         // Per-session tx ONLY (FIND-034 audit 2026-05-09): the task
         // notification must reach the SAME client that created the task,
-        // never any other live session. If no session is attached
-        // (legacy non-MCP code path), the notification is silently
-        // dropped — same effect as before.
-        let task_notification_tx = session.map(|s| s.notification_tx.clone());
+        // never any other live session.
+        let task_notification_tx = session.notification_tx.clone();
 
         // Emit `notifications/tasks` for the initial non-existent → working
         // transition. The worker emits the matching terminal notification.
         // A `working` task has no payload to carry.
-        if let Some(tx) = task_notification_tx.as_ref() {
-            let params = TaskNotificationParams::new(task_info.clone(), None);
-            let msg = JsonRpcNotification::task_notification(&params);
-            let _ = tx.try_send(msg);
-        }
+        let params = TaskNotificationParams::new(task_info.clone(), None);
+        let _ = task_notification_tx.try_send(JsonRpcNotification::task_notification(&params));
 
         // Propagate the task's cancel_token into the ToolContext so the
         // handler can do clean shutdown (e.g. evicting the SSH connection
@@ -2548,7 +2569,7 @@ impl McpServer {
         // `ssh_runbook_execute` is one of the four handlers that do call
         // `progress_reporter`.
         let ctx = self
-            .create_tool_context(Some(cancel_token.clone()), None, session)
+            .create_tool_context(Some(cancel_token.clone()), None, Some(session))
             .await;
 
         // Rendered out here, where `arguments` is still readable, and
@@ -2675,12 +2696,10 @@ impl McpServer {
             // complete task state and final results without polling the
             // `tasks/get` method." A notification a client must follow with a
             // poll would be a notification that saved nobody anything.
-            if let Some(info) = info
-                && let Some(tx) = task_notification_tx.as_ref()
-            {
+            if let Some(info) = info {
                 let params = TaskNotificationParams::new(info, payload);
                 let msg = JsonRpcNotification::task_notification(&params);
-                let _ = tx.try_send(msg);
+                let _ = task_notification_tx.try_send(msg);
             }
         });
 
@@ -2897,7 +2916,16 @@ impl McpServer {
     /// `resultType` is `"complete"` on every answer, whatever the status —
     /// it names the result SHAPE, not the progress. A `working` snapshot is
     /// still a complete `tasks/get` result.
-    async fn handle_tasks_get(&self, id: Option<Value>, params: Option<Value>) -> JsonRpcResponse {
+    ///
+    /// `caller` is who asks, `None` when its transport could not tell. A
+    /// task exists for its owner only: for anybody else, and for nobody, the
+    /// answer is the one an id no task has gets.
+    async fn handle_tasks_get(
+        &self,
+        caller: Option<&Principal>,
+        id: Option<Value>,
+        params: Option<Value>,
+    ) -> JsonRpcResponse {
         let Some(params) = params else {
             return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
         };
@@ -2912,9 +2940,18 @@ impl McpServer {
             }
         };
 
-        // Unknown or TTL-evicted id is -32602. This is also where eviction
-        // surfaces: as an error from a non-blocking call, never as a hang.
-        let Some(info) = self.task_store.get_task(&get_params.task_id).await else {
+        // Unknown or TTL-evicted id is -32602, and so is the task of
+        // somebody else. This is also where eviction surfaces: as an error
+        // from a non-blocking call, never as a hang.
+        let owned = match caller {
+            Some(caller) => self
+                .task_store
+                .get_task(caller, &get_params.task_id)
+                .await
+                .map(|info| (caller, info)),
+            None => None,
+        };
+        let Some((caller, info)) = owned else {
             return JsonRpcResponse::error(
                 id,
                 JsonRpcError::invalid_params(format!("Task not found: {}", get_params.task_id)),
@@ -2927,11 +2964,19 @@ impl McpServer {
             // `result` MUST be present on a completed task. `get_result`
             // returning None here would mean the store completed a task
             // without storing anything, which `complete_task` cannot do.
-            TaskStatus::Completed => match self.task_store.get_result(&get_params.task_id).await {
+            TaskStatus::Completed => match self
+                .task_store
+                .get_result(caller, &get_params.task_id)
+                .await
+            {
                 Some(result) => snapshot.with_result(result),
                 None => snapshot,
             },
-            TaskStatus::Failed => match self.task_store.get_result(&get_params.task_id).await {
+            TaskStatus::Failed => match self
+                .task_store
+                .get_result(caller, &get_params.task_id)
+                .await
+            {
                 Some(error) => snapshot.with_error(error),
                 None => snapshot,
             },
@@ -2984,6 +3029,7 @@ impl McpServer {
     /// the server then refuses is worse than the no-op.
     async fn handle_tasks_update(
         &self,
+        caller: Option<&Principal>,
         id: Option<Value>,
         params: Option<Value>,
     ) -> JsonRpcResponse {
@@ -3003,13 +3049,17 @@ impl McpServer {
 
         // "Servers SHOULD return a JSON-RPC error if the `taskId` does not
         // correspond to a known task." Checked before the ack, so the no-op
-        // does not silently absorb a typo'd or TTL-evicted id.
-        if self
-            .task_store
-            .get_task(&update_params.task_id)
-            .await
-            .is_none()
-        {
+        // does not silently absorb a typo'd or TTL-evicted id, and does not
+        // tell a caller that the task of somebody else exists.
+        let known = match caller {
+            Some(caller) => self
+                .task_store
+                .get_task(caller, &update_params.task_id)
+                .await
+                .is_some(),
+            None => false,
+        };
+        if !known {
             return JsonRpcResponse::error(
                 id,
                 JsonRpcError::invalid_params(format!("Task not found: {}", update_params.task_id)),
@@ -3024,6 +3074,7 @@ impl McpServer {
 
     async fn handle_tasks_cancel(
         &self,
+        caller: Option<&Principal>,
         id: Option<Value>,
         params: Option<Value>,
     ) -> JsonRpcResponse {
@@ -3054,12 +3105,18 @@ impl McpServer {
         // is cooperative, and the client "MAY delete all state associated with
         // the task as soon as it sends a cancellation", so it cannot know the
         // work had already finished.
-        if self
-            .task_store
-            .cancel_task(&cancel_params.task_id)
-            .await
-            .is_none()
-        {
+        //
+        // The task of somebody else is an unknown id too, and is left
+        // running.
+        let cancelled = match caller {
+            Some(caller) => self
+                .task_store
+                .cancel_task(caller, &cancel_params.task_id)
+                .await
+                .is_some(),
+            None => false,
+        };
+        if !cancelled {
             return JsonRpcResponse::error(
                 id,
                 JsonRpcError::invalid_params(format!("Task not found: {}", cancel_params.task_id)),
@@ -3256,8 +3313,8 @@ mod tests {
         let params = json!({
             "_meta": { "io.modelcontextprotocol/clientCapabilities": caps }
         });
-        let session =
-            SessionContext::new(tx).with_request_meta(RequestMeta::from_params(Some(&params)));
+        let session = SessionContext::new(Principal::Stdio, tx)
+            .with_request_meta(RequestMeta::from_params(Some(&params)));
         (session, rx)
     }
 
@@ -3272,8 +3329,8 @@ mod tests {
                 }
             }
         });
-        let session =
-            SessionContext::new(tx).with_request_meta(RequestMeta::from_params(Some(&params)));
+        let session = SessionContext::new(Principal::Stdio, tx)
+            .with_request_meta(RequestMeta::from_params(Some(&params)));
         (session, rx)
     }
 
@@ -3685,7 +3742,7 @@ rbac:
         config.security.require_elicitation_on_destructive = true;
         let (server, _task) = McpServer::new(config);
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let session_ctx = SessionContext::new(tx);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false.
 
         // ssh_cron_remove is annotated destructive
@@ -3972,7 +4029,7 @@ rbac:
         // execution.
         let server = create_test_server();
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let session_ctx = SessionContext::new(tx);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse.
         let params = json!({
@@ -4110,6 +4167,22 @@ rbac:
         assert_eq!(sealed.into_result().remote_exit_code, None);
     }
 
+    /// The session of a request of `principal`, whose notifications nobody
+    /// reads.
+    fn session_of(principal: Principal) -> SessionContext {
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        SessionContext::new(principal, tx)
+    }
+
+    /// The principal the tests that are not about the caller work as.
+    fn the_caller() -> Principal {
+        Principal::Peer { uid: 1000 }
+    }
+
+    fn somebody_else() -> Principal {
+        Principal::Peer { uid: 1001 }
+    }
+
     /// A recorded request is lifted into an `input_required` carrying the
     /// finished result sealed in its state.
     #[tokio::test]
@@ -4123,8 +4196,15 @@ rbac:
         let digest = params_digest(&json!({
             "name": call.name, "arguments": call.arguments
         }));
+        let session = session_of(the_caller());
         let asking = server
-            .seal_for_input(&ctx, &call.name, &digest, None, &finished_result())
+            .seal_for_input(
+                &ctx,
+                &call.name,
+                &digest,
+                Some(&session),
+                &finished_result(),
+            )
             .expect("a recorded request must be lifted");
 
         assert_eq!(
@@ -4133,7 +4213,42 @@ rbac:
         );
         let requests = asking.input_requests.expect("the recorded request");
         assert_eq!(requests["sample_0"]["method"], "sampling/createMessage");
-        assert!(asking.request_state.is_some());
+        let state = asking.request_state.expect("the sealed result");
+
+        // The state is its caller's: it verifies for them and for nobody
+        // else.
+        let verify = |principal: &Principal| {
+            server
+                .request_state
+                .verify(&state, &principal.binding(), "tools/call", &digest)
+        };
+        assert!(verify(&the_caller()).is_ok());
+        assert_eq!(verify(&somebody_else()), Err(StateError::WrongPrincipal));
+    }
+
+    /// A request with no session has no caller a state could be issued to:
+    /// nothing is sealed for it, and its result goes out as it is.
+    #[tokio::test]
+    async fn a_result_is_sealed_for_the_caller_of_a_session_only() {
+        let server = create_test_server();
+        let mut ctx = server.create_tool_context_for_test(None).await;
+        ctx.client_supports_sampling = true;
+        ctx.request_summary("Summarise", "disk 91% full", 128);
+
+        let call = summarising_call();
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", None, &finished_result())
+                .is_none()
+        );
+        // The control: what was recorded is still there, and is lifted for a
+        // caller.
+        let session = session_of(the_caller());
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
+                .is_some()
+        );
     }
 
     /// Nothing recorded, nothing lifted: the ordinary result goes out.
@@ -4142,9 +4257,10 @@ rbac:
         let server = create_test_server();
         let ctx = server.create_tool_context_for_test(None).await;
         let call = summarising_call();
+        let session = session_of(the_caller());
         assert!(
             server
-                .seal_for_input(&ctx, &call.name, "d", None, &finished_result())
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
                 .is_none()
         );
     }
@@ -4161,11 +4277,19 @@ rbac:
 
         let huge = ToolCallResult::text("y".repeat(McpServer::MAX_SEALED_RESULT_BYTES + 1));
         let call = summarising_call();
+        let session = session_of(the_caller());
         assert!(
             server
-                .seal_for_input(&ctx, &call.name, "d", None, &huge)
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &huge)
                 .is_none(),
             "a result over the cap must fall back to no summary"
+        );
+        // The control: under the cap, that call of that caller is sealed.
+        ctx.request_summary("Summarise", "x", 128);
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
+                .is_some()
         );
     }
 
@@ -4180,7 +4304,7 @@ rbac:
             "name": call.name, "arguments": call.arguments
         }));
         let state = server.request_state.issue(
-            "",
+            &the_caller().binding(),
             "tools/call",
             &digest,
             json!({ "result": SealedResult::of(&finished_result()) }),
@@ -4193,7 +4317,8 @@ rbac:
                 .unwrap(),
         );
 
-        let SealedResume::Done(result) = server.resume_sealed_result(&call, None) else {
+        let session = session_of(the_caller());
+        let SealedResume::Done(result) = server.resume_sealed_result(&call, Some(&session)) else {
             panic!("a sealed retry must be answered from its state");
         };
         let ToolContent::Text { text } = &result.content[0] else {
@@ -4223,10 +4348,71 @@ rbac:
                 .cloned()
                 .unwrap(),
         );
+        let session = session_of(the_caller());
+        assert!(matches!(
+            server.resume_sealed_result(&call, Some(&session)),
+            SealedResume::None
+        ));
+    }
+
+    /// A sealed result is its caller's. The state that answers their retry
+    /// answers nobody else's: another caller presenting it, with the same
+    /// call and the same answer, is refused, and a request with no session
+    /// is left to the gate, which refuses the state before any tool runs.
+    #[tokio::test]
+    async fn a_sealed_result_does_not_transfer_to_another_caller() {
+        let server = create_test_server();
+        let mut call = summarising_call();
+        let digest = params_digest(&json!({
+            "name": call.name, "arguments": call.arguments
+        }));
+        let state = server.request_state.issue(
+            &the_caller().binding(),
+            "tools/call",
+            &digest,
+            json!({ "result": SealedResult::of(&finished_result()) }),
+        );
+        call.request_state = Some(state);
+        call.input_responses = Some(
+            json!({ "sample_0": { "content": { "type": "text", "text": "x" } } })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+
+        for other in [
+            somebody_else(),
+            Principal::Peer { uid: 0 },
+            Principal::Stdio,
+            Principal::bearer("uid", "1000").unwrap(),
+        ] {
+            let session = session_of(other.clone());
+            assert!(
+                matches!(
+                    server.resume_sealed_result(&call, Some(&session)),
+                    SealedResume::BadState(_)
+                ),
+                "{other:?}"
+            );
+        }
+        // The control: its own caller is answered from it.
+        let session = session_of(the_caller());
+        assert!(matches!(
+            server.resume_sealed_result(&call, Some(&session)),
+            SealedResume::Done(_)
+        ));
+
+        // With no session there is nobody to check the state against.
         assert!(matches!(
             server.resume_sealed_result(&call, None),
             SealedResume::None
         ));
+        let ConfirmGate::BadState(message) =
+            server.check_destructive_elicitation(&call, None).await
+        else {
+            panic!("a state presented without a session must be refused");
+        };
+        assert_eq!(message, StateError::WrongPrincipal.client_message());
     }
 
     /// A sealed result cannot be moved to a different call: the state binds the
@@ -4240,7 +4426,7 @@ rbac:
             "name": origin.name, "arguments": origin.arguments
         }));
         let state = server.request_state.issue(
-            "",
+            &the_caller().binding(),
             "tools/call",
             &digest,
             json!({ "result": SealedResult::of(&finished_result()) }),
@@ -4259,8 +4445,9 @@ rbac:
                 .unwrap(),
         );
 
+        let session = session_of(the_caller());
         assert!(matches!(
-            server.resume_sealed_result(&elsewhere, None),
+            server.resume_sealed_result(&elsewhere, Some(&session)),
             SealedResume::BadState(_)
         ));
     }
@@ -4867,7 +5054,7 @@ rbac:
         // lacks elicitation support.
         let server = create_test_server();
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let session_ctx = SessionContext::new(tx);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse, even through the dispatcher.
         let params = json!({
@@ -6815,7 +7002,7 @@ rbac:
         let server = create_test_server();
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
         // A session with NO envelope on this request: the non-declaring case.
-        let session = SessionContext::new(tx);
+        let session = SessionContext::new(Principal::Stdio, tx);
         let params = json!({
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
@@ -6942,7 +7129,7 @@ rbac:
         // Small delay to let the worker potentially finish
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let response = server
-            .handle_tasks_get(Some(json!(2)), Some(get_params))
+            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(2)), Some(get_params))
             .await;
 
         assert!(response.error.is_none());
@@ -6957,7 +7144,9 @@ rbac:
         let server = create_test_server();
         let params = json!({"taskId": "nonexistent-id"});
 
-        let response = server.handle_tasks_get(Some(json!(1)), Some(params)).await;
+        let response = server
+            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), Some(params))
+            .await;
 
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32602);
@@ -6966,11 +7155,15 @@ rbac:
     #[tokio::test]
     async fn test_tasks_cancel() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
         let params = json!({"taskId": task_id});
         let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(params))
+            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), Some(params))
             .await;
 
         assert!(response.error.is_none());
@@ -6990,7 +7183,12 @@ rbac:
 
         // The intent still took effect where it belongs.
         assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
+            server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap()
+                .status,
             crate::ports::protocol::TaskStatus::Cancelled
         );
     }
@@ -7001,7 +7199,7 @@ rbac:
         let params = json!({"taskId": "no-such-task"});
 
         let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(params))
+            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), Some(params))
             .await;
 
         // The only case that is still an error, now that a terminal task is
@@ -7054,7 +7252,11 @@ rbac:
         let mut terminal = json!(null);
         for _ in 0..200 {
             let response = server
-                .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
+                .handle_tasks_get(
+                    Some(&Principal::Stdio),
+                    Some(json!(2)),
+                    Some(json!({"taskId": task_id})),
+                )
                 .await;
             assert!(response.error.is_none());
             let body = response.result.unwrap();
@@ -7126,7 +7328,11 @@ rbac:
         let mut body = json!(null);
         for _ in 0..200 {
             let response = server
-                .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
+                .handle_tasks_get(
+                    Some(&Principal::Stdio),
+                    Some(json!(2)),
+                    Some(json!({"taskId": task_id})),
+                )
                 .await;
             let snapshot = response.result.expect("tasks/get always answers");
             if snapshot["status"] != "working" {
@@ -7221,11 +7427,19 @@ rbac:
         // is the executable half of that guarantee — the `include_str!`
         // guard in `task_store.rs` only pins a NAME.
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            server.handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id}))),
+            server.handle_tasks_get(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": task_id})),
+            ),
         )
         .await
         .expect("tasks/get must not block on a working task");
@@ -7257,7 +7471,11 @@ rbac:
     /// afterwards would tell an operator the work never ran.
     async fn tasks_cancel_on_a_completed_task_is_acknowledged_not_refused() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -7267,14 +7485,22 @@ rbac:
             .await;
 
         let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(json!({"taskId": task_id})))
+            .handle_tasks_cancel(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": task_id})),
+            )
             .await;
 
         assert!(response.error.is_none(), "{:?}", response.error);
         assert_eq!(response.result.unwrap()["resultType"], "complete");
 
         let snapshot = server
-            .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
+            .handle_tasks_get(
+                Some(&Principal::Stdio),
+                Some(json!(2)),
+                Some(json!({"taskId": task_id})),
+            )
             .await
             .result
             .expect("the task is still readable");
@@ -7290,17 +7516,34 @@ rbac:
     /// client that deleted its state and re-sent cannot be punished for it.
     async fn tasks_cancel_is_idempotent() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-        server.task_store.cancel_task(&task_id).await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
+        server
+            .task_store
+            .cancel_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
 
         let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(json!({"taskId": task_id})))
+            .handle_tasks_cancel(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": task_id})),
+            )
             .await;
 
         assert!(response.error.is_none(), "{:?}", response.error);
         assert_eq!(response.result.unwrap()["resultType"], "complete");
         assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
+            server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap()
+                .status,
             crate::ports::protocol::TaskStatus::Cancelled
         );
     }
@@ -7308,7 +7551,11 @@ rbac:
     #[tokio::test]
     async fn test_tasks_get_on_completed_task() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -7318,7 +7565,9 @@ rbac:
             .await;
 
         let params = json!({"taskId": task_id});
-        let response = server.handle_tasks_get(Some(json!(1)), Some(params)).await;
+        let response = server
+            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), Some(params))
+            .await;
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -7339,11 +7588,23 @@ rbac:
     #[tokio::test]
     async fn tasks_get_on_cancelled_carries_no_result() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-        server.task_store.cancel_task(&task_id).await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
+        server
+            .task_store
+            .cancel_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
 
         let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id})))
+            .handle_tasks_get(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": task_id})),
+            )
             .await;
 
         // A cancelled task is reported, not errored on.
@@ -7365,7 +7626,11 @@ rbac:
     async fn tasks_get_unknown_id_still_says_not_found() {
         let server = create_test_server();
         let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": "no-such-task"})))
+            .handle_tasks_get(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": "no-such-task"})),
+            )
             .await;
 
         let error = response.error.expect("unknown task is an error");
@@ -7426,7 +7691,11 @@ rbac:
 
         // The worker must be parked on the semaphore, not running.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let info = server.task_store.get_task(&task_id).await.unwrap();
+        let info = server
+            .task_store
+            .get_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
         assert_eq!(
             info.status,
             crate::ports::protocol::TaskStatus::Working,
@@ -7437,7 +7706,11 @@ rbac:
         drop(permits);
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let info = server.task_store.get_task(&task_id).await.unwrap();
+            let info = server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap();
             if info.status != crate::ports::protocol::TaskStatus::Working {
                 break;
             }
@@ -7461,7 +7734,11 @@ rbac:
     #[tokio::test]
     async fn tasks_get_on_completed_inlines_the_result() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -7471,7 +7748,11 @@ rbac:
             .await;
 
         let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id})))
+            .handle_tasks_get(
+                Some(&Principal::Stdio),
+                Some(json!(1)),
+                Some(json!({"taskId": task_id})),
+            )
             .await;
 
         assert!(response.error.is_none());
@@ -7493,7 +7774,9 @@ rbac:
     async fn test_tasks_get_missing_params() {
         let server = create_test_server();
 
-        let response = server.handle_tasks_get(Some(json!(1)), None).await;
+        let response = server
+            .handle_tasks_get(Some(&Principal::Stdio), Some(json!(1)), None)
+            .await;
 
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32602);
@@ -7503,7 +7786,9 @@ rbac:
     async fn test_tasks_cancel_missing_params() {
         let server = create_test_server();
 
-        let response = server.handle_tasks_cancel(Some(json!(1)), None).await;
+        let response = server
+            .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!(1)), None)
+            .await;
 
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32602);
@@ -8159,7 +8444,7 @@ rbac:
         let (tx_sub, mut rx_sub) = mpsc::channel::<JsonRpcNotification>(8);
         let (tx_silent, mut rx_silent) = mpsc::channel::<JsonRpcNotification>(8);
         // A live session that never sent subscriptions/listen.
-        let _session_silent = SessionContext::new(tx_silent);
+        let _session_silent = SessionContext::new(Principal::Stdio, tx_silent);
 
         server.subscriptions.register(
             json!(1),
@@ -8289,10 +8574,15 @@ rbac:
     #[tokio::test]
     async fn tasks_update_acknowledges_and_ignores_input_responses() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
         let response = server
             .handle_tasks_update(
+                Some(&Principal::Stdio),
                 Some(json!(1)),
                 Some(json!({
                     "taskId": task_id,
@@ -8322,7 +8612,11 @@ rbac:
         assert_eq!(result["resultType"], "complete");
 
         // A no-op is a no-op: the task must be exactly where it was.
-        let info = server.task_store.get_task(&task_id).await.unwrap();
+        let info = server
+            .task_store
+            .get_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
         assert_eq!(info.status, crate::ports::protocol::TaskStatus::Working);
     }
 
@@ -8334,6 +8628,7 @@ rbac:
 
         let response = server
             .handle_tasks_update(
+                Some(&Principal::Stdio),
                 Some(json!(1)),
                 Some(json!({ "taskId": "no-such-task", "inputResponses": {} })),
             )
@@ -8712,7 +9007,7 @@ rbac:
     async fn test_tool_context_capability_flags_come_from_request_meta() {
         let server = create_test_server();
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let base = SessionContext::new(tx);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // No `initialize` ever ran.
         assert!(!base.supports_elicitation());
         assert!(!base.supports_sampling());
@@ -8752,7 +9047,7 @@ rbac:
         let (server, _audit_task) = McpServer::new(config);
 
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let base = SessionContext::new(tx);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // No handshake: `runtime_max_output` was never written.
         assert!(base.runtime_max_output.read().await.is_none());
 
@@ -8784,7 +9079,7 @@ rbac:
         let (server, _audit_task) = McpServer::new(config);
 
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let base = SessionContext::new(tx);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // Explicit operator action (`ssh_config_set`) wins over the profile.
         *base.runtime_max_output.write().await = Some(9999);
 
@@ -8816,7 +9111,7 @@ rbac:
         let (server, _audit_task) = McpServer::new(config);
 
         let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
-        let session_ctx = SessionContext::new(tx);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
 
         let ctx = server
             .create_tool_context(None, None, Some(&session_ctx))

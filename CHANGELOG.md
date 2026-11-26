@@ -208,14 +208,26 @@ refused over HTTP. What a client sees change is listed under Changed.
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
 - **Breaking (lib API):** a transport hands over the two byte streams of a
-  connection and reads no message itself. `mcp::transport::Session` holds
-  `reader: Box<dyn AsyncRead + Send + Unpin>` and
-  `writer: Box<dyn AsyncWrite + Send + Unpin>`; the traits `SessionReader`
-  and `SessionWriter` are removed, with `StdioSessionReader`,
+  connection, says who its client is, and reads no message itself.
+  `mcp::transport::Session` holds
+  `reader: Box<dyn AsyncRead + Send + Unpin>`,
+  `writer: Box<dyn AsyncWrite + Send + Unpin>` and `principal: Principal`; it
+  is `#[non_exhaustive]` and built with `Session::new`. The traits
+  `SessionReader` and `SessionWriter` are removed, with `StdioSessionReader`,
   `StdioSessionWriter`, `UnixSessionReader` and `UnixSessionWriter`. A
   `Transport` written against 8.0.0 returns its streams from `accept` in
-  place of its own reader and writer. `BridgeHandler::serve_stream` serves
-  one such connection.
+  place of its own reader and writer. `BridgeHandler::new(server, caller)`
+  binds the server to one such connection and `BridgeHandler::serve_stream`
+  serves it; `BridgeHandler::answer_only(server, caller_of)` binds it to a
+  transport that serves each request on its own, `caller_of` (a
+  `mcp::CallerOf`) telling the caller of each.
+- **Breaking (lib API):** what belongs to a caller names it.
+  `domain::Principal` is new (`Stdio`, `Peer { uid }`, `Bearer`, built by
+  `Principal::bearer`). `TaskStore::create_task` takes the owner of the
+  task, and `TaskStore::get_task`, `get_result` and `cancel_task` take the
+  caller before the id and return `None` for the task of somebody else.
+  `SessionContext::new` takes the principal before the channel, and
+  `SessionContext` gains the field `principal`.
 - **Breaking (lib API):** the JSON-RPC layer the SDK replaces is removed
   from the library.
   - Dispatch: `McpServer::handle_request`, `McpServer::parse_incoming`,
@@ -287,11 +299,36 @@ refused over HTTP. What a client sees change is listed under Changed.
   refused while `security.require_elicitation_on_destructive` is on, but the
   refusal came after the answers of the request were read: a call carrying
   an accepted confirmation and its signed `requestState` was run. The state
-  names no caller, so a state signed for a stdio or daemon client of an
+  named no caller, so a state signed for a stdio or daemon client of an
   instance sharing its `MCP_REQUEST_STATE_KEY` with the HTTP one, replayed
   over HTTP within its five minutes for the same tool and arguments,
   confirmed the call there. Present since the confirmation became a round
-  trip (3.0.0).
+  trip (3.0.0). A `requestState` presented over HTTP is now answered
+  `-32602` by every tool the confirmation gate guards. The three listing
+  tools (`mcp_list_tool_groups`, `mcp_search_tools`, `mcp_describe_tool`)
+  run nothing on a host and ignore it, as on every transport.
+- **A task belongs to the caller that started it.** The id of a task was all
+  it took to use it: any client of the same server that had the id read the
+  status and the result of the task with `tasks/get` and cancelled it with
+  `tasks/cancel`. A task is now recorded with its caller. To anybody else
+  `tasks/get`, `tasks/update` and `tasks/cancel` answer `-32602` "Task not
+  found", the answer of an id no task has, and the task is left running;
+  `tasks/update` no longer acknowledges the id of a task of somebody else.
+  The caller is the one client of a stdio server; on the daemon socket, the
+  user the kernel reports at the other end (every program of one user is the
+  same caller, on any connection, and root, which the socket also admits, is
+  another caller than the owner); over HTTP, the subject of the validated
+  OAuth token at its issuer. Over HTTP without OAuth, or with a token whose
+  `sub` is empty, the caller is nobody and owns nothing. In practice this
+  separates root from the owner on the daemon socket: over HTTP no call is
+  turned into a task. Since tasks exist.
+- **A signed `requestState` is bound to the caller it was issued to.** The
+  field of the state that names its principal was signed and checked, and
+  empty on every transport. It now holds the caller defined above: the
+  confirmation of a destructive tool, or a result sealed for a summary,
+  presented by another caller with the same tool and arguments, is answered
+  `-32602` and runs nothing. A state issued before the upgrade is refused
+  once: the client starts the round trip again.
 
 ## [8.0.0] - 2026-11-07
 

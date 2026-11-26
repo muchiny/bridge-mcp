@@ -29,7 +29,7 @@ async fn a_declared_capability_does_not_leak_beyond_its_own_request() {
 
     fn session() -> SessionContext {
         let (tx, _rx) = tokio::sync::mpsc::channel::<JsonRpcNotification>(8);
-        SessionContext::new(tx)
+        SessionContext::new(bridge_mcp::domain::Principal::Stdio, tx)
     }
 
     let declaring = serde_json::json!({

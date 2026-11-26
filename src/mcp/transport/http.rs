@@ -59,6 +59,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 use super::oauth::{OAuthConfig, OAuthMetadata, OAuthValidator, ProtectedResourceMetadata};
 
+use crate::domain::Principal;
 use crate::mcp::protocol::PROTOCOL_VERSION;
 use crate::mcp::server::{BridgeHandler, McpServer};
 
@@ -688,10 +689,25 @@ fn mcp_service(
         .with_max_request_body_bytes(config.max_body_size)
         .with_cancellation_token(shutdown);
     StreamableHttpService::new(
-        move || Ok(BridgeHandler::answer_only(Arc::clone(&server))),
+        move || Ok(BridgeHandler::answer_only(Arc::clone(&server), caller_of)),
         Arc::new(NeverSessionManager::default()),
         sdk_config,
     )
+}
+
+/// Who a request the SDK serves comes from: the principal the OAuth
+/// middleware attached to the HTTP request, when it validated a token that
+/// names a subject. Nobody otherwise: without OAuth nothing tells one caller
+/// of this transport from another.
+///
+/// The SDK keeps the head of the HTTP request with the JSON-RPC request it
+/// read from it, which is where a handler finds what a middleware left.
+fn caller_of(extensions: &rmcp::model::Extensions) -> Option<Principal> {
+    extensions
+        .get::<axum::http::request::Parts>()?
+        .extensions
+        .get::<Principal>()
+        .cloned()
 }
 
 /// Just enough of a JSON-RPC message to tell which method it calls.
@@ -1052,6 +1068,94 @@ mod tests {
         let server = Arc::new(server);
         let router = build_router(Arc::clone(&server), HttpTransportConfig::default());
         (server, router)
+    }
+
+    /// Over HTTP the caller of a request is the bearer of its token: the
+    /// principal the OAuth middleware attached reaches the handler through
+    /// the SDK. A task is answered to the bearer it belongs to; another
+    /// bearer, a token that names nobody, and any caller of a server without
+    /// OAuth are answered that there is no such task.
+    #[tokio::test]
+    async fn a_task_is_answered_to_the_bearer_it_belongs_to() {
+        use super::super::oauth::test_tokens;
+        use tower::ServiceExt;
+
+        let (server, without_oauth) = test_server_and_router();
+        let validator = Arc::new(test_tokens::make_validator());
+        let with_oauth = build_router_with_validator(
+            Arc::clone(&server),
+            HttpTransportConfig {
+                oauth: test_tokens::config(),
+                ..HttpTransportConfig::default()
+            },
+            &validator,
+        );
+        let alice = Principal::bearer("iss", "alice").expect("a subject");
+        let (task_id, _work) = server
+            .task_store_for_test()
+            .create_task(&alice)
+            .await
+            .expect("the task store has room");
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tasks/get",
+            "params": {
+                "taskId": task_id,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
+                    },
+                },
+            },
+        })
+        .to_string();
+        let ask = async |router: &Router, token: Option<String>| {
+            let mut request = modern_post(&body);
+            if let Some(token) = token {
+                request.headers_mut().insert(
+                    "authorization",
+                    format!("Bearer {token}").parse().expect("a header value"),
+                );
+            }
+            let response = router.clone().oneshot(request).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes)
+                .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&bytes)))
+        };
+
+        let own = ask(&with_oauth, Some(test_tokens::token_of("alice"))).await;
+        assert_eq!(
+            own["result"]["taskId"],
+            Value::from(task_id.clone()),
+            "{own}"
+        );
+        assert_eq!(own["result"]["status"], "working", "{own}");
+
+        let not_found = format!("Task not found: {task_id}");
+        for (who, reply) in [
+            (
+                "another bearer",
+                ask(&with_oauth, Some(test_tokens::token_of("bob"))).await,
+            ),
+            (
+                "a token that names nobody",
+                ask(&with_oauth, Some(test_tokens::token_of(""))).await,
+            ),
+            ("a server without OAuth", ask(&without_oauth, None).await),
+        ] {
+            assert_eq!(reply["error"]["code"], -32602, "{who}: {reply}");
+            assert_eq!(
+                reply["error"]["message"],
+                not_found.as_str(),
+                "{who}: {reply}"
+            );
+            assert!(reply.get("result").is_none(), "{who}: {reply}");
+        }
     }
 
     /// A body with two members of the same name is refused, not served.
@@ -2008,12 +2112,15 @@ mod tests {
     /// keeps the request conformant by construction; a test that wants a
     /// mismatch builds it by hand, which is what makes that intent visible.
     fn modern_post(body: &str) -> axum::http::Request<axum::body::Body> {
-        // The revision's table: `Mcp-Name` mirrors `params.name` or
-        // `params.uri`, for these three methods.
+        // The revision's table: `Mcp-Name` mirrors `params.name`,
+        // `params.uri` or `params.taskId`, for these six methods.
         const NAMED: &[(&str, &str)] = &[
             ("tools/call", "name"),
             ("resources/read", "uri"),
             ("prompts/get", "name"),
+            ("tasks/get", "taskId"),
+            ("tasks/update", "taskId"),
+            ("tasks/cancel", "taskId"),
         ];
 
         let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -2578,7 +2685,7 @@ mod tests {
         assert_eq!(json["error"]["code"], serde_json::json!(-32020));
     }
 
-    /// `Mcp-Name` is required for exactly three methods, and `tools/call` is
+    /// `Mcp-Name` is required for exactly six methods, and `tools/call` is
     /// one of them. Its absence is a validation failure even when
     /// `Mcp-Method` is present and correct.
     #[tokio::test]
@@ -2614,7 +2721,54 @@ mod tests {
         assert_eq!(json["error"]["code"], serde_json::json!(-32020));
     }
 
-    /// `Mcp-Name` is NOT required for a method outside the table of three, and
+    /// The `tasks/*` methods are three of the six: `Mcp-Name` mirrors
+    /// `params.taskId`, and a request without it is refused before any
+    /// handler is asked about the task.
+    #[tokio::test]
+    async fn a_task_request_without_its_mcp_name_header_is_400_and_32020() {
+        use tower::ServiceExt;
+
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {
+                    "taskId": "no-such-task",
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {
+                            "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
+                        },
+                    },
+                },
+            })
+            .to_string();
+            let mut request = modern_post(&body);
+            assert!(request.headers_mut().remove("mcp-name").is_some());
+            let response = build_test_router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], -32020, "{method}: {json}");
+
+            // The control: with the header, the request reaches the handler,
+            // which has no such task.
+            let response = build_test_router()
+                .oneshot(modern_post(&body))
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["code"], -32602, "{method}: {json}");
+        }
+    }
+
+    /// `Mcp-Name` is NOT required for a method outside the table of six, and
     /// this is the boundary rather than a formality.
     ///
     /// The table says which methods REQUIRE the header, not which may carry

@@ -1245,7 +1245,7 @@ pub mod stream {
             let (client, server_side) = tokio::io::duplex(1 << 20);
             let (reader, writer) = tokio::io::split(server_side);
             let served = tokio::spawn(async move {
-                BridgeHandler::new(server)
+                BridgeHandler::new(server, bridge_mcp::domain::Principal::Stdio)
                     .serve_stream(reader, writer, &CancellationToken::new())
                     .await;
             });

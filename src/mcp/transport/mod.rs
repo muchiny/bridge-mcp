@@ -13,9 +13,9 @@
 //!   `accept()` returns a fresh session corresponding to one client
 //!   connection on the Unix socket.
 //!
-//! Each [`Session`] is the two byte streams of one client connection. The
-//! transport opens the connection and decides who may open one; it reads and
-//! writes no message. Framing (one JSON-RPC message per line), parsing and
+//! Each [`Session`] is the two byte streams of one client connection, and
+//! who that client is. The transport opens the connection, decides who may
+//! open one and names them; it reads and writes no message. Framing (one JSON-RPC message per line), parsing and
 //! dispatch are the official SDK's, behind
 //! [`crate::mcp::server::BridgeHandler::serve_stream`].
 //!
@@ -33,6 +33,8 @@ pub mod oauth;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::domain::Principal;
 
 /// Resolve once the process is asked to stop: on `SIGINT` **or** `SIGTERM`.
 ///
@@ -154,13 +156,35 @@ pub trait Transport: Send + Sync + 'static {
     }
 }
 
-/// One client connection: the bytes it sends and the bytes it is sent.
+/// One client connection: who is at the other end, the bytes it sends and
+/// the bytes it is sent.
 ///
 /// The two halves are handed to the SDK, which reads one JSON-RPC message
 /// per line from `reader` and writes one per line to `writer`.
+#[non_exhaustive]
 pub struct Session {
     /// Bytes from the client.
     pub reader: Box<dyn AsyncRead + Send + Unpin>,
     /// Bytes to the client.
     pub writer: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Who the client is. Only the transport can tell: it is the one that
+    /// opened the connection and decided who may open one.
+    pub principal: Principal,
+}
+
+impl Session {
+    /// The connection of `principal`, read from `reader` and written to
+    /// `writer`.
+    #[must_use]
+    pub fn new(
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
+        principal: Principal,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            principal,
+        }
+    }
 }

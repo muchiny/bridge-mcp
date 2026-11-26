@@ -43,13 +43,13 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
     CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
-    DiscoverResult, ErrorCode, GetExtensions, GetMeta, GetPromptRequestParams, GetPromptResponse,
-    GetPromptResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
-    InitializeResult, InputRequiredResult, JsonRpcMessage, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    RequestId, ServerCapabilities, ServerConfig, ServerNotification, ServerResult,
-    SubscriptionFilter, UpdateTaskParams,
+    DiscoverResult, ErrorCode, Extensions, GetExtensions, GetMeta, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult, Implementation,
+    InitializeRequestParams, InitializeResult, InputRequiredResult, JsonRpcMessage,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, RequestId, ServerCapabilities, ServerConfig, ServerNotification,
+    ServerResult, SubscriptionFilter, UpdateTaskParams,
 };
 use rmcp::service::{
     MaybeSendFuture, NotificationContext, Peer, RequestContext, RoleServer, RxJsonRpcMessage,
@@ -67,6 +67,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, warn};
 
 use super::McpServer;
+use crate::domain::Principal;
 use crate::mcp::protocol::{
     JsonRpcError, JsonRpcNotification, JsonRpcResponse, SERVER_NAME, SERVER_VERSION,
 };
@@ -128,22 +129,33 @@ const METHODS_WITH_PARAMS: &[&str] = &[
     "subscriptions/listen",
 ];
 
-/// What a request may do besides being answered. A property of the transport,
-/// fixed when its handler is built.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a request may do besides being answered, and who it comes from. A
+/// property of the transport, fixed when its handler is built.
+#[derive(Clone)]
 enum Exchange {
     /// The request's `_meta` is honoured in full. Its notifications (progress,
     /// the logs it asked for, the status of a task it started) go back to its
     /// caller, and a tool may ask the client for input and be called again
     /// with the answer: the confirmation of a destructive tool, roots,
     /// sampling.
-    Full,
+    Full {
+        /// The one caller of the connection: every request on it is theirs.
+        caller: Principal,
+    },
     /// The request gets its answer and nothing else. A tool sees no client
     /// capability: a destructive tool is refused while
     /// `security.require_elicitation_on_destructive` is on, a call is never
     /// turned into a task, and no notification is sent.
-    AnswerOnly,
+    AnswerOnly {
+        /// Each request has a caller of its own.
+        caller: CallerOf,
+    },
 }
+
+/// How a transport that serves each request on its own tells the caller of
+/// one, from what it attached to the request before the SDK took it. `None`
+/// when it could identify nobody.
+pub type CallerOf = fn(&Extensions) -> Option<Principal>;
 
 /// The server, as the SDK sees it: one value per connection (stdio, daemon
 /// socket) or per request (stateless Streamable HTTP).
@@ -161,11 +173,13 @@ impl BridgeHandler {
     /// Bind `server` to one connection whose client is a program the
     /// operator started on this machine (stdio, the daemon socket): a request
     /// may notify its caller, and a tool may ask that client for input.
+    ///
+    /// `caller` is who that client is, as the transport established it.
     #[must_use]
-    pub fn new(server: Arc<McpServer>) -> Self {
+    pub fn new(server: Arc<McpServer>, caller: Principal) -> Self {
         Self {
             server,
-            exchange: Exchange::Full,
+            exchange: Exchange::Full { caller },
             runtime_max_output: Arc::new(RwLock::new(None)),
         }
     }
@@ -180,15 +194,23 @@ impl BridgeHandler {
     /// is on. The SDK's transport could carry the confirmation round trip,
     /// and progress, and tasks. Who may confirm a destructive tool from the
     /// network is a decision about the security policy, not about the
-    /// transport, and serving this transport from the SDK does not take it:
-    /// the signed state a confirmation rests on is not bound to the caller's
-    /// identity (`request_principal`), which a single local client does not
-    /// need and several HTTP callers would.
+    /// transport, and serving this transport from the SDK does not take it.
+    /// Knowing the caller does not take it either: `caller` says who asks,
+    /// which is what `tasks/*` needs to answer, and not what they may do.
     #[must_use]
-    pub fn answer_only(server: Arc<McpServer>) -> Self {
+    pub fn answer_only(server: Arc<McpServer>, caller: CallerOf) -> Self {
         Self {
-            exchange: Exchange::AnswerOnly,
-            ..Self::new(server)
+            server,
+            exchange: Exchange::AnswerOnly { caller },
+            runtime_max_output: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Who `context` is the request of, if its transport could tell.
+    fn caller(&self, context: &RequestContext<RoleServer>) -> Option<Principal> {
+        match &self.exchange {
+            Exchange::Full { caller } => Some(caller.clone()),
+            Exchange::AnswerOnly { caller } => caller(&context.extensions),
         }
     }
 
@@ -234,10 +256,11 @@ impl BridgeHandler {
         }
     }
 
-    /// The per-request bundle the application handlers read: the `_meta`
-    /// envelope of this request and where its notifications go.
+    /// The per-request bundle the application handlers read: the caller of
+    /// this request, its `_meta` envelope and where its notifications go.
     fn session(
         &self,
+        caller: &Principal,
         context: &RequestContext<RoleServer>,
         notification_tx: mpsc::Sender<JsonRpcNotification>,
     ) -> SessionContext {
@@ -247,6 +270,7 @@ impl BridgeHandler {
         }
         let request_meta = RequestMeta::from_params(Some(&Value::Object(params)));
         SessionContext {
+            principal: caller.clone(),
             notification_tx,
             runtime_max_output: Arc::clone(&self.runtime_max_output),
             request_meta: Some(Arc::new(request_meta)),
@@ -255,9 +279,13 @@ impl BridgeHandler {
 
     /// A session for a request that sends no notification of its own: what a
     /// handler would send on it goes nowhere, as nobody reads the channel.
-    fn quiet_session(&self, context: &RequestContext<RoleServer>) -> SessionContext {
+    fn quiet_session(
+        &self,
+        caller: &Principal,
+        context: &RequestContext<RoleServer>,
+    ) -> SessionContext {
         let (notification_tx, _unread) = mpsc::channel(1);
-        self.session(context, notification_tx)
+        self.session(caller, context, notification_tx)
     }
 
     /// One slot of `limits.max_concurrent_commands`, held for the request.
@@ -1040,7 +1068,10 @@ impl ServerHandler for BridgeHandler {
         let span = request_span(&context, "server/discover");
         async {
             let _permit = self.permit(&context).await?;
-            let session = (self.exchange == Exchange::Full).then(|| self.quiet_session(&context));
+            let session = match &self.exchange {
+                Exchange::Full { caller } => Some(self.quiet_session(caller, &context)),
+                Exchange::AnswerOnly { .. } => None,
+            };
             let response = self
                 .server
                 .handle_discover(request_id(&context), session.as_ref())
@@ -1081,24 +1112,27 @@ impl ServerHandler for BridgeHandler {
         async {
             let permit = self.permit(&context).await?;
             let params = params_of(&request, &context)?;
-            if self.exchange == Exchange::AnswerOnly {
-                // No session: the tool is given no client capability and no
-                // way to notify. The token still ends the call when its
-                // caller goes away, which over Streamable HTTP is how a
-                // request is cancelled.
-                let response = self
-                    .server
-                    .handle_tools_call(
-                        request_id(&context),
-                        Some(params),
-                        Some(context.ct.clone()),
-                        None,
-                    )
-                    .await;
-                return into_call_tool_response(response);
-            }
+            let caller = match &self.exchange {
+                Exchange::Full { caller } => caller,
+                Exchange::AnswerOnly { .. } => {
+                    // No session: the tool is given no client capability and
+                    // no way to notify. The token still ends the call when
+                    // its caller goes away, which over Streamable HTTP is how
+                    // a request is cancelled.
+                    let response = self
+                        .server
+                        .handle_tools_call(
+                            request_id(&context),
+                            Some(params),
+                            Some(context.ct.clone()),
+                            None,
+                        )
+                        .await;
+                    return into_call_tool_response(response);
+                }
+            };
             let (notification_tx, notifications) = mpsc::channel(NOTIFICATION_BUFFER);
-            let session = self.session(&context, notification_tx);
+            let session = self.session(caller, &context, notification_tx);
 
             // The call and the forwarding of what it queues advance together:
             // a client slow to read its notifications delays neither the
@@ -1268,7 +1302,11 @@ impl ServerHandler for BridgeHandler {
             let params = params_of(&request, &context)?;
             let response = self
                 .server
-                .handle_tasks_get(request_id(&context), Some(params))
+                .handle_tasks_get(
+                    self.caller(&context).as_ref(),
+                    request_id(&context),
+                    Some(params),
+                )
                 .await;
             into_result(response)
         }
@@ -1286,7 +1324,11 @@ impl ServerHandler for BridgeHandler {
             let params = params_of(&request, &context)?;
             let response = self
                 .server
-                .handle_tasks_update(request_id(&context), Some(params))
+                .handle_tasks_update(
+                    self.caller(&context).as_ref(),
+                    request_id(&context),
+                    Some(params),
+                )
                 .await;
             into_empty(response)
         }
@@ -1304,7 +1346,11 @@ impl ServerHandler for BridgeHandler {
             let params = params_of(&request, &context)?;
             let response = self
                 .server
-                .handle_tasks_cancel(request_id(&context), Some(params))
+                .handle_tasks_cancel(
+                    self.caller(&context).as_ref(),
+                    request_id(&context),
+                    Some(params),
+                )
                 .await;
             into_empty(response)
         }
@@ -1406,7 +1452,12 @@ mod tests {
 
     impl Wire {
         fn open(server: Arc<McpServer>) -> Self {
-            Self::serve(BridgeHandler::new(server))
+            Self::open_as(server, Principal::Stdio)
+        }
+
+        /// A connection whose client is `caller`.
+        fn open_as(server: Arc<McpServer>, caller: Principal) -> Self {
+            Self::serve(BridgeHandler::new(server, caller))
         }
 
         fn serve(handler: BridgeHandler) -> Self {
@@ -1427,6 +1478,47 @@ mod tests {
                     .serve_stream(server_reader, server_writer, &shutdown)
                     .await;
             });
+            Self::over(client_io, served)
+        }
+
+        /// A connection `server` accepts from a transport that names its
+        /// client `caller`: served by [`McpServer::serve`], as stdio and the
+        /// daemon socket are, where the other constructors build the
+        /// handler themselves.
+        fn accepted_as(server: Arc<McpServer>, caller: Principal) -> Self {
+            use crate::mcp::transport::{Session, Transport};
+
+            /// A transport with one client. A transport is shared between
+            /// threads and the streams of a session are not: hence the lock.
+            struct OneClient(std::sync::Mutex<Option<Session>>);
+
+            #[async_trait::async_trait]
+            impl Transport for OneClient {
+                async fn accept(&mut self) -> Option<Session> {
+                    self.0.get_mut().ok()?.take()
+                }
+
+                async fn shutdown(&self) {}
+            }
+
+            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            let (reader, writer) = tokio::io::split(server_io);
+            let transport = OneClient(std::sync::Mutex::new(Some(Session::new(
+                Box::new(reader),
+                Box::new(writer),
+                caller,
+            ))));
+            let accept_loop = tokio::spawn(async move {
+                server
+                    .serve(transport, None, None)
+                    .await
+                    .expect("the transport reports no error");
+            });
+            Self::over(client_io, accept_loop)
+        }
+
+        /// The client's end of a connection that `served` serves.
+        fn over(client_io: DuplexStream, served: tokio::task::JoinHandle<()>) -> Self {
             let (reader, writer) = tokio::io::split(client_io);
             Self {
                 lines: BufReader::new(reader).lines(),
@@ -1563,7 +1655,7 @@ mod tests {
     /// way the dispatch built it before the SDK.
     fn direct_session(params: &Value) -> SessionContext {
         let (notification_tx, _unread) = mpsc::channel(NOTIFICATION_BUFFER);
-        SessionContext::new(notification_tx)
+        SessionContext::new(Principal::Stdio, notification_tx)
             .with_request_meta(RequestMeta::from_params(Some(params)))
     }
 
@@ -1624,6 +1716,12 @@ mod tests {
         response.result.expect("a result")
     }
 
+    /// The caller of a transport that identifies nobody: Streamable HTTP
+    /// without OAuth.
+    fn nobody(_extensions: &Extensions) -> Option<Principal> {
+        None
+    }
+
     fn shared_server() -> Arc<McpServer> {
         Arc::new(create_test_server())
     }
@@ -1646,7 +1744,7 @@ mod tests {
     #[tokio::test]
     async fn get_info_declares_what_discovery_declares() {
         let server = shared_server();
-        let handler = BridgeHandler::new(Arc::clone(&server));
+        let handler = BridgeHandler::new(Arc::clone(&server), Principal::Stdio);
         let declared = serde_json::to_value(McpServer::capabilities(
             server.build_server_extensions().await,
         ))
@@ -2108,7 +2206,11 @@ mod tests {
         let server = shared_server();
         let mut wire = Wire::open(Arc::clone(&server));
         // A task that exists, so the refusal cannot be "not found".
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
             let reply = wire
                 .request(
@@ -2128,7 +2230,12 @@ mod tests {
         }
         // A refused request has not run: the task is where it was.
         assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
+            server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap()
+                .status,
             crate::ports::protocol::TaskStatus::Working
         );
 
@@ -2138,7 +2245,7 @@ mod tests {
         params["_meta"][keys::CLIENT_CAPABILITIES] =
             json!({ "extensions": { crate::mcp::protocol::extensions::TASKS: {} } });
         let direct = server
-            .handle_tasks_get(None, Some(params.clone()))
+            .handle_tasks_get(Some(&Principal::Stdio), None, Some(params.clone()))
             .await
             .error
             .expect("an unknown task is an error");
@@ -2206,7 +2313,7 @@ mod tests {
             "a full exchange asks the client to confirm: {reply}"
         );
 
-        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server()));
+        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server(), nobody));
         let reply = wire
             .request("tools/call", destructive_call_from_a_confirming_client())
             .await;
@@ -2252,7 +2359,11 @@ mod tests {
     async fn every_result_names_the_server() {
         let server = shared_server();
         let mut wire = Wire::open(Arc::clone(&server));
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         let calls = [
             ("server/discover", json!({})),
             ("tools/list", json!({})),
@@ -2302,7 +2413,7 @@ mod tests {
     /// that asks for progress and for logs as well.
     #[tokio::test]
     async fn an_answer_only_exchange_sends_no_notification() {
-        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server()));
+        let mut wire = Wire::serve(BridgeHandler::answer_only(shared_server(), nobody));
         let mut params = with_envelope(json!({
             "name": "ssh_docker_ps",
             "arguments": { "host": "no-such-host" },
@@ -2731,7 +2842,7 @@ mod tests {
         for _ in 0..6 {
             let (task_id, _cancel) = server
                 .task_store
-                .create_task()
+                .create_task(&Principal::Stdio)
                 .await
                 .expect("the task store has room");
             asked.push(
@@ -2935,9 +3046,14 @@ mod tests {
     async fn a_connection_that_ends_leaves_the_others_open() {
         let server = shared_server();
         let shutdown = CancellationToken::new();
-        let first = Wire::serve_until(BridgeHandler::new(Arc::clone(&server)), shutdown.clone());
-        let mut second =
-            Wire::serve_until(BridgeHandler::new(Arc::clone(&server)), shutdown.clone());
+        let first = Wire::serve_until(
+            BridgeHandler::new(Arc::clone(&server), Principal::Stdio),
+            shutdown.clone(),
+        );
+        let mut second = Wire::serve_until(
+            BridgeHandler::new(Arc::clone(&server), Principal::Stdio),
+            shutdown.clone(),
+        );
 
         first.end().await;
         assert!(!shutdown.is_cancelled());
@@ -2959,18 +3075,9 @@ mod tests {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A confirmation counts on the exchange that asked for it, and on no
-    /// other. The signed state of a confirmation names no caller, so the one
-    /// a full exchange obtained, replayed with its answer on an answer-only
-    /// exchange of the same server, must run nothing: an answer-only exchange
-    /// refuses before it reads any answer.
-    #[tokio::test]
-    async fn a_confirmation_obtained_on_a_full_exchange_is_refused_on_an_answer_only_one() {
-        let server = shared_server();
-        let mut full = Wire::open(Arc::clone(&server));
-        let asked = full
-            .request("tools/call", destructive_call_from_a_confirming_client())
-            .await;
+    /// The answer of a confirming client to the question `asked` put, with
+    /// the state that question was signed under.
+    fn confirmation_of(asked: &Value) -> Value {
         let state = asked["result"]["requestState"]
             .as_str()
             .expect("a full exchange signs the state of its question")
@@ -2980,15 +3087,50 @@ mod tests {
         confirmed["inputResponses"] = json!({
             McpServer::CONFIRM_KEY: { "action": "accept", "content": { "confirm": true } },
         });
+        confirmed
+    }
 
-        let mut answer_only = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server)));
-        let reply = answer_only.request("tools/call", confirmed.clone()).await;
-        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(text.contains("cannot be confirmed"), "{reply}");
-        assert_eq!(tool_calls(&server), 0, "the tool must not have run");
+    /// The refusal of a state that is not its presenter's: a malformed
+    /// parameter, with the wording every refused state gets.
+    fn assert_state_refused(reply: &Value) {
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("`requestState` is not valid")),
+            "{reply}"
+        );
+        assert!(reply.get("result").is_none(), "{reply}");
+    }
+
+    /// A confirmation counts on the exchange that asked for it, and on no
+    /// other. The signed state of a confirmation is issued to the caller of
+    /// a session, so the one a full exchange obtained, replayed with its
+    /// answer on an answer-only exchange of the same server, runs nothing:
+    /// an answer-only exchange has no session, and refuses the state before
+    /// it reads any answer.
+    #[tokio::test]
+    async fn a_confirmation_obtained_on_a_full_exchange_is_refused_on_an_answer_only_one() {
+        // A transport that names its caller, and names the very principal
+        // the state was issued to.
+        let the_same_caller: CallerOf = |_| Some(Principal::Stdio);
+
+        let server = shared_server();
+        let mut full = Wire::open(Arc::clone(&server));
+        let asked = full
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        let confirmed = confirmation_of(&asked);
+
+        // Knowing who asks does not make an answer-only exchange one that
+        // may confirm.
+        for caller in [nobody, the_same_caller] {
+            let mut answer_only =
+                Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), caller));
+            let reply = answer_only.request("tools/call", confirmed.clone()).await;
+            assert_state_refused(&reply);
+            assert_eq!(tool_calls(&server), 0, "the tool must not have run");
+        }
 
         // The control: that state and that answer are what the full exchange
         // waits for. There the tool runs, and fails on its unknown host.
@@ -3000,6 +3142,282 @@ mod tests {
         assert_eq!(tool_calls(&server), 1, "{reply}");
     }
 
+    /// A confirmation is its caller's. Another caller of the same server who
+    /// replays it, state and answer, runs nothing; the caller it was given
+    /// to is served from any of their connections, as the state is bound to
+    /// who they are and not to the connection they asked on.
+    #[tokio::test]
+    async fn a_confirmation_counts_for_the_caller_it_was_given_to() {
+        let server = shared_server();
+        let owner = Principal::Peer { uid: 1000 };
+        let mut asking = Wire::open_as(Arc::clone(&server), owner.clone());
+        let asked = asking
+            .request("tools/call", destructive_call_from_a_confirming_client())
+            .await;
+        let confirmed = confirmation_of(&asked);
+
+        for other in [
+            Principal::Peer { uid: 1001 },
+            Principal::Peer { uid: 0 },
+            Principal::Stdio,
+        ] {
+            let mut wire = Wire::open_as(Arc::clone(&server), other.clone());
+            let reply = wire.request("tools/call", confirmed.clone()).await;
+            assert_state_refused(&reply);
+            assert_eq!(tool_calls(&server), 0, "{other:?} must run nothing");
+        }
+
+        let mut again = Wire::open_as(Arc::clone(&server), owner);
+        let reply = again.request("tools/call", confirmed).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!text.contains("confirm"), "{reply}");
+        assert_eq!(tool_calls(&server), 1, "{reply}");
+    }
+
+    /// What a caller is answered about a task that is not theirs: for each
+    /// of `tasks/get`, `tasks/update` and `tasks/cancel`, the error of an id
+    /// no task has, to the letter.
+    async fn assert_no_such_task(wire: &mut Wire, task_id: &str) {
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let params = |id: &str| {
+                let mut params = json!({ "taskId": id });
+                if method == "tasks/update" {
+                    params["inputResponses"] = json!({});
+                }
+                with_tasks_envelope(params)
+            };
+            let refused = wire.request(method, params(task_id)).await;
+            let unknown = wire.request(method, params("no-such-task")).await;
+            assert_eq!(
+                refused["error"]["code"],
+                json!(-32602),
+                "{method}: {refused}"
+            );
+            assert!(refused.get("result").is_none(), "{method}: {refused}");
+            assert_eq!(
+                refused["error"]["message"]
+                    .as_str()
+                    .map(|message| message.replace(task_id, "no-such-task")),
+                unknown["error"]["message"].as_str().map(str::to_owned),
+                "{method}: a task of somebody else must read as an unknown id"
+            );
+            assert_eq!(
+                refused["error"].get("data"),
+                unknown["error"].get("data"),
+                "{method}"
+            );
+        }
+    }
+
+    /// A task, on the wire, is its caller's. Its caller polls it from any of
+    /// their connections, as a task outlives the connection that started
+    /// it. Anybody else who has its id is answered that there is no such
+    /// task, cannot cancel it, and learns nothing by asking.
+    #[tokio::test]
+    async fn a_task_is_answered_to_its_caller_only() {
+        let server = shared_server();
+        let owner = Principal::Peer { uid: 1000 };
+        let mut starting = Wire::open_as(Arc::clone(&server), owner.clone());
+        let (_told, reply) = starting
+            .exchange(
+                "tools/call",
+                with_tasks_envelope(json!({
+                    "name": "ssh_vuln_scan",
+                    "arguments": { "host": "no-such-host" },
+                })),
+            )
+            .await;
+        let task_id = reply["result"]["taskId"]
+            .as_str()
+            .expect("the handle of the task")
+            .to_owned();
+        starting.end().await;
+
+        for other in [
+            Principal::Peer { uid: 1001 },
+            Principal::Peer { uid: 0 },
+            Principal::Stdio,
+        ] {
+            let mut wire = Wire::open_as(Arc::clone(&server), other);
+            assert_no_such_task(&mut wire, &task_id).await;
+        }
+        // A transport that could not tell who asks owns no task either.
+        let mut unidentified = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), nobody));
+        assert_no_such_task(&mut unidentified, &task_id).await;
+
+        // Its owner still has it, on a connection that is not the one that
+        // started it.
+        let mut later = Wire::open_as(Arc::clone(&server), owner);
+        let polled = later
+            .request(
+                "tasks/get",
+                with_tasks_envelope(json!({ "taskId": task_id })),
+            )
+            .await;
+        assert_eq!(polled["result"]["taskId"], json!(task_id), "{polled}");
+    }
+
+    /// The work of a task goes on whoever else asks for it to be cancelled:
+    /// the worker's token is cancelled by the request of its owner, and by
+    /// that one only.
+    #[tokio::test]
+    async fn a_task_is_cancelled_on_the_wire_by_its_caller_only() {
+        let server = shared_server();
+        let owner = Principal::Peer { uid: 1000 };
+        let (task_id, work) = server
+            .task_store
+            .create_task(&owner)
+            .await
+            .expect("the task store has room");
+        let cancel = with_tasks_envelope(json!({ "taskId": task_id }));
+
+        let mut other = Wire::open_as(Arc::clone(&server), Principal::Peer { uid: 1001 });
+        let reply = other.request("tasks/cancel", cancel.clone()).await;
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(!work.is_cancelled(), "the work must go on");
+        let status = server
+            .task_store
+            .get_task(&owner, &task_id)
+            .await
+            .expect("the task of its owner")
+            .status;
+        assert_eq!(status, crate::ports::protocol::TaskStatus::Working);
+
+        let mut own = Wire::open_as(Arc::clone(&server), owner);
+        let reply = own.request("tasks/cancel", cancel).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert!(work.is_cancelled());
+    }
+
+    /// The caller of a connection is the one its transport named: the
+    /// accept loop hands the principal of each session to what serves it.
+    /// Served as one user, a connection is answered about that user's task
+    /// and about no other's.
+    #[tokio::test]
+    async fn a_connection_is_served_as_the_client_its_transport_named() {
+        let server = shared_server();
+        let named = Principal::Peer { uid: 1001 };
+        let task_of = async |owner: &Principal| {
+            server
+                .task_store
+                .create_task(owner)
+                .await
+                .expect("the task store has room")
+                .0
+        };
+        let own = task_of(&named).await;
+        let of_the_owner = task_of(&Principal::Peer { uid: 1000 }).await;
+        let of_stdio = task_of(&Principal::Stdio).await;
+
+        let mut wire = Wire::accepted_as(Arc::clone(&server), named);
+        let polled = wire
+            .request("tasks/get", with_tasks_envelope(json!({ "taskId": own })))
+            .await;
+        assert_eq!(polled["result"]["taskId"], json!(own), "{polled}");
+        assert_no_such_task(&mut wire, &of_the_owner).await;
+        assert_no_such_task(&mut wire, &of_stdio).await;
+        wire.end().await;
+    }
+
+    /// What a task tells of itself goes to the connection that started it
+    /// and to no other, another connection of the same caller included: a
+    /// task is polled from anywhere by its owner, and notified where it was
+    /// asked for.
+    #[tokio::test]
+    async fn a_task_notifies_the_connection_that_started_it_and_no_other() {
+        let server = shared_server();
+        let owner = Principal::Peer { uid: 1000 };
+        let mut starting = Wire::open_as(Arc::clone(&server), owner.clone());
+        let mut same_caller = Wire::open_as(Arc::clone(&server), owner);
+        let mut another_caller = Wire::open_as(Arc::clone(&server), Principal::Peer { uid: 1001 });
+        // Both are being served, and listen to what the server publishes.
+        for wire in [&mut same_caller, &mut another_caller] {
+            let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+            assert!(reply["result"]["tools"].is_array(), "{reply}");
+        }
+
+        let (mut told, reply) = starting
+            .exchange(
+                "tools/call",
+                with_tasks_envelope(json!({
+                    "name": "ssh_vuln_scan",
+                    "arguments": { "host": "no-such-host" },
+                })),
+            )
+            .await;
+        assert_eq!(reply["result"]["resultType"], json!("task"), "{reply}");
+        while told.len() < 2 {
+            told.push(starting.next().await);
+        }
+        assert_eq!(told[1]["params"]["status"], json!("completed"), "{told:?}");
+
+        assert_eq!(same_caller.next_if_any().await, None);
+        assert_eq!(another_caller.next_if_any().await, None);
+    }
+
+    /// An answer-only exchange starts no task, whoever its caller is and
+    /// whatever its request declares: the call that would be a task on a
+    /// full exchange is answered when it has run.
+    #[tokio::test]
+    async fn an_answer_only_exchange_starts_no_task_for_a_caller_it_knows() {
+        fn alice(_extensions: &Extensions) -> Option<Principal> {
+            Principal::bearer("https://issuer.example", "alice")
+        }
+
+        let server = shared_server();
+        let call = with_tasks_envelope(json!({
+            "name": "ssh_vuln_scan",
+            "arguments": { "host": "no-such-host" },
+        }));
+        let mut answer_only = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), alice));
+        let reply = answer_only.request("tools/call", call.clone()).await;
+        assert_eq!(reply["result"]["resultType"], json!("complete"), "{reply}");
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert!(reply["result"].get("taskId").is_none(), "{reply}");
+        assert!(server.task_store.is_empty().await);
+
+        // The control: on a full exchange that call is a task.
+        let mut full = Wire::open(Arc::clone(&server));
+        let (_told, reply) = full.exchange("tools/call", call).await;
+        assert_eq!(reply["result"]["resultType"], json!("task"), "{reply}");
+    }
+
+    /// A transport that serves each request on its own names the caller of
+    /// each: a task is answered to the request its owner makes, and to no
+    /// other request of the same transport.
+    #[tokio::test]
+    async fn a_request_of_an_answer_only_exchange_is_its_own_callers() {
+        fn alice(_extensions: &Extensions) -> Option<Principal> {
+            Principal::bearer("https://issuer.example", "alice")
+        }
+        fn bob(_extensions: &Extensions) -> Option<Principal> {
+            Principal::bearer("https://issuer.example", "bob")
+        }
+
+        let server = shared_server();
+        let owner = Principal::bearer("https://issuer.example", "alice").expect("a subject");
+        let (task_id, _cancel) = server
+            .task_store
+            .create_task(&owner)
+            .await
+            .expect("the task store has room");
+
+        let mut as_bob = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), bob));
+        assert_no_such_task(&mut as_bob, &task_id).await;
+
+        let mut as_alice = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), alice));
+        let polled = as_alice
+            .request(
+                "tasks/get",
+                with_tasks_envelope(json!({ "taskId": task_id })),
+            )
+            .await;
+        assert_eq!(polled["result"]["taskId"], json!(task_id), "{polled}");
+        assert_eq!(polled["result"]["status"], json!("working"), "{polled}");
+    }
+
     /// A call does not wait for its client to read. With a client that reads
     /// nothing, the tool runs to its end and its slot of the concurrency
     /// bound goes back; what it queued is written as the client reads, before
@@ -3009,7 +3427,7 @@ mod tests {
         let server = shared_server();
         let free = server.concurrent_limit.available_permits();
         let mut wire = Wire::serve_on(
-            BridgeHandler::new(Arc::clone(&server)),
+            BridgeHandler::new(Arc::clone(&server), Principal::Stdio),
             CancellationToken::new(),
             NARROW_PIPE,
         );
@@ -3105,7 +3523,7 @@ mod tests {
             served: _served,
             ..
         } = Wire::serve_on(
-            BridgeHandler::new(server),
+            BridgeHandler::new(server, Principal::Stdio),
             CancellationToken::new(),
             NARROW_PIPE,
         );
@@ -3274,7 +3692,7 @@ mod tests {
     async fn a_subscription_ends_when_cancelled_although_its_client_reads_nothing() {
         let server = shared_server();
         let mut wire = Wire::serve_on(
-            BridgeHandler::new(Arc::clone(&server)),
+            BridgeHandler::new(Arc::clone(&server), Principal::Stdio),
             CancellationToken::new(),
             NARROW_PIPE,
         );

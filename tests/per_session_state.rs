@@ -191,7 +191,7 @@ async fn roots_never_come_from_the_session() {
     let (server, _audit_task) = McpServer::new(config);
 
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let session = SessionContext::new(tx);
+    let session = SessionContext::new(bridge_mcp::domain::Principal::Stdio, tx);
 
     let ctx = server.create_tool_context_for_test(Some(&session)).await;
     assert!(

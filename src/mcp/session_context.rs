@@ -2,9 +2,9 @@
 //!
 //! A [`SessionContext`] is built for each request by the SDK binding
 //! (`server::sdk`), from the request itself and from the connection it
-//! arrived on: the `_meta` envelope of the request, the channel its
-//! notifications go back through, and the output limit set on its
-//! connection. `handle_tools_call` hands it to `create_tool_context`.
+//! arrived on: who its caller is, the `_meta` envelope of the request, the
+//! channel its notifications go back through, and the output limit set on
+//! its connection. `handle_tools_call` hands it to `create_tool_context`.
 //!
 //! Nothing a request declares outlives it. Capabilities are declared per
 //! REQUEST, in `_meta`, and each request gets a bundle of its own: a
@@ -23,10 +23,15 @@ use tokio::sync::{RwLock, mpsc};
 
 use super::protocol::JsonRpcNotification;
 use super::request_meta::RequestMeta;
+use crate::domain::Principal;
 
 /// The bundle of one request. Every field is a handle, so `Clone` is cheap.
 #[derive(Clone)]
 pub struct SessionContext {
+    /// Who the request comes from, as its transport established it. What
+    /// belongs to a caller is held under it: the task this request starts,
+    /// and the signed state of the input it asks its client for.
+    pub principal: Principal,
     /// Where the notifications of this request go (progress, the logs it
     /// asked for, the status of a task it started): a channel of its own,
     /// forwarded to the client that made the request and to no other
@@ -45,11 +50,12 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    /// A bundle with no envelope and an output limit of its own, whose
-    /// notifications go to `notification_tx`.
+    /// A bundle for a request of `principal`, with no envelope and an output
+    /// limit of its own, whose notifications go to `notification_tx`.
     #[must_use]
-    pub fn new(notification_tx: mpsc::Sender<JsonRpcNotification>) -> Self {
+    pub fn new(principal: Principal, notification_tx: mpsc::Sender<JsonRpcNotification>) -> Self {
         Self {
+            principal,
             notification_tx,
             runtime_max_output: Arc::new(RwLock::new(None)),
             request_meta: None,
@@ -145,7 +151,7 @@ mod tests {
     #[tokio::test]
     async fn session_context_new_initializes_default_state() {
         let tx = dummy_writer_tx();
-        let ctx = SessionContext::new(tx);
+        let ctx = SessionContext::new(Principal::Stdio, tx);
 
         // All map/list state empty on construction.
         assert!(ctx.runtime_max_output.read().await.is_none());
@@ -154,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn session_context_clone_shares_inner_state() {
         let tx = dummy_writer_tx();
-        let a = SessionContext::new(tx);
+        let a = SessionContext::new(Principal::Stdio, tx);
         let b = a.clone();
 
         // Mutating Arc-wrapped state through clone B is visible from A.
@@ -164,7 +170,7 @@ mod tests {
 
     #[test]
     fn request_meta_defaults_to_absent() {
-        let ctx = SessionContext::new(dummy_writer_tx());
+        let ctx = SessionContext::new(Principal::Stdio, dummy_writer_tx());
         assert!(ctx.request_meta.is_none());
         assert!(ctx.request_client_name().is_none());
         // With no envelope, everything is false.
@@ -178,7 +184,7 @@ mod tests {
         // This is the compatibility seam: nothing outside the request can
         // grant anything any more, yet the request's own `_meta` envelope
         // declares elicitation and that is honoured.
-        let base = SessionContext::new(dummy_writer_tx());
+        let base = SessionContext::new(Principal::Stdio, dummy_writer_tx());
         assert!(!base.supports_elicitation());
 
         let params = serde_json::json!({
@@ -208,7 +214,7 @@ mod tests {
     /// that says what it gets.
     #[test]
     fn an_absent_envelope_grants_nothing() {
-        let base = SessionContext::new(dummy_writer_tx());
+        let base = SessionContext::new(Principal::Stdio, dummy_writer_tx());
 
         let params = serde_json::json!({ "name": "ssh_exec" });
         let scoped = base.with_request_meta(RequestMeta::from_params(Some(&params)));
@@ -228,7 +234,7 @@ mod tests {
     /// assertion.
     #[test]
     fn an_explicit_empty_declaration_grants_nothing() {
-        let base = SessionContext::new(dummy_writer_tx());
+        let base = SessionContext::new(Principal::Stdio, dummy_writer_tx());
 
         let params = serde_json::json!({
             "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
@@ -241,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_request_meta_does_not_mutate_the_session() {
-        let base = SessionContext::new(dummy_writer_tx());
+        let base = SessionContext::new(Principal::Stdio, dummy_writer_tx());
         let params = serde_json::json!({
             "_meta": {
                 "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }

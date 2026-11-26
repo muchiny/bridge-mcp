@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
 use super::{Session, Transport};
+use crate::domain::Principal;
 
 /// Multi-session Unix socket transport.
 pub struct UnixSocketTransport {
@@ -36,15 +37,23 @@ fn secure_socket(path: &Path) -> std::io::Result<u32> {
     Ok(std::fs::metadata(path)?.uid())
 }
 
-/// Whether the peer of `stream` runs as `owner_uid` or as root.
+/// Who the peer of `stream` is, if it may be served: a process running as
+/// `owner_uid` or as root.
 ///
 /// The socket serves a full MCP session with the daemon's SSH keys and sudo
 /// passwords, so a connection from any other local user is dropped, whatever
 /// the mode of the socket file or of its directory.
-fn peer_is_allowed(stream: &tokio::net::UnixStream, owner_uid: u32) -> bool {
-    stream
-        .peer_cred()
-        .is_ok_and(|cred| cred.uid() == owner_uid || cred.uid() == 0)
+///
+/// The user the kernel reports is also who the session belongs to. Root is
+/// served, and is somebody else than the owner: it holds none of the
+/// owner's tasks.
+fn admitted_peer(stream: &tokio::net::UnixStream, owner_uid: u32) -> Option<Principal> {
+    admitted(stream.peer_cred().ok()?.uid(), owner_uid)
+}
+
+/// The decision of [`admitted_peer`], on the user the kernel reported.
+fn admitted(uid: u32, owner_uid: u32) -> Option<Principal> {
+    (uid == owner_uid || uid == 0).then_some(Principal::Peer { uid })
 }
 
 impl UnixSocketTransport {
@@ -103,12 +112,13 @@ impl Transport for UnixSocketTransport {
                 accept = self.listener.accept() => {
                     match accept {
                         Ok((stream, _addr)) => {
-                            if peer_is_allowed(&stream, self.owner_uid) {
+                            if let Some(principal) = admitted_peer(&stream, self.owner_uid) {
                                 let (reader, writer) = stream.into_split();
-                                return Some(Session {
-                                    reader: Box::new(reader),
-                                    writer: Box::new(writer),
-                                });
+                                return Some(Session::new(
+                                    Box::new(reader),
+                                    Box::new(writer),
+                                    principal,
+                                ));
                             }
                             // Dropped: `stream` closes here, and the loop
                             // waits for the next client.
@@ -170,10 +180,37 @@ mod tests {
     async fn peers_of_another_user_are_refused() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let me = a.peer_cred().unwrap().uid();
-        assert!(peer_is_allowed(&a, me));
+        assert_eq!(admitted_peer(&a, me), Some(Principal::Peer { uid: me }));
         if me != 0 {
-            assert!(!peer_is_allowed(&a, me.wrapping_add(1)));
+            assert_eq!(admitted_peer(&a, me.wrapping_add(1)), None);
         }
+    }
+
+    /// The owner of the socket and root are served, each as themselves:
+    /// root is not taken for the owner, and holds none of the owner's
+    /// tasks. Anybody else is refused.
+    #[test]
+    fn the_owner_and_root_are_admitted_each_as_themselves() {
+        assert_eq!(admitted(1000, 1000), Some(Principal::Peer { uid: 1000 }));
+        assert_eq!(admitted(0, 1000), Some(Principal::Peer { uid: 0 }));
+        assert_eq!(admitted(0, 0), Some(Principal::Peer { uid: 0 }));
+        assert_eq!(admitted(1001, 1000), None);
+        assert_eq!(admitted(1000, 0), None);
+    }
+
+    /// A session of the daemon socket belongs to the user the kernel
+    /// reports at the other end: here the user running the test, who owns
+    /// the socket.
+    #[tokio::test]
+    async fn a_session_belongs_to_the_user_of_its_peer() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("peer.sock");
+        let mut transport = UnixSocketTransport::bind(&path).unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let session = transport.accept().await.expect("the connection");
+        assert_eq!(session.principal, Principal::Peer { uid: owner });
     }
 
     #[tokio::test]

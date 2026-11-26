@@ -1052,12 +1052,33 @@ declares no `roots` runs unscoped. That is the spec's rule, not a fallback.
 
 `requestState` is HMAC-SHA256 over base64url JSON. It binds a 5-minute TTL and
 a digest of the originating call — the tool name AND its arguments, so a
-confirmation for one call cannot authorise another. It also binds the
-authenticated principal, which is **empty on every transport that reaches the
-gate today**: stdio and the daemon socket authenticate nobody, and HTTP
-dispatches ordinary POSTs with no session, so the gate refuses destructive tools
-there before issuing any state. The field is signed and checked regardless, so
-the cross-user check activates the day a transport supplies a principal. **Set
+confirmation for one call cannot authorise another. It also binds the caller it
+was issued to, so a confirmation given to one caller cannot authorise the call
+of another (`-32602`). HTTP dispatches ordinary POSTs with no session, so the
+gate refuses destructive tools there before issuing any state, and refuses any
+state presented there (the three listing tools, which run nothing on a host,
+never reach the gate and ignore a state on every transport).
+
+**Who a caller is.** A task and a signed `requestState` belong to the caller
+that obtained them, as the transport establishes it:
+
+| Transport | Caller |
+|---|---|
+| stdio | the one client of the process |
+| daemon socket | the user the kernel reports at the other end. Every program of one user is the same caller, on any of its connections; root, which the socket also admits, is another caller than the owner |
+| Streamable HTTP with OAuth | the subject (`sub`) of the validated token, at its issuer (`iss`) |
+| Streamable HTTP without OAuth, or a token whose `sub` is empty | nobody |
+
+`tasks/get`, `tasks/update` and `tasks/cancel` answer `-32602` "Task not found"
+to anybody but the caller that started the task, exactly as for an id no task
+has, and leave the task running. A caller that is nobody owns nothing. This
+says whose a task is; it is not an access control: every caller a transport
+admits may call every enabled tool. A task never leaves the process that
+started it. A signed state does, between processes that share
+`MCP_REQUEST_STATE_KEY`: they take equal callers (a stdio client of each, the
+same user, the same token subject) for one.
+
+**Set
 `MCP_REQUEST_STATE_KEY` on any deployment running more than one bridge-mcp
 process behind one address** — without it each process signs with its own
 startup key, so a retry landing on another instance is refused and the user
