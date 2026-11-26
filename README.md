@@ -1089,7 +1089,12 @@ confirms forever. A single stdio process needs nothing.
 ## Troubleshooting
 
 Logs go to **stderr** (your MCP client usually keeps them in its server log);
-set `RUST_LOG=debug` for more, `RUST_LOG=error` for less.
+set `RUST_LOG=debug` for more, `RUST_LOG=error` for less. One source stays at
+`error` whatever `RUST_LOG` says, a directive that names it included: the MCP
+SDK (`rmcp`), which below that level writes each request and each result
+whole, the content of a file and the output of a command with them. The same
+holds for the OTLP export. `bridge-mcp` says so once on stderr when
+`RUST_LOG` names `rmcp`.
 
 <details>
 <summary><strong>Startup and configuration</strong></summary>

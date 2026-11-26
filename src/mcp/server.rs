@@ -33,6 +33,7 @@ use super::subscriptions::{NotificationTopic, SubscriptionRegistry};
 use super::transport::{Session, Transport, stdio::StdioTransport};
 
 mod sdk;
+pub(crate) use sdk::LOG_CEILING as SDK_LOG_CEILING;
 pub use sdk::{BridgeHandler, CallerOf};
 
 use super::history::CommandHistory;

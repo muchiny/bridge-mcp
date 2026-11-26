@@ -1097,21 +1097,7 @@ mod tests {
             .await
             .expect("the task store has room");
 
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tasks/get",
-            "params": {
-                "taskId": task_id,
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                    "io.modelcontextprotocol/clientCapabilities": {
-                        "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
-                    },
-                },
-            },
-        })
-        .to_string();
+        let body = request_body("tasks/get", serde_json::json!({ "taskId": task_id }));
         let ask = async |router: &Router, token: Option<String>| {
             let mut request = modern_post(&body);
             if let Some(token) = token {
@@ -2150,6 +2136,105 @@ mod tests {
             .unwrap()
     }
 
+    /// The body of a request of the revision: `params` and the envelope,
+    /// which declares the tasks extension so that no method refuses it.
+    fn request_body(method: &str, mut params: Value) -> String {
+        use crate::mcp::request_meta::keys;
+
+        params["_meta"] = serde_json::json!({
+            keys::PROTOCOL_VERSION: PROTOCOL_VERSION,
+            keys::CLIENT_CAPABILITIES: {
+                "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
+            },
+        });
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+            .to_string()
+    }
+
+    /// Over HTTP the SDK serves each request as it serves a connection, and
+    /// logs it the same way: whole, below ERROR. None of it is written by
+    /// this server, whatever `RUST_LOG` asks. What this server logs of a
+    /// request is written as before.
+    #[tokio::test]
+    async fn the_sdk_logs_nothing_an_http_client_sends_whatever_the_filter_asks() {
+        use tower::ServiceExt;
+
+        use crate::telemetry::Ceiling;
+        use crate::telemetry::testing::log_as;
+
+        /// Each way the text of a client reaches a line the SDK logs on
+        /// this transport, and the text sent that way.
+        const SAID: [(&str, &str); 2] = [
+            ("the arguments of a call", "CANARY-http-arguments-3b1e"),
+            (
+                "an error that quotes its request",
+                "CANARY-http-refused-9d24",
+            ),
+        ];
+
+        async fn say_it_all() {
+            let [arguments, refused] = SAID.map(|(_, said)| said);
+            let router = build_test_router();
+            let post = async |body: String| {
+                let response = router.clone().oneshot(modern_post(&body)).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let answer = post(request_body(
+                "tools/call",
+                serde_json::json!({
+                    "name": "mcp_search_tools",
+                    "arguments": { "query": arguments },
+                }),
+            ))
+            .await;
+            assert!(answer.contains(arguments), "{answer}");
+
+            let answer = post(request_body(
+                "tasks/get",
+                serde_json::json!({ "taskId": refused }),
+            ))
+            .await;
+            assert!(answer.contains(refused), "{answer}");
+        }
+
+        for (directives, this_server_logs) in [
+            ("trace", true),
+            ("debug", true),
+            ("info", true),
+            ("rmcp=trace", false),
+            ("info,rmcp::service=trace,rmcp::transport=trace", true),
+        ] {
+            let (logging, log) = log_as(directives, Ceiling::of_this_server());
+            say_it_all().await;
+            drop(logging);
+            let log = log.text();
+            for (way, said) in SAID {
+                assert!(!log.contains(said), "{directives}, {way}: {log}");
+            }
+            assert_eq!(
+                log.contains(r#"mcp.request{id=1 method="tools/call"}: Tool call"#),
+                this_server_logs,
+                "{directives}: {log}"
+            );
+        }
+
+        // The control: without the ceiling, the SDK logs each of them.
+        let (logging, log) = log_as("trace", Ceiling::of(&[]));
+        say_it_all().await;
+        drop(logging);
+        let log = log.text();
+        for (way, said) in SAID {
+            assert!(
+                log.contains(said),
+                "the SDK no longer logs {way}: this test says nothing of it"
+            );
+        }
+    }
+
     /// The header and the envelope must AGREE about the revision.
     ///
     /// They are a header/body pair, so a disagreement is a mismatch under the
@@ -2729,21 +2814,7 @@ mod tests {
         use tower::ServiceExt;
 
         for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
-            let body = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": {
-                    "taskId": "no-such-task",
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                        "io.modelcontextprotocol/clientCapabilities": {
-                            "extensions": { crate::mcp::protocol::extensions::TASKS: {} },
-                        },
-                    },
-                },
-            })
-            .to_string();
+            let body = request_body(method, serde_json::json!({ "taskId": "no-such-task" }));
             let mut request = modern_post(&body);
             assert!(request.headers_mut().remove("mcp-name").is_some());
             let response = build_test_router().oneshot(request).await.unwrap();

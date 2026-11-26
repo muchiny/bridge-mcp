@@ -19,24 +19,46 @@
 //! character of a value is written escaped, so a value cannot end its record
 //! and start another.
 //!
+//! # What `RUST_LOG` cannot raise
+//!
+//! `RUST_LOG` chooses what is logged, under a `Ceiling` it cannot lift:
+//! the targets of `CAPPED` write up to their level and no more, to every
+//! layer, the OTLP export included. The MCP SDK is one: below ERROR it
+//! writes whole requests, results and notifications as they come, the
+//! content of a file a tool writes and the output of a command with them.
+//! Of a request this server logs what its own code chooses to (the tool,
+//! the host, the command), and the ceiling keeps the SDK from adding the
+//! rest. A `RUST_LOG` that names a capped target is accepted, changes
+//! nothing above the ceiling, and is told so once on stderr
+//! (`capped_notice`); `RUST_LOG=debug` or `trace` names no target and is
+//! told nothing.
+//!
+//! There is no setting that lifts the ceiling. The log has readers its
+//! operator does not choose: stderr goes to the MCP client, the export to a
+//! collector, and `RUST_LOG` is often inherited from a shared file.
+//!
 //! # Environment variables
 //!
 //! - `OTEL_EXPORTER_OTLP_ENDPOINT` — OTLP/gRPC endpoint (e.g.
 //!   `http://localhost:4317`). If unset, OTLP export is disabled.
 //! - `OTEL_SERVICE_NAME` — service name exposed in spans (default:
 //!   `bridge-mcp`).
-//! - `RUST_LOG` — standard `tracing-subscriber` filter (default: `info`).
+//! - `RUST_LOG` — standard `tracing-subscriber` filter (default: `info`),
+//!   under the ceiling above.
 
 use std::fmt::Write as _;
 
 use tracing::field::{Field, Visit};
-use tracing_subscriber::EnvFilter;
+use tracing::level_filters::LevelFilter;
+use tracing::{Metadata, Subscriber};
 use tracing_subscriber::field::{RecordFields, VisitOutput};
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt;
 use tracing_subscriber::fmt::format::{DefaultVisitor, FormatFields, Writer};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Identity, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 /// Telemetry configuration read from environment variables.
 #[derive(Debug, Clone)]
@@ -80,40 +102,124 @@ impl TelemetryConfig {
 /// and are surfaced to the caller so `main()` can fail loudly instead of
 /// silently dropping telemetry.
 pub fn init_telemetry(config: &TelemetryConfig) -> anyhow::Result<()> {
-    // Each branch constructs `fmt::layer()` inline so the compiler can infer
-    // its Subscriber type parameter in context — pre-constructing `fmt_layer`
-    // locks its type too early and conflicts with the OpenTelemetry layer
-    // stack.
-    let new_filter =
-        || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
+    if let Some(notice) = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|directives| capped_notice(&directives, CAPPED))
+    {
+        // Not through `tracing`: there is no subscriber yet, and the filter
+        // that names a capped target may well enable nothing else.
+        eprintln!("{notice}");
+    }
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let ceiling = Ceiling::of_this_server();
     let colored = config.colored_output;
 
+    // Whatever is exported, the subscriber is built by `stack`: no path to a
+    // log goes round the ceiling.
     #[cfg(feature = "otel")]
-    {
-        if let Some(endpoint) = config.otlp_endpoint.as_deref() {
-            // OpenTelemetryLayer has its Subscriber type parameter fixed to
-            // `Registry`, so it must be the first layer applied.
-            let otel_layer = otel::build_otel_layer(endpoint, &config.service_name)?;
-            tracing_subscriber::registry()
-                .with(otel_layer)
-                .with(new_filter())
-                .with(line_layer(std::io::stderr, colored))
-                .init();
-            tracing::info!(
-                endpoint = endpoint,
-                service = %config.service_name,
-                "OTLP telemetry enabled"
-            );
-            return Ok(());
-        }
+    if let Some(endpoint) = config.otlp_endpoint.as_deref() {
+        let exporting = otel::build_otel_layer(endpoint, &config.service_name)?;
+        stack(exporting, filter, ceiling, std::io::stderr, colored).init();
+        tracing::info!(
+            endpoint = endpoint,
+            service = %config.service_name,
+            "OTLP telemetry enabled"
+        );
+        return Ok(());
     }
 
-    tracing_subscriber::registry()
-        .with(new_filter())
-        .with(line_layer(std::io::stderr, colored))
-        .init();
+    stack(Identity::new(), filter, ceiling, std::io::stderr, colored).init();
     Ok(())
+}
+
+/// The targets whose log is capped whatever `RUST_LOG` asks: the prefix of
+/// their targets, and the most they may write. One row for each source that
+/// writes what it was sent.
+const CAPPED: &[(&str, LevelFilter)] = &[crate::mcp::SDK_LOG_CEILING];
+
+/// The most some targets may log, whatever the filter of the process says.
+///
+/// A global filter: what it refuses reaches no layer, the one that exports
+/// spans included. It only ever removes. A target it does not name is left
+/// to `RUST_LOG`, and one it names is still subject to it: with
+/// `RUST_LOG=off` a capped target writes nothing at all.
+///
+/// A target is named by a prefix, and the longest prefix that matches
+/// decides, as in [`Targets`], which does the matching.
+pub(crate) struct Ceiling(Targets);
+
+impl Ceiling {
+    /// The ceiling of this server: [`CAPPED`].
+    pub(crate) fn of_this_server() -> Self {
+        Self::of(CAPPED)
+    }
+
+    /// A ceiling of `most` for the targets under each `prefix`.
+    pub(crate) fn of(capped: &[(&str, LevelFilter)]) -> Self {
+        Self(
+            Targets::new()
+                // No opinion about any other target.
+                .with_default(LevelFilter::TRACE)
+                .with_targets(capped.iter().copied()),
+        )
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Ceiling {
+    // The one answer of this layer. What a callsite is told once and for
+    // all (`register_callsite`) is by default this answer, always or never.
+    fn enabled(&self, metadata: &Metadata<'_>, context: Context<'_, S>) -> bool {
+        Layer::<S>::enabled(&self.0, metadata, context)
+    }
+
+    // `max_level_hint` stays the default, no hint. `Targets` would answer
+    // TRACE, its level for the targets it has no opinion about, and the
+    // most verbose hint of a stack wins: every record of a dependency that
+    // logs through `log` would then be built and filtered one by one,
+    // whatever `RUST_LOG` says, where the hint of the filter drops them
+    // before they are built.
+}
+
+/// What an operator whose `RUST_LOG` names a capped target is told: the
+/// directive is accepted and changes nothing above the ceiling.
+///
+/// The target of a directive is what stands before its `=` or its `[`; a
+/// bare level (`debug`) names no target.
+fn capped_notice(directives: &str, capped: &[(&str, LevelFilter)]) -> Option<String> {
+    directives.split(',').find_map(|directive| {
+        let target = directive.split(['=', '[']).next()?.trim();
+        let (prefix, most) = capped
+            .iter()
+            .find(|(prefix, _)| target.starts_with(prefix))?;
+        Some(format!(
+            "bridge-mcp: RUST_LOG names `{prefix}`, which logs at `{most}` and no lower \
+             whatever RUST_LOG asks: below that it writes what clients send"
+        ))
+    })
+}
+
+/// The subscriber of this process: what `filter` asks for and `ceiling`
+/// admits, written one record a line to `make_writer`.
+///
+/// `first` is the layer that must sit on the registry itself (the
+/// OpenTelemetry layer is written for `Registry` alone). The filter and the
+/// ceiling are above it: it is given what they admit and nothing else.
+pub(crate) fn stack<F, W>(
+    first: F,
+    filter: EnvFilter,
+    ceiling: Ceiling,
+    make_writer: W,
+    colored: bool,
+) -> impl Subscriber + Send + Sync + 'static
+where
+    F: Layer<Registry> + Send + Sync + 'static,
+    W: for<'writer> fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
+        .with(first)
+        .with(filter)
+        .with(ceiling)
+        .with(line_layer(make_writer, colored))
 }
 
 /// The layer that writes the log: one line for each record, to `make_writer`.
@@ -302,6 +408,13 @@ mod otel {
     /// process exit.
     static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
+    /// The layer that exports the spans of this process through `provider`.
+    pub(super) fn layer_for(
+        provider: &SdkTracerProvider,
+    ) -> OpenTelemetryLayer<Registry, opentelemetry_sdk::trace::Tracer> {
+        tracing_opentelemetry::layer().with_tracer(provider.tracer("bridge-mcp"))
+    }
+
     pub(super) fn build_otel_layer(
         endpoint: &str,
         service_name: &str,
@@ -321,14 +434,14 @@ mod otel {
             .with_batch_exporter(exporter)
             .build();
 
-        let tracer = provider.tracer("bridge-mcp");
+        let layer = layer_for(&provider);
 
         // Register globally so OpenTelemetry context propagation works, and
         // keep a handle for graceful shutdown.
         global::set_tracer_provider(provider.clone());
         let _ = PROVIDER.set(provider);
 
-        Ok(tracing_opentelemetry::layer().with_tracer(tracer))
+        Ok(layer)
     }
 
     pub(super) fn shutdown() {
@@ -341,15 +454,20 @@ mod otel {
     }
 }
 
+/// The log of this process, read back by a test.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use std::sync::{Arc, Mutex};
 
-    use super::*;
+    use tracing::subscriber::DefaultGuard;
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::layer::Identity;
+
+    use super::{Ceiling, stack};
 
     /// A log written to memory.
     #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for Captured {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -366,10 +484,359 @@ mod tests {
     }
 
     impl Captured {
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             let bytes = self.0.lock().expect("no test panics while it writes");
             String::from_utf8(bytes.clone()).expect("a log is text")
         }
+    }
+
+    /// Log on this thread as the process does with `RUST_LOG=directives`
+    /// under `ceiling`, for as long as the guard lives. What is logged
+    /// meanwhile is read from the second value.
+    ///
+    /// The subscriber is [`stack`], the one of production. It is the default
+    /// of the calling thread only: a test that reads what a task logs runs
+    /// that task on its own thread (`#[tokio::test]` does).
+    pub(crate) fn log_as(directives: &str, ceiling: Ceiling) -> (DefaultGuard, Captured) {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = stack(
+            Identity::new(),
+            EnvFilter::new(directives),
+            ceiling,
+            move || sink.clone(),
+            false,
+        );
+        (tracing::subscriber::set_default(subscriber), captured)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::Level;
+
+    use super::testing::Captured;
+    use super::*;
+
+    /// A source whose log is capped, as the SDK is in production.
+    const TEST_CAPPED: &[(&str, LevelFilter)] = &[("capped", LevelFilter::ERROR)];
+
+    /// What a client sent, in what a capped source writes below its ceiling.
+    const CANARY: &str = "CANARY-7f3a";
+
+    /// The text of a fault, which a capped source writes at ERROR.
+    const FAULT: &str = "FAULT-19c2";
+
+    /// What a layer on the registry is given: each span and each event, with
+    /// its target and its level. It stands where the layer that exports
+    /// spans does.
+    #[derive(Clone, Default)]
+    struct Probe(Arc<Mutex<Vec<Seen>>>);
+
+    type Seen = (&'static str, String, Level);
+
+    impl Probe {
+        fn saw(&self, kind: &'static str, metadata: &Metadata<'_>) {
+            self.0.lock().expect("no test panics while it logs").push((
+                kind,
+                metadata.target().to_owned(),
+                *metadata.level(),
+            ));
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.0.lock().expect("no test panics while it logs").clone()
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for Probe {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _context: Context<'_, S>,
+        ) {
+            self.saw("span", attributes.metadata());
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            self.saw("event", event.metadata());
+        }
+    }
+
+    /// What `emit` logs with `RUST_LOG=directives` under `ceiling`: the text
+    /// written, and what the layer on the registry was given.
+    fn logged_under(
+        directives: &str,
+        ceiling: Ceiling,
+        emit: impl FnOnce(),
+    ) -> (String, Vec<Seen>) {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let probe = Probe::default();
+        let subscriber = stack(
+            probe.clone(),
+            EnvFilter::new(directives),
+            ceiling,
+            move || sink.clone(),
+            false,
+        );
+        tracing::subscriber::with_default(subscriber, emit);
+        (captured.text(), probe.seen())
+    }
+
+    /// What a source like the SDK logs under `$target`: inside a span, what
+    /// a client sent at each of the four levels under ERROR, and a fault at
+    /// ERROR.
+    macro_rules! chatter {
+        ($target:literal) => {{
+            let span = tracing::info_span!(target: $target, "serving", payload = CANARY);
+            let _entered = span.enter();
+            tracing::trace!(target: $target, payload = CANARY, "message");
+            tracing::debug!(target: $target, payload = CANARY, "request");
+            tracing::info!(target: $target, payload = CANARY, "notification");
+            tracing::warn!(target: $target, payload = CANARY, "answered an error");
+            tracing::error!(target: $target, fault = FAULT, "stream failed");
+        }};
+    }
+
+    fn event(target: &str, level: Level) -> Seen {
+        ("event", target.to_owned(), level)
+    }
+
+    /// The ceiling holds whatever `RUST_LOG` asks, a directive that names
+    /// the capped target or one of its modules included: the faults that
+    /// `RUST_LOG` lets through are written, and nothing a client sent is, to
+    /// the log or to the layer under the filters.
+    #[test]
+    fn a_capped_target_logs_its_faults_and_nothing_else_whatever_the_filter_asks() {
+        let both: &[&str] = &["capped", "capped::inner"];
+        // A filter that names the module alone asks nothing of its parent.
+        let inner_only: &[&str] = &["capped::inner"];
+        for (directives, faults_of) in [
+            ("trace", both),
+            ("debug", both),
+            ("info", both),
+            ("warn", both),
+            ("error", both),
+            ("capped=trace", both),
+            ("capped::inner=trace", inner_only),
+            ("info,capped=trace,capped::inner=trace", both),
+        ] {
+            let (log, seen) = logged_under(directives, Ceiling::of(TEST_CAPPED), || {
+                chatter!("capped");
+                chatter!("capped::inner");
+            });
+            assert!(!log.contains(CANARY), "{directives}: {log}");
+            assert!(!log.contains("serving"), "{directives}: {log}");
+            assert_eq!(
+                log.matches(FAULT).count(),
+                faults_of.len(),
+                "{directives}: {log}"
+            );
+            let faults: Vec<Seen> = faults_of
+                .iter()
+                .map(|target| event(target, Level::ERROR))
+                .collect();
+            assert_eq!(seen, faults, "{directives}");
+        }
+
+        // The control: without the ceiling that source logs what it was
+        // sent, to the log and to the layer under the filters.
+        let (log, seen) = logged_under("trace", Ceiling::of(&[]), || chatter!("capped"));
+        assert_eq!(log.lines().count(), 5, "{log}");
+        assert!(log.lines().all(|line| line.contains(CANARY)), "{log}");
+        assert_eq!(seen.len(), 6, "a span and five events: {seen:?}");
+    }
+
+    /// A span that is capped away takes nothing else with it: what is logged
+    /// inside it by another target is written.
+    #[test]
+    fn what_is_logged_inside_a_capped_span_is_still_written() {
+        let (log, seen) = logged_under("trace", Ceiling::of(TEST_CAPPED), || {
+            let span = tracing::info_span!(target: "capped", "serving", payload = CANARY);
+            let _entered = span.enter();
+            tracing::info!(target: "elsewhere", "inside");
+        });
+        assert!(log.contains("inside"), "{log}");
+        assert!(!log.contains(CANARY) && !log.contains("serving"), "{log}");
+        assert_eq!(seen, [event("elsewhere", Level::INFO)]);
+    }
+
+    /// A ceiling removes and never adds. A target it names is still under
+    /// `RUST_LOG`, and one it does not name is left to it entirely.
+    #[test]
+    fn a_ceiling_lowers_what_is_logged_and_never_raises_it() {
+        let (log, seen) = logged_under("off", Ceiling::of(TEST_CAPPED), || chatter!("capped"));
+        assert_eq!((log.as_str(), seen.len()), ("", 0));
+
+        let every_level = || {
+            tracing::trace!(target: "elsewhere", "at trace");
+            tracing::debug!(target: "elsewhere", "at debug");
+            tracing::info!(target: "elsewhere", "at info");
+            tracing::warn!(target: "elsewhere", "at warn");
+            tracing::error!(target: "elsewhere", "at error");
+        };
+        for (directives, written) in [("off", 0), ("warn", 2), ("info", 3), ("trace", 5)] {
+            let (log, seen) = logged_under(directives, Ceiling::of(TEST_CAPPED), every_level);
+            assert_eq!(log.lines().count(), written, "{directives}: {log}");
+            assert_eq!(seen.len(), written, "{directives}: {seen:?}");
+        }
+    }
+
+    /// The ceiling has no say in how verbose the process is: the most
+    /// verbose level anything may log at stays the one of `RUST_LOG`, which
+    /// is what lets a record of a quieter level be dropped before it is
+    /// built.
+    #[test]
+    fn a_ceiling_leaves_the_most_verbose_level_to_the_filter() {
+        for (directives, most) in [
+            ("off", LevelFilter::OFF),
+            ("warn", LevelFilter::WARN),
+            ("info", LevelFilter::INFO),
+            ("info,capped=trace", LevelFilter::TRACE),
+        ] {
+            let subscriber = stack(
+                Identity::new(),
+                EnvFilter::new(directives),
+                Ceiling::of(TEST_CAPPED),
+                std::io::sink,
+                false,
+            );
+            assert_eq!(subscriber.max_level_hint(), Some(most), "{directives}");
+        }
+    }
+
+    /// A record with no callsite of its own, as one a dependency writes
+    /// through the `log` crate, is asked about one at a time: the ceiling
+    /// answers for those as it does for a callsite.
+    #[test]
+    fn a_ceiling_answers_for_a_record_asked_about_on_its_own() {
+        let subscriber = stack(
+            Identity::new(),
+            EnvFilter::new("trace"),
+            Ceiling::of(TEST_CAPPED),
+            std::io::sink,
+            false,
+        );
+        // No subscriber is the default here: each span is disabled, and
+        // carries the metadata of its callsite all the same.
+        let asked = |span: tracing::Span| {
+            subscriber.enabled(span.metadata().expect("a span of a macro has metadata"))
+        };
+        assert!(!asked(tracing::info_span!(target: "capped", "probe")));
+        assert!(!asked(
+            tracing::warn_span!(target: "capped::inner", "probe")
+        ));
+        assert!(asked(tracing::error_span!(target: "capped", "probe")));
+        assert!(asked(tracing::trace_span!(target: "elsewhere", "probe")));
+    }
+
+    /// The ceiling of production names the SDK, and leaves this crate alone.
+    #[test]
+    fn the_ceiling_of_this_server_caps_the_sdk() {
+        let (sdk, most) = crate::mcp::SDK_LOG_CEILING;
+        assert_eq!(most, LevelFilter::ERROR);
+        assert!(CAPPED.contains(&(sdk, most)));
+
+        let Ceiling(targets) = Ceiling::of_this_server();
+        assert!(targets.would_enable(sdk, &Level::ERROR));
+        assert!(!targets.would_enable(sdk, &Level::WARN));
+        assert!(targets.would_enable(module_path!(), &Level::TRACE));
+    }
+
+    /// A `RUST_LOG` that names a capped target is told what it does not do;
+    /// any other is told nothing.
+    #[test]
+    fn a_filter_that_names_a_capped_target_is_told_so() {
+        for named in [
+            "capped",
+            "capped=trace",
+            "info,capped::inner=debug",
+            "warn, capped=off",
+            "capped[serving]=trace",
+        ] {
+            let notice = capped_notice(named, TEST_CAPPED).unwrap_or_default();
+            assert!(
+                notice.contains("`capped`") && notice.contains("`error`"),
+                "{named}: {notice}"
+            );
+            assert_eq!(notice.lines().count(), 1, "{named}: {notice}");
+        }
+        for unnamed in [
+            "",
+            "debug",
+            "trace",
+            "elsewhere=trace",
+            "uncapped=trace",
+            "info,elsewhere::capped=debug",
+        ] {
+            assert_eq!(capped_notice(unnamed, TEST_CAPPED), None, "{unnamed}");
+        }
+    }
+
+    /// What is capped is not exported either: the layer that turns the
+    /// events of a span into span events is given the faults of a capped
+    /// source and nothing it was sent.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn nothing_a_capped_target_was_sent_is_exported() {
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+
+        /// An exporter that keeps what it is given.
+        #[derive(Clone, Debug, Default)]
+        struct Kept(Arc<Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for Kept {
+            fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
+                self.0
+                    .lock()
+                    .expect("no test panics while it exports")
+                    .extend(batch);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let exported_under = |ceiling: Ceiling| {
+            let kept = Kept::default();
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(kept.clone())
+                .build();
+            let subscriber = stack(
+                otel::layer_for(&provider),
+                EnvFilter::new("trace"),
+                ceiling,
+                std::io::sink,
+                false,
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                let request = tracing::info_span!(target: "elsewhere", "mcp.request");
+                let _entered = request.enter();
+                chatter!("capped");
+                tracing::info!(target: "elsewhere", "served");
+            });
+            provider
+                .force_flush()
+                .expect("the exporter keeps everything");
+            let spans = kept.0.lock().expect("no test panics while it exports");
+            format!("{spans:?}")
+        };
+
+        let exported = exported_under(Ceiling::of(TEST_CAPPED));
+        assert!(exported.contains("mcp.request"), "{exported}");
+        assert!(exported.contains("served"), "{exported}");
+        assert!(exported.contains(FAULT), "{exported}");
+        assert!(!exported.contains(CANARY), "{exported}");
+        assert!(!exported.contains("serving"), "{exported}");
+
+        // The control: without the ceiling, what the source was sent is
+        // exported, as events of the span it was logged in and as a span.
+        let exported = exported_under(Ceiling::of(&[]));
+        assert!(exported.contains(CANARY), "{exported}");
+        assert!(exported.contains("serving"), "{exported}");
     }
 
     /// A value a client could send as the id of a request: it ends its line

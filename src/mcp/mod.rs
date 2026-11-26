@@ -30,6 +30,7 @@ pub use prompt_registry::{PromptRegistry, create_default_prompt_registry};
 pub use protocol::*;
 pub use registry::{ToolRegistry, create_default_registry};
 pub use resource_registry::{ResourceRegistry, create_default_resource_registry};
+pub(crate) use server::SDK_LOG_CEILING;
 pub use server::{BridgeHandler, CallerOf, McpServer};
 
 // Re-export utils functions for fuzzing

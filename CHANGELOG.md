@@ -271,6 +271,19 @@ refused over HTTP. What a client sees change is listed under Changed.
   line break, an escape sequence) are written escaped (`\n`, `\u{1b}`) in
   the log on stderr. Field names, the message and the colours of a terminal
   log are unchanged.
+- **The SDK logs its faults and nothing else.** The SDK writes to its log
+  each request with its arguments and each result at `DEBUG`, each
+  notification and the reason of a cancellation at `INFO`, and each JSON-RPC
+  error it answers at `WARN`: whole, the content of a file a tool writes and
+  the output of a command with them. The log of this server goes to stderr,
+  which an MCP client keeps, and to the OTLP collector when one is
+  configured. So the log of the SDK (the targets under `rmcp`) is capped at
+  `ERROR`, for stderr and for the export, whatever `RUST_LOG` asks: its
+  faults are logged, and nothing a client sent is logged by it. A `RUST_LOG`
+  that names `rmcp` is accepted and changes nothing below `ERROR`; the
+  server says so once on stderr at start-up. No setting lifts the cap. What
+  this server itself logs of a request (the tool, the host, the command) is
+  unchanged, and follows `RUST_LOG`.
 
 ### Fixed
 

@@ -64,6 +64,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
+use tracing::level_filters::LevelFilter;
 use tracing::{Instrument, Span, debug, error, warn};
 
 use super::McpServer;
@@ -128,6 +129,23 @@ const METHODS_WITH_PARAMS: &[&str] = &[
     "tasks/cancel",
     "subscriptions/listen",
 ];
+
+/// The most the SDK may log: the prefix of the targets of its events, and
+/// their ceiling.
+///
+/// The SDK logs what it reads and what it writes: each notification whole at
+/// INFO, with the id and the reason of a cancellation; each error it answers
+/// at WARN; each request and each result whole at DEBUG; every message at
+/// TRACE. The arguments of a tool call are command lines, paths and
+/// passwords, and they reach no log of this server (the audit log keeps
+/// their names). So the SDK logs its faults and nothing else: at ERROR it
+/// writes the text of an I/O or serialization error, a size limit, a task
+/// that panicked, never a message.
+///
+/// [`crate::telemetry`] applies it to every layer, and no `RUST_LOG` lifts
+/// it. The wire tests of this file send a marked request of each kind and
+/// read the log: an SDK that moves its events is noticed there.
+pub(crate) const LOG_CEILING: (&str, LevelFilter) = ("rmcp", LevelFilter::ERROR);
 
 /// What a request may do besides being answered, and who it comes from. A
 /// property of the transport, fixed when its handler is built.
@@ -2536,6 +2554,157 @@ mod tests {
             .acquire_many_owned(slots)
             .await
             .expect("the semaphore is never closed")
+    }
+
+    /// Each way the text of a client reaches a line the SDK logs, and the
+    /// text sent that way.
+    const SAID: [(&str, &str); 6] = [
+        ("a line that is not a message", "CANARY-line-51d0"),
+        ("the arguments of a call", "CANARY-arguments-8e3b"),
+        ("a result that quotes its request", "CANARY-quoted-c410"),
+        ("an error that quotes its request", "CANARY-refused-2a77"),
+        (
+            "a notification the server has no use for",
+            "CANARY-notification-6f09",
+        ),
+        ("the reason of a cancellation", "CANARY-reason-d5e2"),
+    ];
+
+    /// A connection on which a client says each of [`SAID`], served to its
+    /// end.
+    async fn say_it_all(server: Arc<McpServer>) {
+        let [line, arguments, quoted, refused, notification, reason] = SAID.map(|(_, said)| said);
+        let mut wire = Wire::open(server);
+
+        wire.writer
+            .write_all(format!("{line} is not a message\n").as_bytes())
+            .await
+            .expect("the server should still be reading");
+
+        let reply = wire
+            .request(
+                "tools/call",
+                with_envelope(json!({
+                    "name": "mcp_search_tools",
+                    "arguments": { "query": arguments },
+                })),
+            )
+            .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+
+        let reply = wire
+            .request(
+                "tools/call",
+                with_envelope(json!({
+                    "name": "mcp_describe_tool",
+                    "arguments": { "name": quoted },
+                })),
+            )
+            .await;
+        assert!(reply["result"].to_string().contains(quoted), "{reply}");
+
+        let reply = wire
+            .request(
+                "tasks/get",
+                with_tasks_envelope(json!({ "taskId": refused })),
+            )
+            .await;
+        assert!(reply["error"].to_string().contains(refused), "{reply}");
+
+        wire.notify("notifications/unheard-of", json!({ "note": notification }))
+            .await;
+
+        let listening = wire.ask("subscriptions/listen", listening_to_tools()).await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["method"],
+            json!("notifications/subscriptions/acknowledged"),
+            "{acknowledged}"
+        );
+        wire.notify(
+            "notifications/cancelled",
+            json!({ "requestId": listening, "reason": reason }),
+        )
+        .await;
+
+        // Lines are taken in the order they are written: once this one is
+        // answered, every line before it has been.
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+        wire.end().await;
+    }
+
+    /// The SDK writes what it reads and what it answers to its log, whole,
+    /// below ERROR. None of it is written by this server, whatever
+    /// `RUST_LOG` asks, a directive that names the SDK included. What this
+    /// server logs of a request is written as before, under the id its
+    /// client chose.
+    #[tokio::test]
+    async fn the_sdk_logs_nothing_a_client_sends_whatever_the_filter_asks() {
+        use crate::telemetry::Ceiling;
+        use crate::telemetry::testing::log_as;
+
+        let server = shared_server();
+        for (directives, this_server_logs) in [
+            ("trace", true),
+            ("debug", true),
+            ("info", true),
+            ("rmcp=trace", false),
+            ("info,rmcp::service=trace,rmcp::transport=trace", true),
+        ] {
+            let (logging, log) = log_as(directives, Ceiling::of_this_server());
+            say_it_all(Arc::clone(&server)).await;
+            drop(logging);
+            let log = log.text();
+            for (way, said) in SAID {
+                assert!(!log.contains(said), "{directives}, {way}: {log}");
+            }
+            assert!(!log.contains(OWN_ID_PREFIX), "{directives}: {log}");
+            assert_eq!(
+                log.contains(r#"mcp.request{id=1 method="tools/call"}: Tool call"#),
+                this_server_logs,
+                "{directives}: {log}"
+            );
+        }
+
+        // The control: without the ceiling, the SDK logs each of them.
+        let (logging, log) = log_as("trace", Ceiling::of(&[]));
+        say_it_all(Arc::clone(&server)).await;
+        drop(logging);
+        let log = log.text();
+        for (way, said) in SAID {
+            assert!(
+                log.contains(said),
+                "the SDK no longer logs {way}: this test says nothing of it"
+            );
+        }
+        assert!(log.contains(OWN_ID_PREFIX), "{log}");
+    }
+
+    /// The ceiling leaves the faults of the SDK in the log. A line longer
+    /// than the SDK reads is dropped, the connection goes on, and the log
+    /// says so.
+    #[tokio::test]
+    async fn a_fault_of_the_sdk_is_still_logged() {
+        use crate::telemetry::Ceiling;
+        use crate::telemetry::testing::log_as;
+
+        let (logging, log) = log_as("error", Ceiling::of_this_server());
+        let mut wire = Wire::open(shared_server());
+        let mut oversized = vec![b'x'; rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH + 1];
+        oversized.push(b'\n');
+        wire.writer
+            .write_all(&oversized)
+            .await
+            .expect("the server should still be reading");
+        let reply = wire.request("tools/list", with_envelope(json!({}))).await;
+        assert!(reply["result"]["tools"].is_array(), "{reply}");
+        wire.end().await;
+        drop(logging);
+
+        let log = log.text();
+        assert!(log.contains("exceeded the maximum line length"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
     }
 
     /// What the opening of a connection must not be: the SDK's own opening
