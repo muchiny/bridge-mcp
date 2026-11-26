@@ -618,6 +618,64 @@ mod tests {
         assert_eq!(replies, [] as [u8; 0]);
     }
 
+    /// The walk, held to what it has always answered: every chunk of at most
+    /// five bytes over the bytes it tells apart (a data byte, `IAC`, the
+    /// four negotiation commands, `SB`, `SE`, and `NOP` for the two-byte
+    /// commands), each walked alone, and one digest of every chunk with the
+    /// data and the replies it gave. The digest was computed on the walk as
+    /// it was written with indices, before it was rewritten without: a
+    /// rewrite that answers one of these 66 430 chunks otherwise changes it.
+    ///
+    /// Among them, and kept: a subnegotiation that is not closed by `IAC SE`
+    /// is skipped up to the last byte of the chunk, which is then read as
+    /// data (or dropped, when it is `IAC`).
+    #[test]
+    fn process_iac_answers_every_short_chunk_as_it_always_has() {
+        const NOP: u8 = 0xF1;
+        const ALPHABET: [u8; 9] = [b'A', IAC, WILL, DO, DONT, WONT, SB, SE, NOP];
+        const LONGEST: usize = 5;
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        fn digest(mut hash: u64, part: &[u8]) -> u64 {
+            let length = u8::try_from(part.len()).expect("a part of a few bytes");
+            for byte in std::iter::once(&length).chain(part) {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            hash
+        }
+
+        let mut hash = FNV_OFFSET;
+        let mut walked = 0_u32;
+        for length in 0..=LONGEST {
+            // Every chunk of this length, counted as an odometer over the
+            // alphabet.
+            let mut digits = [0_usize; LONGEST];
+            loop {
+                let chunk: Vec<u8> = digits[..length].iter().map(|&d| ALPHABET[d]).collect();
+                let (mut data, mut replies) = (Vec::new(), Vec::new());
+                process_iac(&chunk, &mut data, &mut replies);
+                for part in [&chunk, &data, &replies] {
+                    hash = digest(hash, part);
+                }
+                walked += 1;
+
+                let Some(turned) = digits[..length]
+                    .iter()
+                    .rposition(|&d| d + 1 < ALPHABET.len())
+                else {
+                    break;
+                };
+                digits[turned] += 1;
+                digits[turned + 1..length].fill(0);
+            }
+        }
+
+        assert_eq!(walked, 66_430, "1 + 9 + 9^2 + 9^3 + 9^4 + 9^5 chunks");
+        assert_eq!(hash, 0x37c6_3f9f_2fbf_952f, "{hash:#018x}");
+    }
+
     #[test]
     fn test_strip_echo_and_prompt_basic() {
         let raw = "show version\r\nIOS v15.2\r\n\r\nRouter#";
