@@ -64,12 +64,10 @@ impl K8sExecConnection {
         })?;
 
         // Parse pod reference: "namespace/pod" or just "pod"
-        let (namespace, pod_name) = if host_config.hostname.contains('/') {
-            let parts: Vec<&str> = host_config.hostname.splitn(2, '/').collect();
-            (parts[0].to_string(), parts[1].to_string())
-        } else {
-            (host_config.user.clone(), host_config.hostname.clone())
-        };
+        let (namespace, pod_name) = host_config.hostname.split_once('/').map_or_else(
+            || (host_config.user.clone(), host_config.hostname.clone()),
+            |(namespace, pod)| (namespace.to_string(), pod.to_string()),
+        );
 
         // Container from description field (optional)
         let container = host_config.description.clone();
@@ -106,12 +104,10 @@ impl K8sExecConnection {
     /// `user` is the namespace, `description` is the container name.
     pub fn from_parts(host_name: &str, host_config: &HostConfig, client: Client) -> Result<Self> {
         // Parse pod reference: "namespace/pod" or just "pod"
-        let (namespace, pod_name) = if host_config.hostname.contains('/') {
-            let parts: Vec<&str> = host_config.hostname.splitn(2, '/').collect();
-            (parts[0].to_string(), parts[1].to_string())
-        } else {
-            (host_config.user.clone(), host_config.hostname.clone())
-        };
+        let (namespace, pod_name) = host_config.hostname.split_once('/').map_or_else(
+            || (host_config.user.clone(), host_config.hostname.clone()),
+            |(namespace, pod)| (namespace.to_string(), pod.to_string()),
+        );
 
         let container = host_config.description.clone();
 

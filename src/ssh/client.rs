@@ -914,7 +914,7 @@ impl SshClient {
             loop {
                 match channel.wait().await {
                     Some(ChannelMsg::Data { data }) => {
-                        total_bytes += data.len();
+                        total_bytes = total_bytes.saturating_add(data.len());
                         // Past the cap, keep reading but stop keeping. The
                         // channel still has to be drained for the exit status,
                         // and the bytes already held are the ones the caller
@@ -927,7 +927,7 @@ impl SshClient {
                     }
                     Some(ChannelMsg::ExtendedData { data, ext }) => {
                         if ext == 1 {
-                            total_bytes += data.len();
+                            total_bytes = total_bytes.saturating_add(data.len());
                             if total_bytes <= limits.max_output_bytes {
                                 stderr.extend_from_slice(&data);
                             } else {

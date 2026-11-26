@@ -167,6 +167,10 @@ impl AzureRunConnection {
 
     /// Poll an async Azure operation until completion.
     async fn poll_async_result(&self, poll_url: &str, start: Instant) -> Result<CommandOutput> {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "MAX_WAIT is 5 minutes (300 s): Instant::now() plus 300 s cannot overflow Instant"
+        )]
         let deadline = Instant::now() + MAX_WAIT;
 
         loop {
@@ -196,7 +200,10 @@ impl AzureRunConnection {
                     reason: format!("Azure poll response parse error: {e}"),
                 })?;
 
-            let status = body["status"].as_str().unwrap_or("");
+            let status = body
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             match status {
                 "Succeeded" | "Failed" | "Canceled" => {
                     return Ok(parse_azure_response(&body, elapsed_ms(start.elapsed())));
@@ -260,8 +267,14 @@ fn parse_azure_response(body: &serde_json::Value, duration_ms: u64) -> CommandOu
         let mut stderr = String::new();
 
         for item in values {
-            let code = item["code"].as_str().unwrap_or("");
-            let message = item["message"].as_str().unwrap_or("");
+            let code = item
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let message = item
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             if code.contains("StdOut") {
                 stdout.push_str(message);
             } else if code.contains("StdErr") {

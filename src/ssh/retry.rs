@@ -200,12 +200,17 @@ where
     let mut attempt: u32 = 0;
 
     loop {
+        // 1-based number of this attempt. `attempt < max_attempts <= u32::MAX` on every
+        // pass (the last attempt returns below before `attempt` is advanced), so the
+        // saturation is never reached.
+        let attempt_number = attempt.saturating_add(1);
+
         // Wait before retry (except first attempt)
         let delay = config.delay_for_attempt(attempt);
         if !delay.is_zero() {
             debug!(
                 operation = %operation_name,
-                attempt = attempt + 1,
+                attempt = attempt_number,
                 delay_ms = delay.as_millis(),
                 "Retrying after delay"
             );
@@ -217,17 +222,17 @@ where
                 if attempt > 0 {
                     debug!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         "Operation succeeded after retry"
                     );
                 }
                 return Ok(result);
             }
             Err(e) => {
-                let is_last_attempt = attempt + 1 >= max_attempts;
+                let is_last_attempt = attempt_number >= max_attempts;
                 warn!(
                     operation = %operation_name,
-                    attempt = attempt + 1,
+                    attempt = attempt_number,
                     max_attempts = max_attempts,
                     error = %e,
                     "Operation failed"
@@ -235,7 +240,7 @@ where
                 if is_last_attempt {
                     return Err(e);
                 }
-                attempt += 1;
+                attempt = attempt_number;
             }
         }
     }
@@ -271,12 +276,17 @@ where
     let mut attempt: u32 = 0;
 
     loop {
+        // 1-based number of this attempt. `attempt < max_attempts <= u32::MAX` on every
+        // pass (the last attempt returns below before `attempt` is advanced), so the
+        // saturation is never reached.
+        let attempt_number = attempt.saturating_add(1);
+
         // Wait before retry (except first attempt)
         let delay = config.delay_for_attempt(attempt);
         if !delay.is_zero() {
             debug!(
                 operation = %operation_name,
-                attempt = attempt + 1,
+                attempt = attempt_number,
                 delay_ms = delay.as_millis(),
                 "Retrying after delay"
             );
@@ -288,29 +298,29 @@ where
                 if attempt > 0 {
                     debug!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         "Operation succeeded after retry"
                     );
                 }
                 return Ok(result);
             }
             Err(e) => {
-                let is_last_attempt = attempt + 1 >= max_attempts;
+                let is_last_attempt = attempt_number >= max_attempts;
                 let should_retry_this = !is_last_attempt && should_retry(&e);
 
                 if should_retry_this {
                     warn!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         max_attempts = max_attempts,
                         error = %e,
                         "Operation failed, will retry"
                     );
-                    attempt += 1;
+                    attempt = attempt_number;
                 } else {
                     warn!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         error = %e,
                         "Operation failed, not retrying"
                     );

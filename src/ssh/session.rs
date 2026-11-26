@@ -1130,7 +1130,7 @@ impl SessionManager {
                 '$' if chars.peek() == Some(&'{') => {
                     chars.next();
                     segment.push_str("${");
-                    expansion_depth += 1;
+                    expansion_depth = expansion_depth.saturating_add(1);
                 }
                 // `$'…'` is ANSI-C quoting, where a backslash escapes — `\'`
                 // included, so the closing quote is not the first `'` seen.
@@ -1142,25 +1142,25 @@ impl SessionManager {
                 }
                 '$' if chars.peek() == Some(&'(') => {
                     chars.next();
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                     segment.push_str("$(");
                 }
                 '(' if expansion_depth == 0 => {
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                     segment.push(c);
                 }
                 // Closing a paren only lowers the depth. At depth 0 there is no
                 // paren to close, so this terminates a `case` arm's pattern and
                 // what follows is a command in the session's own shell.
                 ')' if depth > 0 => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     segment.push(c);
                 }
                 // Closes a parameter expansion. Reached only when the `}` is
                 // outside quotes, because the quote arms above run first — which
                 // is the whole point of counting here instead of consuming.
                 '}' if expansion_depth > 0 => {
-                    expansion_depth -= 1;
+                    expansion_depth = expansion_depth.saturating_sub(1);
                     segment.push(c);
                 }
                 // `expansion_depth == 0` because a separator inside `${…}` is
@@ -1325,9 +1325,9 @@ impl SessionManager {
         let raw = Self::read_until_marker_inclusive(channel, marker, timeout_secs).await?;
 
         // Return everything before the marker line
-        if let Some(pos) = raw.find(marker) {
-            let line_start = raw[..pos].rfind('\n').map_or(0, |p| p + 1);
-            Ok(raw[..line_start].to_string())
+        if let Some((before, _)) = raw.split_once(marker) {
+            // Keep `before` up to and including its last newline, or nothing when it has none.
+            Ok(before.trim_end_matches(|c: char| c != '\n').to_string())
         } else {
             Ok(raw)
         }
@@ -1399,7 +1399,7 @@ impl SessionManager {
     /// distinguishable for every consumer downstream.
     #[allow(clippy::option_if_let_else)]
     fn parse_exec_output(raw: &str, begin_marker: &str) -> (String, Option<u32>, String) {
-        if let Some(begin_pos) = raw.find(begin_marker) {
+        if let Some((before_marker, after_marker)) = raw.split_once(begin_marker) {
             // The output is everything that precedes the marker. The previous
             // split walked back to the last `\n` BEFORE the marker, which
             // returned the empty string whenever the command did not end its
@@ -1407,11 +1407,10 @@ impl SessionManager {
             // returned None, `line_start` was 0, and everything was thrown
             // away — a `printf` without `\n`, or a `cat` of a file with no
             // final newline, looked as if it had produced nothing at all.
-            let command_output = raw[..begin_pos].trim_end().to_string();
+            let command_output = before_marker.trim_end().to_string();
 
             // After begin marker: exit code and cwd
-            let after_begin = begin_pos + begin_marker.len();
-            let metadata = raw[after_begin..].trim();
+            let metadata = after_marker.trim();
             let mut lines = metadata.lines();
 
             let exit_code: Option<u32> = lines.next().and_then(|s| s.trim().parse().ok());

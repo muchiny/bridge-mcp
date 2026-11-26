@@ -84,10 +84,10 @@ impl Metrics {
     pub fn record_tool_call(&self, tool_name: &str, host: &str) {
         self.tool_calls_total.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut counts) = self.tool_counts.write() {
-            *counts.entry(tool_name.to_string()).or_insert(0) += 1;
+            add_to_counter(&mut counts, tool_name, 1);
         }
         if let Ok(mut counts) = self.host_counts.write() {
-            *counts.entry(host.to_string()).or_insert(0) += 1;
+            add_to_counter(&mut counts, host, 1);
         }
     }
 
@@ -104,11 +104,11 @@ impl Metrics {
         self.output_chars_total
             .fetch_add(output_chars, Ordering::Relaxed);
         // ~3.5 chars/token → multiply by 10, divide by 35 to avoid floats
-        let estimated_tokens = output_chars * 10 / 35;
+        let estimated_tokens = output_chars.saturating_mul(10) / 35;
         self.estimated_tokens_total
             .fetch_add(estimated_tokens, Ordering::Relaxed);
         if let Ok(mut counts) = self.tool_output_chars.write() {
-            *counts.entry(tool_name.to_string()).or_insert(0) += output_chars;
+            add_to_counter(&mut counts, tool_name, output_chars);
         }
     }
 
@@ -133,13 +133,13 @@ impl Metrics {
             self.truncation_events.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(mut counts) = self.output_kind_counts.write() {
-            *counts.entry(output_kind.to_string()).or_insert(0) += 1;
+            add_to_counter(&mut counts, output_kind, 1);
         }
         if !params_used.is_empty() {
             self.calls_with_reduction.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut counts) = self.reduction_param_counts.write() {
                 for param in params_used {
-                    *counts.entry((*param).to_string()).or_insert(0) += 1;
+                    add_to_counter(&mut counts, param, 1);
                 }
             }
         }
@@ -175,7 +175,7 @@ impl Metrics {
             if !sorted.is_empty() {
                 out.push_str("Top 5 tools by output:\n");
                 for (tool, chars) in sorted.iter().take(5) {
-                    let tokens = *chars * 10 / 35;
+                    let tokens = chars.saturating_mul(10) / 35;
                     let calls = call_counts.get(*tool).copied().unwrap_or(0);
                     let _ = writeln!(
                         out,
@@ -196,8 +196,8 @@ impl Metrics {
             let _ = writeln!(out, "  After reduction:  {after} chars");
             let saved = before.saturating_sub(after);
             // Outer guard ensures `before > 0`, so the division is safe.
-            let pct = saved * 100 / before;
-            let tokens_saved = saved * 10 / 35;
+            let pct = saved.saturating_mul(100).checked_div(before).unwrap_or(0);
+            let tokens_saved = saved.saturating_mul(10) / 35;
             let _ = writeln!(out, "  Savings: {pct}% (~{tokens_saved} tokens saved)");
             let _ = writeln!(out, "  Truncation events: {truncations}");
             out.push('\n');
@@ -230,7 +230,10 @@ impl Metrics {
                 // Outer guard ensures `!kinds.is_empty()` and every
                 // `record_pipeline_stats` call increments a kind by 1,
                 // so `total_kind` is always > 0 here.
-                let pct = *count * 100 / total_kind;
+                let pct = count
+                    .saturating_mul(100)
+                    .checked_div(total_kind)
+                    .unwrap_or(0);
                 let _ = writeln!(out, "  {kind:<10} {count} calls ({pct}%)");
             }
             out.push('\n');
@@ -387,6 +390,12 @@ impl Metrics {
     }
 }
 
+/// Add `by` to the counter of `key`, creating it at zero; a full counter stays full.
+fn add_to_counter(counts: &mut HashMap<String, u64>, key: &str, by: u64) {
+    let slot = counts.entry(key.to_owned()).or_insert(0);
+    *slot = slot.saturating_add(by);
+}
+
 impl Default for Metrics {
     fn default() -> Self {
         Self::new()
@@ -438,6 +447,21 @@ mod tests {
         m.record_tool_error();
         m.record_tool_error();
         assert_eq!(m.tool_errors_total.load(Ordering::Relaxed), 2);
+    }
+
+    /// A counter that is full stays full, and the ratios computed from full
+    /// counters are still written: nothing here overflows.
+    #[test]
+    fn counters_and_ratios_saturate_instead_of_overflowing() {
+        let m = Metrics::new();
+        m.record_tool_output("big", u64::MAX);
+        m.record_tool_output("big", u64::MAX);
+        m.record_pipeline_stats(u64::MAX, 0, false, "json", &[]);
+        {
+            let per_tool = m.tool_output_chars.read().expect("tool_output_chars");
+            assert_eq!(per_tool.get("big").copied(), Some(u64::MAX));
+        }
+        assert!(m.render_token_summary().contains("Savings:"));
     }
 
     #[test]

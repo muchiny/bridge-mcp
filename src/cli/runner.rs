@@ -472,7 +472,8 @@ pub async fn run_list_tools(
         let mut group_counts: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
         for tool in &tools {
-            *group_counts.entry(tool_group(&tool.name)).or_insert(0) += 1;
+            let count = group_counts.entry(tool_group(&tool.name)).or_insert(0);
+            *count = count.saturating_add(1);
         }
 
         if json_output {

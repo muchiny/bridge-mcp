@@ -185,6 +185,10 @@ impl SsmConnection {
 
     /// Poll SSM for command invocation result until completion or timeout.
     async fn poll_result(&self, command_id: &str, start: Instant) -> Result<CommandOutput> {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "MAX_WAIT is 5 minutes (300 s): Instant::now() plus 300 s cannot overflow Instant"
+        )]
         let deadline = Instant::now() + MAX_WAIT;
         loop {
             if Instant::now() > deadline {
