@@ -34,6 +34,8 @@ use super::transport::{Session, Transport, stdio::StdioTransport};
 
 mod sdk;
 pub(crate) use sdk::LOG_CEILING as SDK_LOG_CEILING;
+#[cfg(feature = "http")]
+pub(crate) use sdk::SUBSCRIPTIONS_PER_CONNECTION;
 pub use sdk::{BridgeHandler, CallerOf};
 
 use super::history::CommandHistory;

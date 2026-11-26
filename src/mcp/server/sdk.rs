@@ -95,7 +95,10 @@ const LOGGED_ID_CHARS: usize = 64;
 /// wants. Its bound is below the window of its connection ([`ServedLines`]),
 /// so that a connection can never fill that window with requests that only
 /// a line the server has stopped reading could end.
-const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
+///
+/// Over HTTP, where a subscription is a request of its own, it is how many
+/// one caller may hold open.
+pub(crate) const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
 
 /// Requests of one connection that may be in flight beyond the commands
 /// `limits.max_concurrent_commands` lets run and the subscriptions it may

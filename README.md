@@ -1009,6 +1009,13 @@ arrive on the response stream of a `subscriptions/listen` POST, the one
 answer that is a `text/event-stream`. Closing the connection cancels the
 request it carried.
 
+The server holds at most 128 subscriptions open over HTTP, and 16 for one
+caller when OAuth names it. One more is answered `-32600` (status `200`, as
+JSON, nothing acknowledged), and a place comes back when its stream ends.
+Without OAuth nothing tells one caller from another: a single client can hold
+all 128, so put a server that others reach behind OAuth. Nothing ends a
+subscription whose client stays connected.
+
 An `Origin` header that is present must be in `http.allowed_origins`, or the
 request is refused `403`. A request with no `Origin` is served when the `Host`
 it names is the host of one of those entries (`127.0.0.1:3000`,

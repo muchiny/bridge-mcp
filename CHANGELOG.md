@@ -178,8 +178,17 @@ refused over HTTP. What a client sees change is listed under Changed.
     waits, and is read when one of the requests in flight is over.
   - A connection holds at most 16 subscriptions open. One more is answered
     `-32600`, before anything is acknowledged. 8.0.0 set no limit. Over
-    HTTP a subscription is a request of its own, and their number is not
-    bounded, as in 8.0.0.
+    HTTP, where a subscription is a request of its own and 8.0.0 set no
+    limit either, the server holds at most 128 open
+    at once, and 16 for one caller (the subject of an OAuth token; without
+    OAuth callers cannot be told apart, and the 128 are for whoever takes
+    them). One more is answered `-32600` as JSON, status `200`, with no
+    event stream and nothing acknowledged: "this caller already holds 16
+    subscriptions: end one before opening another" or "this server already
+    holds 128 subscriptions over HTTP: try again later". A place comes back
+    when its stream ends. Both figures are constants. It is a bound on how
+    many are open, not on how long: nothing ends a subscription whose client
+    stays.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
     as an answer under that id would read as the answer of the first. The
