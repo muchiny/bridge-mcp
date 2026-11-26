@@ -42,12 +42,12 @@ use super::protocol::{
     CompletionResult, CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult,
     DISCOVER_TTL_MS, DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon,
     InputRequiredResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LogLevel, LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams,
-    PromptsGetResult, PromptsListResult, ResourceTemplatesListResult, ResourcesCapability,
-    ResourcesListResult, ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME,
-    SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams,
-    TaskGetParams, TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams,
-    ToolCallResult, ToolContent, ToolsCapability, ToolsListResult, WriterMessage,
+    LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult,
+    PromptsListResult, ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult,
+    ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams,
+    TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult,
+    ToolContent, ToolsCapability, ToolsListResult, WriterMessage,
 };
 use super::registry::{ToolRegistry, create_filtered_registry};
 use super::resource_registry::{ResourceRegistry, create_default_resource_registry};
@@ -3151,20 +3151,19 @@ impl McpServer {
 
         // Modern (2026-07-28) per-request logging: the level arrives in
         // THIS call's `_meta`, not from a connection-scoped
-        // `logging/setLevel`. `Warning` is the default when the client
-        // sends none. The task-augmented path deliberately gets no
-        // logger: its enclosing request has already returned, so its
+        // `logging/setLevel`. A request that names no level gets no logger
+        // at all: "The server MUST NOT emit `notifications/message` for a
+        // request that does not include this field." Through 8.0.0 an absent
+        // level meant `Warning`, so a failing tool logged to a client that
+        // had asked for nothing. The task-augmented path deliberately gets
+        // no logger: its enclosing request has already returned, so its
         // progress is reported through `notifications/tasks/status`.
-        let request_logger: Option<Arc<McpLogger>> = session.map(|s| {
-            let level = call_params
-                .meta
-                .as_ref()
-                .and_then(|m| m.logging_level)
-                .unwrap_or(LogLevel::Warning);
-            Arc::new(McpLogger::new(
+        let request_logger: Option<Arc<McpLogger>> = session.and_then(|s| {
+            let level = call_params.meta.as_ref().and_then(|m| m.logging_level)?;
+            Some(Arc::new(McpLogger::new(
                 Arc::new(AtomicU8::new(level.severity())),
                 s.notification_tx.clone(),
-            ))
+            )))
         });
 
         let mut ctx = self

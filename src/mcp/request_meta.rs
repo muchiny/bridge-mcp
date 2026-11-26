@@ -36,6 +36,9 @@ pub mod keys {
     pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
     /// Client capabilities object (`{}` is valid and means "none").
     pub const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    /// Minimum level of the `notifications/message` a request asks for.
+    /// Optional; absent, the server sends none for that request.
+    pub const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
     /// Server identity — RESPONSE side only (`server/discover` result `_meta`).
     pub const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
     /// Correlates a notification to its `subscriptions/listen` request.
@@ -492,6 +495,7 @@ mod tests {
             keys::CLIENT_CAPABILITIES,
             "io.modelcontextprotocol/clientCapabilities"
         );
+        assert_eq!(keys::LOG_LEVEL, "io.modelcontextprotocol/logLevel");
         assert_eq!(keys::SERVER_INFO, "io.modelcontextprotocol/serverInfo");
         assert_eq!(
             keys::SUBSCRIPTION_ID,

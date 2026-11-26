@@ -35,8 +35,9 @@ correction is a breaking change on the wire.
   configured, path not allowed) now carries `data: { "uri": … }`, the URI as
   received.
 - **Library API:** `JsonRpcError::initialize_removed`,
-  `JsonRpcError::resource_not_found` and
-  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS`.
+  `JsonRpcError::resource_not_found`,
+  `request_meta::VERSION_SUPPORT_EXEMPT_METHODS` and
+  `request_meta::keys::LOG_LEVEL`.
 
 ### Changed
 
@@ -85,6 +86,19 @@ correction is a breaking change on the wire.
   to detect this case must match on `-32601` and `data.supported`. Over
   HTTP, an `initialize` POST without the `Mcp-Method` header is refused
   earlier, `400` with `-32020`, as in 8.0.0.
+- **Breaking: `notifications/message` goes only to a request that asks for
+  it, and the level is read from the key the revision defines.** A
+  `tools/call` sets its minimum log level with
+  `_meta["io.modelcontextprotocol/logLevel"]`. In 8.0.0 and earlier the
+  server read `io.modelcontextprotocol/loggingLevel`, a key the revision does
+  not define, so the level a client asked for was ignored. A call that named
+  no level was logged to at `warning` and above, where the revision says the
+  server "MUST NOT emit `notifications/message` for a request that does not
+  include this field". Now a call without `logLevel` receives no log
+  notification. Migration: set `logLevel` in the `_meta` of the calls whose
+  logs are wanted; a client that sent `loggingLevel` must send `logLevel`.
+  This concerns stdio and the daemon socket: in 8.0.0 the HTTP transport
+  sent no log notification at all.
 - **Breaking (lib API):** `request_meta::missing_required_envelope_field`
   now reports the missing field for `server/discover` too, where it returned
   `None`: `request_meta::ENVELOPE_EXEMPT_METHODS` no longer lists that method.

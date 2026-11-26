@@ -579,12 +579,16 @@ pub struct ToolCallMeta {
     pub progress_token: Option<Value>,
     /// Per-request minimum log level for `notifications/message`
     /// (MCP 2026-07-28). Replaces the connection-scoped
-    /// `logging/setLevel` method, which Modern deleted. Absent means
-    /// `LogLevel::Warning`.
-    // SPEC: verify the exact key against
-    // https://modelcontextprotocol.io/specification/2026-07-28/basic/index
-    // — this literal is the single place the spelling appears.
-    #[serde(rename = "io.modelcontextprotocol/loggingLevel", default)]
+    /// `logging/setLevel` method, which Modern deleted.
+    ///
+    /// Absent means NO log notification for the request: *"The server
+    /// **MUST NOT** emit `notifications/message` for a request that does not
+    /// include this field"* (2026-07-28, server/utilities/logging). There is
+    /// no default level.
+    // The key of the reserved `_meta` keys table (2026-07-28, basic): a serde
+    // attribute takes a literal, and `request_meta::keys::LOG_LEVEL` is
+    // pinned to this spelling by `tool_call_meta_reads_the_log_level_key`.
+    #[serde(rename = "io.modelcontextprotocol/logLevel", default)]
     pub logging_level: Option<LogLevel>,
 }
 
@@ -2928,13 +2932,37 @@ mod tests {
             "arguments": {"host": "web1", "command": "uptime"},
             "_meta": {
                 "progressToken": "tok-1",
-                "io.modelcontextprotocol/loggingLevel": "debug"
+                "io.modelcontextprotocol/logLevel": "debug"
             }
         }"#;
         let params: ToolCallParams = serde_json::from_str(json).unwrap();
         let meta = params.meta.expect("_meta must parse");
         assert_eq!(meta.progress_token, Some(serde_json::json!("tok-1")));
         assert_eq!(meta.logging_level, Some(LogLevel::Debug));
+    }
+
+    /// The serde attribute and the shared constant are two spellings of one
+    /// key; this is what keeps them one.
+    #[test]
+    fn tool_call_meta_reads_the_log_level_key() {
+        let params: ToolCallParams = serde_json::from_value(serde_json::json!({
+            "name": "ssh_exec",
+            "_meta": { crate::mcp::request_meta::keys::LOG_LEVEL: "error" },
+        }))
+        .unwrap();
+        assert_eq!(params.meta.unwrap().logging_level, Some(LogLevel::Error));
+    }
+
+    /// Through 8.0.0 the key read here was `…/loggingLevel`, which no client
+    /// sends: the level a client asked for was ignored.
+    #[test]
+    fn tool_call_meta_ignores_the_misspelt_log_level_key() {
+        let params: ToolCallParams = serde_json::from_value(serde_json::json!({
+            "name": "ssh_exec",
+            "_meta": { "io.modelcontextprotocol/loggingLevel": "debug" },
+        }))
+        .unwrap();
+        assert_eq!(params.meta.unwrap().logging_level, None);
     }
 
     #[test]
