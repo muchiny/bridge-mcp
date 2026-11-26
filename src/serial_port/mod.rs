@@ -114,7 +114,8 @@ impl SerialConnection {
                 match self.port.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        output.extend(buf.iter().take(n));
+                        // A read never reports more than its buffer holds.
+                        output.extend_from_slice(buf.get(..n).unwrap_or(&buf));
                         // Check for common prompt endings
                         let tail = String::from_utf8_lossy(&output);
                         if tail.ends_with("# ")

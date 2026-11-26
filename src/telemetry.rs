@@ -97,9 +97,12 @@ impl TelemetryConfig {
 
 /// Initialize the global `tracing` subscriber.
 ///
-/// This should be called exactly once, early in `main()`. Calling it a second
-/// time will silently fail because `tracing_subscriber` installs a global
-/// default that cannot be replaced — this matches the previous behavior.
+/// Called exactly once, early in `main()`.
+///
+/// # Panics
+///
+/// On a second call: `tracing_subscriber` installs a global default that
+/// cannot be replaced, and its `init` panics when one is already set.
 ///
 /// # Errors
 ///

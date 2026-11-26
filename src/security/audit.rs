@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::config::AuditConfig;
+use crate::kernel::convert::elapsed_ms;
 
 /// Host value for an audited operation that has no target host at all.
 ///
@@ -207,7 +208,7 @@ pub enum CommandResult {
     /// **`duration_ms` means two different things on these lines, and the
     /// field cannot tell you which.** On a tool's line it is how long the
     /// operation took, timed by the handler
-    /// (`mcp::tool_handlers::utils::elapsed_ms`). On a reaped line it is the
+    /// (`kernel::convert::elapsed_ms`). On a reaped line it is the
     /// **lifetime of the session or tunnel that was destroyed** — nobody
     /// timed the teardown, and the lifetime is the number that makes the
     /// field worth carrying at all. `tool_name` is what disambiguates: a
@@ -1247,10 +1248,6 @@ impl ReapReason {
 /// until the final review found the cost — the tunnel caller, which could not
 /// see the enum from its own module, passed the bare literal `"shutdown"`,
 /// putting one wire value in two places. A type cannot be spelled wrong.
-///
-/// The `u64::try_from(..).unwrap_or(u64::MAX)` is the same saturation
-/// `mcp::tool_handlers::utils::elapsed_ms` applies, open-coded rather than
-/// imported: `src/security/` must not depend on `src/mcp/`.
 pub(crate) fn reaped_event(
     reason: ReapReason,
     id_key: &'static str,
@@ -1268,7 +1265,7 @@ pub(crate) fn reaped_event(
         &audited_host(host),
         &command,
         CommandResult::StateChanged {
-            duration_ms: u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX),
+            duration_ms: elapsed_ms(lifetime),
         },
     )
 }

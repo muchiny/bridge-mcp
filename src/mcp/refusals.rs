@@ -6,8 +6,12 @@
 //! built here carry what a client reads besides the message, or a code
 //! JSON-RPC does not define, so that each is decided in one place.
 //!
-//! `-32600`, the `-32601` of an unknown method, `-32021` and `-32022` are
-//! the SDK's own. Nothing answers `-32700`: a line that is not JSON is
+//! The SDK writes `-32021`, `-32022`, and the `-32600` of a line that is
+//! JSON and no message of the protocol. The `-32601` of an unknown method
+//! is built in `server::sdk` (`on_custom_request`), the `-32600` of a
+//! subscription over a bound in `server::sdk` and `transport::http`, and
+//! the `-32600` of the `403` that refuses an `Origin` or a `Host` in
+//! `transport::http`. Nothing answers `-32700`: a line that is not JSON is
 //! ignored, and an HTTP body that is not JSON is a `415`.
 
 use rmcp::ErrorData;

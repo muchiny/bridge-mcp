@@ -93,6 +93,21 @@ mod tests {
         assert_eq!(f64_to_u64(u64_to_f64(1 << 53)), 1 << 53);
         assert_eq!(f64_to_u64(u64_to_f64(u64::MAX)), u64::MAX);
     }
+
+    /// Beyond 2^53 an integer is rounded to the nearest float, and halfway
+    /// between two to the one whose last bit is even.
+    #[test]
+    fn an_integer_beyond_two_to_the_fifty_third_is_rounded_to_the_nearest_float() {
+        let rounded = |n: u64| f64_to_u64(u64_to_f64(n));
+        // Floats are two apart here: an odd integer is halfway.
+        assert_eq!(rounded((1 << 53) + 1), 1 << 53);
+        assert_eq!(rounded((1 << 53) + 2), (1 << 53) + 2);
+        assert_eq!(rounded((1 << 53) + 3), (1 << 53) + 4);
+        // And 2048 apart under 2^64, the float above every `u64`.
+        assert_eq!(rounded(u64::MAX - 2047), u64::MAX - 2047);
+        assert_eq!(rounded(u64::MAX - 1024), u64::MAX - 2047);
+        assert_eq!(rounded(u64::MAX - 1023), u64::MAX, "halfway, to 2^64");
+    }
 }
 
 /// Proofs, for every input: none of these functions panics, and each does
@@ -138,6 +153,10 @@ mod proofs {
             let back = u64_to_f64(n);
             assert!(back <= x && x - back < 1.0);
         }
+        if x >= 9_007_199_254_740_992.0 && x < 18_446_744_073_709_551_616.0 {
+            // From 2^53 a float is a whole number, and it is kept as it is.
+            assert!(u64_to_f64(n) == x);
+        }
     }
 
     #[kani::proof]
@@ -147,6 +166,24 @@ mod proofs {
         assert!(x >= 0.0 && x <= 18_446_744_073_709_551_616.0);
         if n <= (1 << 53) {
             assert!(f64_to_u64(x) == n);
+        }
+    }
+
+    /// Beyond 2^53 the floats are apart by the weight of the last of the 53
+    /// bits a float keeps, counted from the highest bit of `n`: the nearest
+    /// is within half of that.
+    #[kani::proof]
+    fn an_integer_beyond_two_to_the_fifty_third_becomes_the_nearest_float() {
+        let n: u64 = kani::any();
+        kani::assume(n > (1 << 53));
+        let x = u64_to_f64(n);
+        let highest_bit = 63 - n.leading_zeros();
+        let half_a_step = 1_u64 << (highest_bit - 53);
+        if x < 18_446_744_073_709_551_616.0 {
+            assert!(f64_to_u64(x).abs_diff(n) <= half_a_step);
+        } else {
+            // 2^64, the one float above every `u64`.
+            assert!(u64::MAX - n < half_a_step);
         }
     }
 }

@@ -232,7 +232,6 @@ async fn test_real_sftp_upload_large_file() {
     ensure_remote_test_dir(&client, remote_dir).await;
 
     // Create 1MB test file
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let content: Vec<u8> = (0..=u8::MAX).cycle().take(1024 * 1024).collect();
     let temp_file = create_temp_file(&content);
     let remote_path = format!("{remote_dir}/large_file.bin");
@@ -295,7 +294,6 @@ async fn test_real_sftp_upload_with_progress() {
     ensure_remote_test_dir(&client, remote_dir).await;
 
     // Create test file large enough to trigger multiple progress callbacks
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let content: Vec<u8> = (0..=u8::MAX).cycle().take(256 * 1024).collect(); // 256KB
     let temp_file = create_temp_file(&content);
     let remote_path = format!("{remote_dir}/progress_test.bin");

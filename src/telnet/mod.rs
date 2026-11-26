@@ -571,19 +571,18 @@ mod tests {
         assert_eq!(replies, [] as [u8; 0]);
     }
 
-    /// The walk, held to what it has always answered: every chunk of at most
-    /// five bytes over the bytes it tells apart (a data byte, `IAC`, the
-    /// four negotiation commands, `SB`, `SE`, and `NOP` for the two-byte
+    /// The walk, held to one answer for each short chunk: every chunk of at
+    /// most five bytes over the bytes it tells apart (a data byte, `IAC`,
+    /// the four negotiation commands, `SB`, `SE`, and `NOP` for the two-byte
     /// commands), each walked alone, and one digest of every chunk with the
-    /// data and the replies it gave. The digest was computed on the walk as
-    /// it was written with indices, before it was rewritten without: a
-    /// rewrite that answers one of these 66 430 chunks otherwise changes it.
+    /// data and the replies it gave. A change of the walk that answers one
+    /// of these 66 430 chunks otherwise changes the digest.
     ///
-    /// Among them, and kept: a subnegotiation that is not closed by `IAC SE`
-    /// is skipped up to the last byte of the chunk, which is then read as
-    /// data (or dropped, when it is `IAC`).
+    /// Among them: a subnegotiation that is not closed by `IAC SE` is
+    /// skipped up to the last byte of the chunk, which is then read as data
+    /// (or dropped, when it is `IAC`).
     #[test]
-    fn process_iac_answers_every_short_chunk_as_it_always_has() {
+    fn process_iac_gives_every_short_chunk_its_pinned_answer() {
         const NOP: u8 = 0xF1;
         const ALPHABET: [u8; 9] = [b'A', IAC, WILL, DO, DONT, WONT, SB, SE, NOP];
         const LONGEST: usize = 5;

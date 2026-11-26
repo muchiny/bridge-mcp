@@ -37,17 +37,18 @@ fn shell_escape(s: &str) -> String {
 
 /// Escape a value for safe inclusion inside an LDAP filter (RFC 4515 §3).
 ///
-/// Encodes the four filter metacharacters `( ) * \` plus NUL.
+/// Encodes the four filter metacharacters `( ) * \` plus NUL. Every other
+/// character is itself, outside ASCII too: a filter is UTF-8.
 fn ldap_filter_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        match b {
-            b'(' => out.push_str(r"\28"),
-            b')' => out.push_str(r"\29"),
-            b'*' => out.push_str(r"\2a"),
-            b'\\' => out.push_str(r"\5c"),
-            0 => out.push_str(r"\00"),
-            _ => out.push(char::from(b)),
+    for c in value.chars() {
+        match c {
+            '(' => out.push_str(r"\28"),
+            ')' => out.push_str(r"\29"),
+            '*' => out.push_str(r"\2a"),
+            '\\' => out.push_str(r"\5c"),
+            '\0' => out.push_str(r"\00"),
+            _ => out.push(c),
         }
     }
     out
@@ -451,6 +452,17 @@ mod tests {
         );
         assert!(!cmd.contains("(cn=admins)(member="));
         assert!(cmd.contains(r"\29"));
+    }
+
+    /// A value is escaped character by character: a character outside ASCII
+    /// is written as itself.
+    #[test]
+    fn a_filter_value_keeps_its_characters_outside_ascii() {
+        assert_eq!(ldap_filter_escape("José"), "José");
+        assert_eq!(ldap_filter_escape("名前😀"), "名前😀");
+        assert_eq!(ldap_filter_escape("é(*)\\\0ü"), r"é\28\2a\29\5c\00ü");
+        let command = LdapCommandBuilder::build_user_info_command("dc=example", "José", None);
+        assert!(command.contains("(uid=José)"), "{command}");
     }
 
     #[test]

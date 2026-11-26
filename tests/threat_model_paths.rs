@@ -15,7 +15,8 @@
 //! A code span of the document is a pointer when it names a file of this
 //! repository: `` `src/mcp/request_state.rs` `` must exist. Followed by
 //! `::name`, the file must also contain `name` as a whole word, and in the
-//! `Tests` column it must contain `fn name(`: a test, not a mention.
+//! `Tests` column `name` must be a test of the file: a `fn name(` under
+//! `#[test]` or `#[tokio::test…]` that no attribute ignores, not a mention.
 
 #![expect(
     clippy::arithmetic_side_effects,
@@ -28,28 +29,33 @@ use std::path::Path;
 const MODEL: &str = "docs/threat-model.md";
 
 /// The directories a pointer may start with.
-const ROOTS: [&str; 9] = [
+const ROOTS: [&str; 11] = [
     "src/",
     "tests/",
     "fuzz/",
     "scripts/",
     "docs/",
     "crates/",
+    "plugin/",
+    "config/",
     "supply-chain/",
     ".github/",
     ".cargo/",
 ];
 
 /// The files at the top of the repository a pointer may name.
-const TOP_FILES: [&str; 12] = [
+const TOP_FILES: [&str; 15] = [
     "Cargo.toml",
     "Cargo.lock",
+    "Cross.toml",
     "deny.toml",
     "clippy.toml",
     "rust-toolchain.toml",
     "Makefile",
     "Dockerfile",
+    ".dockerignore",
     "build.rs",
+    "server.json",
     "SECURITY.md",
     "README.md",
     "CHANGELOG.md",
@@ -115,6 +121,46 @@ fn holds_word(text: &str, word: &str) -> bool {
         let before = text[..at].chars().next_back();
         let after = text[at + word.len()..].chars().next();
         !before.is_some_and(part_of_a_name) && !after.is_some_and(part_of_a_name)
+    })
+}
+
+/// Whether `source` holds a test named `test`: a `fn test(` or an
+/// `async fn test(` under an attribute that begins `#[test]` or
+/// `#[tokio::test`, and under none that ignores it (`#[ignore…]`, or a
+/// `#[cfg_attr(…)]` that names `ignore`). What stands over a function is
+/// every line above it, up to a blank line or to the end of what precedes
+/// (a line that closes a block, opens one or ends a statement); a comment
+/// is passed over whatever it ends with.
+///
+/// It reads lines, not Rust: a test declared any other way (`pub fn`, a
+/// generic, `#[rstest]`) is not taken for one, and the lines of a string
+/// literal are read like the others.
+fn is_a_test(source: &str, test: &str) -> bool {
+    let declared = format!("fn {test}(");
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    lines.iter().enumerate().any(|(at, line)| {
+        if !line
+            .strip_prefix("async ")
+            .unwrap_or(line)
+            .starts_with(&declared)
+        {
+            return false;
+        }
+        let over: Vec<&str> = lines
+            .iter()
+            .take(at)
+            .rev()
+            .take_while(|above| {
+                above.starts_with("//") || !(above.is_empty() || above.ends_with(['}', '{', ';']))
+            })
+            .copied()
+            .collect();
+        let marked = |attribute: &str| over.iter().any(|above| above.starts_with(attribute));
+        let ignored = over.iter().any(|above| {
+            above.starts_with("#[ignore")
+                || (above.starts_with("#[cfg_attr(") && holds_word(above, "ignore"))
+        });
+        (marked("#[test]") || marked("#[tokio::test")) && !ignored
     })
 }
 
@@ -201,7 +247,7 @@ fn every_test_the_threat_model_names_is_a_test() {
             };
             let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
                 .unwrap_or_default();
-            if !source.contains(&format!("fn {test}(")) {
+            if !is_a_test(&source, test) {
                 lost.push(format!("{}: `{file}` has no test `{test}`", row.id));
             }
         }
@@ -262,8 +308,8 @@ fn a_row_of_the_threat_model_claims_what_its_cells_support() {
     assert!(faults.is_empty(), "{MODEL}:\n{}", faults.join("\n"));
 }
 
-/// Every row that is not mitigated is listed where the model sums up what
-/// is left to decide, and that list names no row that is.
+/// Every partial or open row is listed where the model sums up what is
+/// left to decide, and that list names no other row.
 #[test]
 fn what_remains_is_listed_once_and_whole() {
     let model = prose(&read(MODEL));
@@ -299,6 +345,67 @@ fn the_guard_reads_pointers_the_way_the_model_writes_them() {
             },
         ]
     );
+    assert_eq!(
+        pointers(
+            "`plugin/hooks/hooks.json`, `config/config.example.yaml`, `Cross.toml`, \
+             `server.json` and `.dockerignore`"
+        )
+        .len(),
+        5
+    );
+
+    let source = "\
+#[test]
+fn runs() {}
+
+fn helps() {}
+
+#[test]
+#[ignore = \"needs a host\"]
+fn waits() {}
+
+// fn told() {}
+#[tokio::test(flavor = \"multi_thread\")]
+#[expect(
+    clippy::too_many_lines,
+    reason = \"one story\"
+)]
+async fn serves() {}
+
+#[test]
+/// A comment may end as a statement does;
+// or as a block does: {
+fn documented() {}
+
+#[test]
+#[cfg_attr(not(feature = \"lab\"), ignore = \"needs the lab\")]
+fn waits_for_the_lab() {}
+
+#[test]
+#[cfg_attr(feature = \"lab\", expect(dead_code, reason = \"nothing here is ignored\"))]
+fn runs_in_the_lab() {}
+
+const TOLD: &str = \"
+fn quoted() {}
+\";
+";
+    assert!(is_a_test(source, "runs"));
+    assert!(is_a_test(source, "serves"));
+    assert!(
+        is_a_test(source, "documented"),
+        "a comment hides no attribute"
+    );
+    assert!(is_a_test(source, "runs_in_the_lab"));
+    assert!(!is_a_test(source, "run"), "part of a name is no name");
+    assert!(!is_a_test(source, "helps"), "a helper is no test");
+    assert!(!is_a_test(source, "waits"), "an ignored test pins nothing");
+    assert!(
+        !is_a_test(source, "waits_for_the_lab"),
+        "a test ignored on a condition pins nothing either"
+    );
+    assert!(!is_a_test(source, "told"), "a comment is no test");
+    assert!(!is_a_test(source, "quoted"), "nothing stands over it");
+
     assert!(holds_word("fn run(x)", "run"));
     assert!(!holds_word("fn rerun(x)", "run"));
     assert!(!holds_word("fn run_all(x)", "run"));

@@ -16,7 +16,8 @@
 //! stays open: nothing here ends a subscription whose client stays. What
 //! one subscription may name, and so what it costs to open, is bounded on
 //! every transport where the SDK asks what is accepted
-//! (`RESOURCES_ON_A_SUBSCRIPTION` of the binding).
+//! (`RESOURCES_ON_A_SUBSCRIPTION` and `RESOURCE_BYTES_ON_A_SUBSCRIPTION` of
+//! the binding).
 //!
 //! This module only counts, and names no HTTP and no SDK type.
 //! [`super::http`] takes a [`Place`] before the SDK reads a listen, and

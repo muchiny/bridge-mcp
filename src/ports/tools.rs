@@ -959,7 +959,7 @@ mod tests {
 
     /// The revision makes a progress token a string or a number, and the
     /// model the notification is built in holds a string or an integer. What
-    /// is neither gets no reporter, where it used to be echoed as it came.
+    /// is neither gets no reporter.
     #[test]
     fn test_progress_reporter_returns_none_for_what_is_not_a_token() {
         for token in [

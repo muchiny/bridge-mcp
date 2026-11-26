@@ -182,9 +182,10 @@ refused over HTTP. What a client sees change is listed under Changed.
     none to find.
   - The refusal of an `initialize` POST names the `id` of the request when
     it is one of the revision: a string, or a whole number that fits a
-    signed 64-bit integer (`7.0` is read as `7`). It has no `id` member
-    otherwise. 8.0.0 wrote `"id": null` for a POST without an id and echoed
-    any other value (`1.5`, `true`).
+    signed 64-bit integer. One written with a fraction or an exponent is
+    read only below 2^53 (`7.0` is read as `7`, `1e18` is no id). It has no
+    `id` member otherwise. 8.0.0 wrote `"id": null` for a POST without an id
+    and echoed any other value (`1.5`, `true`).
 
   Unchanged: the `Origin` and `Host` policy, OAuth, the body limit, the
   30 s timeout, `/health` and the discovery routes, `405` on `GET` and
@@ -230,10 +231,13 @@ refused over HTTP. What a client sees change is listed under Changed.
     cancellation waits like any other line: it is behind the request that
     waits, and is read when one of the requests in flight is over.
   - A connection holds at most 16 subscriptions open. One more is answered
-    `-32600`, before anything is acknowledged. 8.0.0 set no limit. Over
-    HTTP, where a subscription is a request of its own and 8.0.0 set no
-    limit either, the server holds at most 128 open
-    at once, and 16 for one caller (the subject of an OAuth token; without
+    `-32600`, before anything is acknowledged. A subscription stops counting
+    when its request is cancelled: a client at the bound that ends one and
+    opens another in the same write is served, and a cancelled one that has
+    not returned yet is a request in flight, under the bound above. 8.0.0
+    set no limit. Over HTTP, where a subscription is a request of its own
+    and 8.0.0 set no limit either, the server holds at most 128 open at
+    once, and 16 for one caller (the subject of an OAuth token; without
     OAuth callers cannot be told apart, and the 128 are for whoever takes
     them). One more is answered `-32600` as JSON, status `200`, with no
     event stream and nothing acknowledged: "this caller already holds 16
@@ -242,15 +246,19 @@ refused over HTTP. What a client sees change is listed under Changed.
     when its stream ends. Both figures are constants. It is a bound on how
     many are open, not on how long: nothing but its client leaving or the
     server stopping ends a subscription.
-  - A `subscriptions/listen` names at most 1024 resources, on every
-    transport. One that names more is acknowledged for its topics and
-    watches none of its resources: the acknowledgement lists none, and the
-    log says how many were asked. 8.0.0 set no limit, and the SDK narrows
-    such a list by looking each URI up in another list of the same length
-    before it acknowledges anything: a listen of the megabyte a request body
-    may hold kept a worker thread for seconds, which neither its
-    cancellation nor the 30 s timeout could interrupt. A client that watches
-    more than 1024 resources opens a second subscription.
+  - A `subscriptions/listen` names at most 1024 resources, in at most
+    256 KiB of URIs, on every transport. One that names more is refused,
+    `-32602`, with the figures in the message, and none of its resources is
+    watched. The SDK acknowledges a listen before the server is given it,
+    so the acknowledgement comes first, for the topics and no resource, and
+    the refusal ends the subscription. 8.0.0 set no limit, and the SDK
+    narrows such a list by comparing each URI with those of another list of
+    the same length before it acknowledges anything, on a worker thread
+    that neither a cancellation nor the 30 s timeout interrupts. Timed on
+    one core: 8 s for the 58 000 short URIs that the 1 MiB of a request
+    body holds by default, a quarter of a second for 1024 URIs that fill
+    the 16 MiB of a line on stdio, and 4 ms for the most the two bounds
+    admit. A client that watches more opens a second subscription.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
     as an answer under that id would read as the answer of the first. The
@@ -295,9 +303,10 @@ refused over HTTP. What a client sees change is listed under Changed.
   `i32::cast_unsigned`. Three have no other spelling and stay `as`, each
   under an `#[expect]` that says why: an integer to a float and a float to
   an integer, in `kernel::convert` with their proof, and a fieldless enum
-  to its discriminant (`LogLevel::severity`). Nothing a caller sees changes, except that the elapsed time of
-  `ssh_exec_multi` and `ssh_metrics_multi` now stops at `u64::MAX`
-  milliseconds where it wrapped, after 584 million years.
+  to its discriminant (`LogLevel::severity`). Nothing a caller sees
+  changes, except that the elapsed time of `ssh_exec_multi` and
+  `ssh_metrics_multi` now stops at `u64::MAX` milliseconds where it
+  wrapped, after 584 million years.
 - **No index and no bare arithmetic is left in production code, and the
   build refuses new ones.** `clippy::indexing_slicing` and
   `clippy::arithmetic_side_effects` are on for the crate, and are errors in
@@ -312,16 +321,19 @@ refused over HTTP. What a client sees change is listed under Changed.
   MAX_WAIT` under an `#[expect]` that names the five-minute constant, the
   only exceptions. The lints do not see a range taken into a `str`. Nothing
   a caller sees changes, except `ParsedTable::select_columns` (under Fixed)
-  and the counters of `metrics`, which stay at `u64::MAX` where they
-  wrapped, after 1.8e19 characters of output.
+  and `metrics`: its totals of characters and tokens and its counters by
+  tool stay at `u64::MAX` where they wrapped, after 1.8e19 characters of
+  output, and the percentages and token estimates of its summary are
+  computed on 128 bits: the share saved was wrong from 1.8e17 characters on,
+  and the token estimates from 1.8e18.
 - **A progress token that is neither a string nor a 64-bit integer gets no
   progress.** The revision makes `_meta.progressToken` a string or a number
   and the SDK's model holds a string or a signed 64-bit integer, which is
   also how the SDK reads the `_meta` of a request. A call carrying another
   value (`1.5`, `true`, an object, an integer from 2^63 up) is served as
   before and is sent no `notifications/progress`, where the value used to be
-  echoed as it came. A whole number written as a float (`7.0`) is echoed as
-  the integer (`7`).
+  echoed as it came. A whole number below 2^53 written as a float (`7.0`)
+  is echoed as the integer (`7`).
 - **Breaking (lib API):** `mcp::tool_handlers::utils::elapsed_ms` is removed.
   `kernel::convert::elapsed_ms` takes the elapsed `Duration` and replaces it
   and the six private copies of it.
@@ -404,7 +416,8 @@ refused over HTTP. What a client sees change is listed under Changed.
     major release of `rmcp` is a major release of this crate.
   - What nothing called any more: `protocol::InitializeParams` (and its
     re-export at the crate root), `ClientCapabilities` and
-    `RootsCapability`, the params of the `initialize` this server refuses.
+    `RootsCapability`, the params of the `initialize` this server refuses,
+    and `protocol::InitializeResult`, its result.
 - **The fuzz targets `fuzz_jsonrpc_parse` and `fuzz_completions_params`
   write to a connection served like stdio**, where they called the removed
   parser and dispatcher. The first now checks that no line makes the
@@ -449,6 +462,12 @@ refused over HTTP. What a client sees change is listed under Changed.
   in `row_from`. No table the server parses holds such a row: its three
   parsers pad every row to the width of the header, so only a caller of the
   library that builds a `ParsedTable` by hand could meet it.
+- **`ssh_ldap_user_info` and `ssh_ldap_group_members` searched for another
+  name when the name held a character outside ASCII.** The value of the
+  filter was escaped byte by byte, and each byte of a UTF-8 character was
+  written as a character of its own: `José` was searched as `JosÃ©` and
+  found nobody. A name is now escaped character by character: `( ) * \`
+  and NUL are rewritten, and every other character is itself.
 - **CORS answered for the last entry of `http.allowed_origins` only.** Each
   entry replaced the one before it, so `Access-Control-Allow-Origin` always
   named the last origin of the list (`https://[::1]` with the default list),

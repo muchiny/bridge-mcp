@@ -5841,12 +5841,12 @@ mod tests {
         }
     }
 
-    /// The daemon path now reads the remote exit code from
+    /// The daemon path reads the remote exit code from
     /// `_meta[REMOTE_EXIT_CODE_META_KEY]`, so a bridge-side refusal (no code,
     /// `isError`) is 1 and a remote failure that the tool also calls an error
     /// is 6 — the same two numbers the direct path gives. Results are built
-    /// by the real producer, `tool_result_value`, not hand-written JSON, so a
-    /// rename of the key breaks the test.
+    /// by `tool_result_value`, which writes the key, not hand-written JSON,
+    /// so a rename of the key breaks the test.
     #[test]
     fn the_daemon_path_distinguishes_a_remote_failure_from_a_bridge_refusal() {
         let remote =
@@ -5878,11 +5878,12 @@ mod tests {
 
     /// The acceptance criterion: `ssh_exec host=X command=false` must leave a
     /// non-zero `$?` under the daemon. `ssh_exec` reports the code WITHOUT
-    /// `isError` (the caller wrote the command), so before the `_meta` key the
-    /// daemon path read nothing and exited 0 while the direct path exited 6.
+    /// `isError` (the caller wrote the command), so the `_meta` key is all the
+    /// daemon path has to tell it from a success: without it the path would
+    /// exit 0 where the direct path exits 6.
     ///
-    /// Observed at `print_daemon_response` on a response the real server
-    /// serializer produced; no daemon process is spawned.
+    /// Observed at `print_daemon_response` on what `daemon_response_for`
+    /// builds; no daemon process is spawned.
     #[test]
     fn the_daemon_path_reports_a_free_form_tool_s_remote_failure() {
         let direct =
@@ -5912,8 +5913,11 @@ mod tests {
         assert_eq!(print_daemon_response(&bad, false).unwrap(), 0);
     }
 
-    /// What a daemon would hand back for `result`: the real server
-    /// serializer, wrapped as a JSON-RPC response and round-tripped as text.
+    /// What a daemon would hand back for `result`, as far as its exit code
+    /// goes: `tool_result_value`, which writes the `_meta` key, wrapped as a
+    /// JSON-RPC response and round-tripped as text. It is not all a server
+    /// writes (no `resultType`, no server identity); that the SDK's model
+    /// keeps the key is pinned in `mcp::server::answer`.
     fn daemon_response_for(result: &crate::mcp::protocol::ToolCallResult) -> serde_json::Value {
         let response = serde_json::json!({
             "jsonrpc": "2.0",

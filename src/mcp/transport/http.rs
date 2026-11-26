@@ -94,17 +94,33 @@ fn default_allowed_origins() -> Vec<String> {
     ]
 }
 
-/// Returns true if `origin` matches one of `allowed` either exactly or with
-/// an explicit `:<port>` suffix. Path components or other suffixes are
-/// rejected so that lookalike hosts (`http://localhost.evil.com`) do not
-/// slip through.
+/// Returns true if `origin` is one of `allowed`, or one of them that names
+/// no port followed by `:<port>`. An entry that names a port admits that
+/// port alone. Path components or other suffixes are rejected so that
+/// lookalike hosts (`http://localhost.evil.com`) do not slip through.
 fn is_allowed_origin(origin: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|a| {
-        origin == a
-            || origin.strip_prefix(a.as_str()).is_some_and(|rest| {
-                rest.starts_with(':') && rest[1..].bytes().all(|b| b.is_ascii_digit())
-            })
+    allowed.iter().any(|entry| {
+        origin == entry
+            || (!names_a_port(entry)
+                && origin
+                    .strip_prefix(entry.as_str())
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .is_some_and(is_a_port))
     })
+}
+
+/// Whether `text` is a port as an origin or a `Host` writes one: digits,
+/// one at least.
+fn is_a_port(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `origin` ends with a port. The colons of its scheme and of an
+/// IPv6 host are followed by something else than digits to the end.
+fn names_a_port(origin: &str) -> bool {
+    origin
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| is_a_port(port))
 }
 
 /// Splits an authority into its host and its port, if it names one:
@@ -133,7 +149,7 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
         return Some((host, None));
     }
     let port = rest.strip_prefix(':')?;
-    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some((host, Some(port)))
+    is_a_port(port).then_some((host, Some(port)))
 }
 
 /// Returns true if `host` — the authority a request was addressed to — is the
@@ -783,7 +799,10 @@ async fn refuse_initialize(
         // Over the limit, or the client stopped sending.
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    if let Ok(probe) = serde_json::from_slice::<MethodProbe<'_>>(&bytes)
+    // An object, by its first byte: a derived reader also takes an array,
+    // position by position, and `["initialize"]` is no message.
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && let Ok(probe) = serde_json::from_slice::<MethodProbe<'_>>(&bytes)
         && probe.method.as_deref() == Some("initialize")
     {
         let refusal = McpServer::handle_initialize(probe.params.as_ref());
@@ -1054,6 +1073,54 @@ mod tests {
         let allowed = vec!["http://localhost".to_string()];
         assert!(is_allowed_origin("http://localhost:3000", &allowed));
         assert!(is_allowed_origin("http://localhost:8080", &allowed));
+    }
+
+    /// What the CHANGELOG tells an operator: an entry that names a port
+    /// admits that port and no other.
+    #[test]
+    fn an_origin_entry_that_names_a_port_admits_that_port_alone() {
+        let allowed = vec!["http://localhost:5173".to_string()];
+        assert!(is_allowed_origin("http://localhost:5173", &allowed));
+        for refused in [
+            "http://localhost:5174",
+            "http://localhost:51730",
+            "http://localhost",
+            "http://localhost:5173:80",
+            "http://localhost:5173:",
+        ] {
+            assert!(!is_allowed_origin(refused, &allowed), "{refused}");
+        }
+
+        // The colons of an IPv6 host are not taken for its port, and its
+        // port is.
+        let allowed = vec!["http://[::1]:3000".to_string()];
+        assert!(is_allowed_origin("http://[::1]:3000", &allowed));
+        for refused in [
+            "http://[::1]:3001",
+            "http://[::1]:30000",
+            "http://[::1]",
+            "http://[::1]:3000:1",
+        ] {
+            assert!(!is_allowed_origin(refused, &allowed), "{refused}");
+        }
+    }
+
+    /// A port is one digit at least, and an entry of the list is told from
+    /// a port by its end alone: the colons of an IPv6 host are not one.
+    #[test]
+    fn a_port_is_made_of_digits_and_of_one_at_least() {
+        let allowed = vec!["http://localhost".to_string(), "http://[::1]".to_string()];
+        for admitted in ["http://localhost:80", "http://[::1]", "http://[::1]:3000"] {
+            assert!(is_allowed_origin(admitted, &allowed), "{admitted}");
+        }
+        for refused in [
+            "http://localhost:",
+            "http://localhost:80:80",
+            "http://localhost:8o",
+            "http://[::1]:",
+        ] {
+            assert!(!is_allowed_origin(refused, &allowed), "{refused}");
+        }
     }
 
     #[test]
@@ -1545,6 +1612,25 @@ mod tests {
                 None,
                 "{origin} is not allowlisted"
             );
+        }
+
+        // An entry that names a port answers for that port alone.
+        let pinned = build_test_router_allowing(&["http://localhost:5173"]);
+        let response = pinned
+            .clone()
+            .oneshot(preflight("http://localhost:5173"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(&allow_origin)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost:5173"),
+        );
+        for origin in ["http://localhost:5174", "http://localhost:5173:80"] {
+            let response = pinned.clone().oneshot(preflight(origin)).await.unwrap();
+            assert_eq!(response.headers().get(&allow_origin), None, "{origin}");
         }
 
         // Every entry of the default list, not the last one only.
@@ -2828,6 +2914,66 @@ mod tests {
         assert_eq!(server.live_subscription_count(), 0);
         let _again = opened(listen(52).await).await;
         refused(listen(53).await).await;
+    }
+
+    /// A listen that names more than a subscription holds, in resources or
+    /// in bytes of URIs, is refused over HTTP as on a byte stream: the SDK
+    /// has opened the stream and acknowledged the topics by then, so the
+    /// refusal is the next event, the stream ends with it, and the place is
+    /// given back.
+    #[tokio::test]
+    async fn a_listen_that_names_too_many_resources_is_refused_on_its_stream() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt;
+
+        use crate::mcp::server::{RESOURCE_BYTES_ON_A_SUBSCRIPTION, RESOURCES_ON_A_SUBSCRIPTION};
+
+        let too_many: Vec<String> = (0..=RESOURCES_ON_A_SUBSCRIPTION)
+            .map(|n| format!("history://{n}"))
+            .collect();
+        // 256 URIs of 1024 bytes fill the bound; the last is one byte longer.
+        let too_long: Vec<String> = (0..256_usize)
+            .map(|n| {
+                format!(
+                    "history://{n:0>width$}",
+                    width = if n == 0 { 1015 } else { 1014 }
+                )
+            })
+            .collect();
+        assert_eq!(
+            too_long.iter().map(String::len).sum::<usize>(),
+            RESOURCE_BYTES_ON_A_SUBSCRIPTION + 1
+        );
+
+        let listens = ListenBound::new(1, 1);
+        let (server, router) = router_under(&listens, false);
+        for uris in [too_many, too_long] {
+            let bytes: usize = uris.iter().map(String::len).sum();
+            let named = format!("names {} in {bytes}", uris.len());
+            let body = request_body(
+                LISTEN_METHOD,
+                serde_json::json!({ "notifications": {
+                    "toolsListChanged": true,
+                    "resourceSubscriptions": uris,
+                } }),
+            );
+
+            let mut stream =
+                opened(router.clone().oneshot(modern_post(&body)).await.unwrap()).await;
+            let mut rest = String::new();
+            while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("the stream of a refused listen ends")
+            {
+                rest.push_str(&String::from_utf8_lossy(&frame.expect("body error")));
+            }
+            assert!(rest.contains("-32602"), "{rest}");
+            assert!(rest.contains(&named), "{named}: {rest}");
+            drop(stream);
+
+            eventually("a refused listen holds no place", || listens.held() == 0).await;
+            assert_eq!(server.live_subscription_count(), 0);
+        }
     }
 
     /// A request that takes a place and is no subscription after all gives
@@ -4335,6 +4481,130 @@ mod tests {
         assert_eq!(first["host"], crate::security::NO_HOST);
 
         hold.await.expect("the blocking hold must not panic");
+    }
+
+    /// Only a JSON object whose `method` is `initialize` is refused here.
+    /// An array is no message, whatever it holds in the place a derived
+    /// reader would take for the method, and an object that gives `method`
+    /// twice is not well formed: both are the SDK's to judge, which answers
+    /// what is not one JSON-RPC message `415`.
+    #[tokio::test]
+    async fn a_body_that_is_not_one_object_is_not_taken_for_an_initialize() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for body in [
+            r#"["initialize"]"#,
+            r#"["initialize",{"protocolVersion":"2025-11-25"}]"#,
+            r#" ["initialize",{}]"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"initialize"}"#,
+        ] {
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("mcp-protocol-version", "2026-07-28")
+                        .body(Body::from(body))
+                        .expect("a request"),
+                )
+                .await
+                .expect("an answer");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{body}"
+            );
+        }
+    }
+
+    /// The whitespace JSON allows before a value does not hide an
+    /// `initialize` from its refusal: the body is an object all the same,
+    /// and the SDK would answer it `200`.
+    #[tokio::test]
+    async fn an_initialize_behind_whitespace_is_refused_like_any_other() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for before in [" ", "\n", "\t", "\r\n", " \n\t "] {
+            let body = format!(
+                r#"{before}{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25"}}}}"#
+            );
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::from(body))
+                        .expect("a request"),
+                )
+                .await
+                .expect("an answer");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{before:?}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let json: Value = serde_json::from_slice(&body).expect("a JSON body");
+            assert_eq!(json["error"]["code"], serde_json::json!(-32601), "{json}");
+            assert_eq!(json["id"], serde_json::json!(1), "{json}");
+        }
+    }
+
+    /// The refusal of an `initialize` names the id of the request as the
+    /// SDK reads one: a string, an integer, or a number written with a
+    /// fraction or an exponent when it is whole and below 2^53.
+    #[tokio::test]
+    async fn the_refusal_of_an_initialize_names_the_id_the_sdk_reads() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for (id, named) in [
+            ("7", Some(serde_json::json!(7))),
+            ("7.0", Some(serde_json::json!(7))),
+            (r#""first""#, Some(serde_json::json!("first"))),
+            ("9223372036854775807", Some(serde_json::json!(i64::MAX))),
+            // 2^53 - 1 and 2^53, each written as the float it is exactly.
+            (
+                "9.007199254740991e15",
+                Some(serde_json::json!(9_007_199_254_740_991_i64)),
+            ),
+            ("9.007199254740992e15", None),
+            ("1e18", None),
+            ("9223372036854775808", None),
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2025-11-25"}}}}"#
+            );
+            let response = build_test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::from(body))
+                        .expect("a request"),
+                )
+                .await
+                .expect("an answer");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "id {id}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let json: Value = serde_json::from_slice(&body).expect("a JSON body");
+            assert_eq!(json.get("id"), named.as_ref(), "id {id}: {json}");
+            assert_eq!(json["error"]["code"], serde_json::json!(-32601), "{json}");
+        }
     }
 
     /// An `initialize` whose id is none the protocol has (a request id is a

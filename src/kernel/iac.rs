@@ -48,8 +48,8 @@ pub enum Sequence {
 ///
 /// `None` at the end of the chunk, and where the chunk ends inside a
 /// command: an `IAC` alone, or a negotiation without its option. What is
-/// left there is dropped, as the bytes of a command cut by the end of a
-/// read always were.
+/// left there is dropped: a command cut by the end of a read is not taken
+/// up again at the next one.
 ///
 /// A subnegotiation that `IAC SE` does not close within the chunk is
 /// skipped up to its last byte, which is left to be read as what it is.
@@ -182,8 +182,8 @@ mod tests {
         );
     }
 
-    /// As the walk always did: without its `IAC SE`, a subnegotiation runs to
-    /// the last byte of the chunk, and that byte is read as what it is.
+    /// Without its `IAC SE`, a subnegotiation runs to the last byte of the
+    /// chunk, and that byte is read as what it is.
     #[test]
     fn a_subnegotiation_that_is_not_closed_leaves_the_last_byte_of_the_chunk() {
         assert_eq!(

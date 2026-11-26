@@ -508,7 +508,7 @@ KANI_MEMORY_KB ?= 8388608
 kani:
 	@$(call need,kani,cargo install --locked kani-verifier && cargo kani setup)
 	@set -e; ulimit -v $(KANI_MEMORY_KB); \
-	for file in $$(ls src/kernel/*.rs | grep -v '/mod\.rs$$'); do \
+	for file in $$(find src/kernel -name '*.rs' ! -name mod.rs | sort); do \
 		grep -q '^ *#\[kani::proof\]$$' "$$file" \
 			|| { echo "$$file: no #[kani::proof] harness, nothing would be proved"; exit 1; }; \
 		echo "kani $$file"; \

@@ -1506,7 +1506,7 @@ node-1   250m";
     }
 
     /// A row shorter than the header (broken `rows` invariant) must not panic:
-    /// the missing cell reads empty, as in `row_from`. `row[i]` panicked here.
+    /// the missing cell reads empty, as in `row_from`.
     #[test]
     fn select_columns_tolerates_a_row_shorter_than_the_header() {
         let table = ParsedTable {

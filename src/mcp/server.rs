@@ -48,6 +48,8 @@ pub(crate) use sdk::LOG_CEILING as SDK_LOG_CEILING;
 #[cfg(feature = "http")]
 pub(crate) use sdk::SUBSCRIPTIONS_PER_CONNECTION;
 pub use sdk::{BridgeHandler, CallerOf};
+#[cfg(all(test, feature = "http"))]
+pub(crate) use sdk::{RESOURCE_BYTES_ON_A_SUBSCRIPTION, RESOURCES_ON_A_SUBSCRIPTION};
 
 use super::history::CommandHistory;
 use super::prompt_registry::{PromptRegistry, create_default_prompt_registry};

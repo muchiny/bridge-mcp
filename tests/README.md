@@ -27,7 +27,7 @@ cargo test --lib <name>            # one unit test, without building the integra
 `make test` is what `make ci` runs. On a machine with little memory prefer the
 two narrow forms: each file of this directory is its own test binary.
 
-Three files need a feature: `http_audit_trail.rs`, `http_middleware.rs` and
+Four files need a feature: `http_audit_trail.rs`, `http_middleware.rs` and
 `oauth_keys_loaded.rs` need `http`; `reduction_yaml.rs` needs `jq`. `make test`
 builds with `--all-features`; alone, add `--features http` or `--features jq`.
 
@@ -42,7 +42,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 | `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
 | `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |
 | `vendor_verify.rs` | `scripts/vendor_verify.py` tells a vendored tree that is the one `Cargo.lock` names from one that is not. Needs `python3` 3.11 or later |
-| `threat_model_paths.rs` | `docs/threat-model.md` points at code that exists: every file, item and test it names; a row called mitigated names a control and a test; every other row is listed under What remains |
+| `threat_model_paths.rs` | `docs/threat-model.md` points at code that exists: every file, item and test it names; a row called mitigated names a control and a test; every partial or open row is listed under What remains |
 
 ### Configuration
 
@@ -74,7 +74,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 | `mcp_conformance.rs` | Shapes the revision requires of results and errors |
 | `multisession_isolation.rs` | What a request declares does not leak to another request or session |
 | `per_session_state.rs` | State that is per connection stays per connection |
-| `stdio_transport_e2e.rs` | The stdio accept loop and its shutdown |
+| `stdio_transport_e2e.rs` | The stdio accept loop and its shutdown; the log cap of the real process |
 | `daemon_integration.rs` | The daemon over its Unix socket: start, status, a request, stop |
 | `http_middleware.rs`, `http_audit_trail.rs`, `oauth_keys_loaded.rs` | The HTTP transport: middleware order, audit trail, OAuth keys loaded at boot |
 | `cli_exit_code.rs` | The exit code of the real binary |

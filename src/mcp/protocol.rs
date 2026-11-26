@@ -24,18 +24,6 @@ pub struct ClientInfo {
     pub version: String,
 }
 
-/// MCP Initialize Response
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeResult {
-    pub protocol_version: String,
-    pub capabilities: ServerCapabilities,
-    pub server_info: ServerInfo,
-    /// Free-form instructions for the connected LLM to understand the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerCapabilities {
     pub tools: Option<ToolsCapability>,
@@ -1060,8 +1048,7 @@ pub struct DiscoverMeta {
     pub server_info: ServerInfo,
 }
 
-/// Result of `server/discover` (MCP 2026-07-28) — the Modern replacement for
-/// `InitializeResult`.
+/// Result of `server/discover` (MCP 2026-07-28).
 ///
 /// Field order below matches the spec's own example.
 #[derive(Debug, Clone, Serialize)]
@@ -1144,39 +1131,6 @@ mod tests {
     use serde_json::json;
 
     // ============== MCP Types Serialization Tests ==============
-
-    #[test]
-    fn test_initialize_result_serialization() {
-        let result = InitializeResult {
-            protocol_version: PROTOCOL_VERSION.to_string(),
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: true }),
-                prompts: Some(PromptsCapability {
-                    list_changed: false,
-                }),
-                resources: None,
-                completions: None,
-                logging: None,
-                extensions: None,
-            },
-            server_info: ServerInfo {
-                name: SERVER_NAME.to_string(),
-                version: SERVER_VERSION.to_string(),
-                description: None,
-                website_url: None,
-                icons: None,
-                meta: None,
-            },
-            instructions: None,
-        };
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("protocolVersion"));
-        assert!(json.contains("serverInfo"));
-        // Optional fields should be omitted when None
-        assert!(!json.contains("description"));
-        assert!(!json.contains("websiteUrl"));
-        assert!(!json.contains("tasks"));
-    }
 
     #[test]
     fn test_tool_call_result_text() {

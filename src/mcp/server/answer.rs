@@ -129,20 +129,33 @@ pub(super) fn answer<T>(result: &impl Serialize) -> Answer<T>
 where
     T: Serialize + DeserializeOwned,
 {
-    let mut written = serde_json::to_value(result).map_err(|error| unwritable(&error))?;
+    read_as_the_model(serde_json::to_value(result).map_err(|error| unwritable(&error))?)
+}
+
+/// `written`, stamped, as the result the SDK writes for its method. It is
+/// read by value: what it holds, the output of a tool for one, is moved into
+/// the answer and not copied.
+fn read_as_the_model<T>(mut written: Value) -> Answer<T>
+where
+    T: Serialize + DeserializeOwned,
+{
     stamp(&mut written);
-    let answer = T::deserialize(&written).map_err(|error| {
+    // Kept for the comparison below, in a build that makes it.
+    let as_answered = cfg!(debug_assertions).then(|| written.clone());
+    let answer = T::deserialize(written).map_err(|error| {
         error!(%error, "a result does not fit the protocol model");
         ErrorData::internal_error(
             format!("the result does not fit the protocol model: {error}"),
             None,
         )
     })?;
-    debug_assert_eq!(
-        changed_by_the_model(&answer, &written),
-        None,
-        "the SDK's model must write a result as the application answered it"
-    );
+    if let Some(as_answered) = as_answered {
+        assert_eq!(
+            changed_by_the_model(&answer, &as_answered),
+            None,
+            "the SDK's model must write a result as the application answered it"
+        );
+    }
     Ok(answer)
 }
 
@@ -154,7 +167,7 @@ where
 /// As [`answer`].
 pub(super) fn tool_result(result: &ToolCallResult) -> Answer<CallToolResponse> {
     let written = tool_result_value(result).map_err(|error| unwritable(&error))?;
-    answer::<CallToolResult>(&written).map(CallToolResponse::from)
+    read_as_the_model::<CallToolResult>(written).map(CallToolResponse::from)
 }
 
 /// What a `tools/call` needs of its client before it can be answered, as

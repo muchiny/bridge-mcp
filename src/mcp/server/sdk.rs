@@ -40,7 +40,7 @@
 //!   [`BridgeHandler::on_custom_request`].
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelledNotification,
@@ -100,16 +100,24 @@ const LOGGED_ID_CHARS: usize = 64;
 /// one caller may hold open.
 pub(crate) const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
 
-/// Resources one `subscriptions/listen` may name.
+/// Resources one `subscriptions/listen` may name, in no more than
+/// [`RESOURCE_BYTES_ON_A_SUBSCRIPTION`] bytes of URIs.
 ///
 /// The SDK narrows what a listen asks to what is accepted, then to what the
 /// capabilities advertise, by looking every URI of one list up in the
-/// other: the square of the list, on the thread that serves the request and
-/// before any acknowledgement. Left to the megabyte of a request body, one
-/// listen takes seconds of a worker that nothing interrupts. Under this
-/// figure it takes about a millisecond. A client that watches more opens a
-/// second subscription.
+/// other: the square of the list, each comparison as long as the URIs it
+/// compares, on the thread that serves the request and before any
+/// acknowledgement, where nothing interrupts it. Timed on that loop, on one
+/// core: 8 s for the 58 000 short URIs a body of 1 MiB holds, a quarter of
+/// a second for 1024 URIs that fill a line of 16 MiB, and 4 ms for 1024
+/// URIs of 256 bytes, the most the two figures let through. A listen that
+/// names more is refused, and a client that watches more opens a second
+/// subscription.
 pub(crate) const RESOURCES_ON_A_SUBSCRIPTION: usize = 1024;
+
+/// Bytes the URIs of one `subscriptions/listen` may come to, all together:
+/// 256 KiB, a quarter of a kibibyte for each of the resources it may name.
+pub(crate) const RESOURCE_BYTES_ON_A_SUBSCRIPTION: usize = 262_144;
 
 /// Requests of one connection that may be in flight beyond the commands
 /// `limits.max_concurrent_commands` lets run and the subscriptions it may
@@ -273,7 +281,7 @@ impl BridgeHandler {
         let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
             OnAStream {
                 handler: self,
-                subscriptions: Semaphore::new(SUBSCRIPTIONS_PER_CONNECTION),
+                subscriptions: Mutex::default(),
             },
             transport,
             None,
@@ -370,22 +378,77 @@ impl BridgeHandler {
 /// `-32600`, before the SDK acknowledges it.
 struct OnAStream {
     handler: BridgeHandler,
-    /// One permit for each subscription this connection holds open.
-    subscriptions: Semaphore,
+    /// The subscriptions this connection holds open.
+    subscriptions: Mutex<OpenSubscriptions>,
 }
 
-impl OnAStream {
-    /// The place of one more subscription on this connection.
-    fn subscription_slot(&self) -> Result<SemaphorePermit<'_>, ErrorData> {
-        self.subscriptions.try_acquire().map_err(|_| {
-            ErrorData::invalid_request(
+/// The subscriptions a connection holds open, each with the token that
+/// cancels its request.
+///
+/// A subscription counts from the moment it is taken in until the SDK
+/// returns from serving it, or until its request is cancelled, whichever
+/// comes first. The SDK cancels the token as it reads the cancellation,
+/// before it reads the next line, and the cancelled handler leaves only
+/// when it is next polled: counted until then, the subscription a client
+/// has just ended would have its next one refused for holding one too many.
+///
+/// So the bound is on the subscriptions whose request is not cancelled. A
+/// cancelled one that has not returned yet is a request in flight like any
+/// other, bounded with them by the window of the connection: the SDK
+/// narrows its filter and writes its acknowledgement without watching the
+/// token, and the second waits for a client that does not read.
+#[derive(Default)]
+struct OpenSubscriptions {
+    /// What the next subscription is known by here.
+    next: u64,
+    open: Vec<(u64, CancellationToken)>,
+}
+
+/// The place of one subscription among those of its connection. Dropped, it
+/// gives the place back.
+struct SubscriptionSlot<'a> {
+    among: &'a Mutex<OpenSubscriptions>,
+    known_by: u64,
+}
+
+impl Drop for SubscriptionSlot<'_> {
+    fn drop(&mut self) {
+        self.among
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .retain(|(known_by, _)| *known_by != self.known_by);
+    }
+}
+
+impl OpenSubscriptions {
+    /// The place of one more subscription among those of a connection: that
+    /// of the request `cancelled` cancels.
+    ///
+    /// # Errors
+    ///
+    /// `-32600` when the connection already holds
+    /// [`SUBSCRIPTIONS_PER_CONNECTION`] subscriptions whose request is not
+    /// cancelled.
+    fn slot<'a>(
+        among: &'a Mutex<Self>,
+        cancelled: &CancellationToken,
+    ) -> Result<SubscriptionSlot<'a>, ErrorData> {
+        let mut held = among.lock().unwrap_or_else(PoisonError::into_inner);
+        held.open.retain(|(_, request)| !request.is_cancelled());
+        if held.open.len() >= SUBSCRIPTIONS_PER_CONNECTION {
+            return Err(ErrorData::invalid_request(
                 format!(
                     "this connection already holds {SUBSCRIPTIONS_PER_CONNECTION} \
                      subscriptions: end one before opening another"
                 ),
                 None,
-            )
-        })
+            ));
+        }
+        let known_by = held.next;
+        held.next = held.next.wrapping_add(1);
+        held.open.push((known_by, cancelled.clone()));
+        Ok(SubscriptionSlot { among, known_by })
     }
 }
 
@@ -420,10 +483,10 @@ impl Service<RoleServer> for OnAStream {
                 ));
             }
         }
-        // Held for as long as the subscription is open: until the SDK
-        // returns from serving it.
+        // Held until the SDK returns from serving the subscription. Its
+        // request cancelled, it no longer counts: see `OpenSubscriptions`.
         let _subscription = if matches!(request, ClientRequest::SubscriptionsListenRequest(_)) {
-            Some(self.subscription_slot()?)
+            Some(OpenSubscriptions::slot(&self.subscriptions, &context.ct)?)
         } else {
             None
         };
@@ -893,31 +956,45 @@ async fn forward_until(
 /// What of `requested` this server serves: every topic, and the resources
 /// whose scheme has a reader.
 ///
-/// A listen that names more than [`RESOURCES_ON_A_SUBSCRIPTION`] resources
-/// watches none of them, and its acknowledgement says so by naming none.
-/// Keeping the first of them would not do: the SDK looks what is accepted
-/// up in the whole of what was asked, so its work follows the length of the
-/// request, which only giving the list up shortens.
+/// The three topics are named one by one: a topic the SDK's model comes to
+/// hold and this server does not publish is not acknowledged.
+///
+/// Of a listen that names more than a subscription holds
+/// (`more_than_a_subscription_holds`) no resource is accepted, and this
+/// function copies none: the SDK looks what is accepted up in the whole of
+/// what was asked, so its work follows the length of the request, which
+/// keeping the first of them would not shorten. [`BridgeHandler::listen`]
+/// then refuses that listen.
 fn served_filter(requested: &SubscriptionFilter, schemes: &[&str]) -> SubscriptionFilter {
-    let mut served = requested.clone();
-    let Some(uris) = served.resource_subscriptions.take() else {
-        return served;
-    };
-    if uris.len() > RESOURCES_ON_A_SUBSCRIPTION {
-        warn!(
-            asked = uris.len(),
-            held = RESOURCES_ON_A_SUBSCRIPTION,
-            "A subscriptions/listen names more resources than a subscription holds; none of them is watched"
-        );
-        return served;
-    }
-    let kept = RegistryFilter {
-        resource_subscriptions: uris,
-        ..RegistryFilter::default()
-    }
-    .restricted_to_schemes(schemes);
-    served.resource_subscriptions = Some(kept.resource_subscriptions);
+    let mut served = SubscriptionFilter::default();
+    served.tools_list_changed = requested.tools_list_changed;
+    served.prompts_list_changed = requested.prompts_list_changed;
+    served.resources_list_changed = requested.resources_list_changed;
+    served.resource_subscriptions = requested
+        .resource_subscriptions
+        .as_ref()
+        .filter(|_| more_than_a_subscription_holds(requested).is_none())
+        .map(|uris| {
+            RegistryFilter {
+                resource_subscriptions: uris.clone(),
+                ..RegistryFilter::default()
+            }
+            .restricted_to_schemes(schemes)
+            .resource_subscriptions
+        });
     served
+}
+
+/// What `requested` names when that is more than a subscription holds: its
+/// resources, and the bytes of their URIs. `None` when it fits
+/// [`RESOURCES_ON_A_SUBSCRIPTION`] and [`RESOURCE_BYTES_ON_A_SUBSCRIPTION`].
+fn more_than_a_subscription_holds(requested: &SubscriptionFilter) -> Option<(usize, usize)> {
+    let uris = requested.resource_subscriptions.as_deref()?;
+    let bytes = uris
+        .iter()
+        .fold(0_usize, |bytes, uri| bytes.saturating_add(uri.len()));
+    (uris.len() > RESOURCES_ON_A_SUBSCRIPTION || bytes > RESOURCE_BYTES_ON_A_SUBSCRIPTION)
+        .then_some((uris.len(), bytes))
 }
 
 /// The filter `SubscriptionRegistry` matches publications against.
@@ -1281,7 +1358,8 @@ impl ServerHandler for BridgeHandler {
     /// Every topic is served; a watched resource must be of a scheme this
     /// server has a reader for, and a listen names a bounded number of them
     /// (`served_filter`). The SDK then narrows the answer to what was
-    /// asked and to what the capabilities advertise, and acknowledges it.
+    /// asked and to what the capabilities advertise, and acknowledges it,
+    /// before [`Self::listen`] is given the subscription.
     fn accepted_subscription_filter(
         &self,
         requested: &SubscriptionFilter,
@@ -1294,7 +1372,30 @@ impl ServerHandler for BridgeHandler {
 
     /// Hold one `subscriptions/listen` stream open: register it, forward
     /// what the registry publishes for it, until the client ends it.
+    ///
+    /// # Errors
+    ///
+    /// `-32602` for a listen that names more than a subscription holds:
+    /// more than `RESOURCES_ON_A_SUBSCRIPTION` resources, or more than
+    /// `RESOURCE_BYTES_ON_A_SUBSCRIPTION` bytes of URIs. The SDK has
+    /// acknowledged it by then, for its topics and no resource: the refusal
+    /// ends it, and with it goes the list the SDK would otherwise keep for
+    /// as long as the stream stayed open.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        if let Some((resources, bytes)) = more_than_a_subscription_holds(context.requested()) {
+            warn!(
+                resources,
+                bytes, "Refused a subscriptions/listen that names more than a subscription holds"
+            );
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "a subscription names at most {RESOURCES_ON_A_SUBSCRIPTION} resources in at \
+                     most {RESOURCE_BYTES_ON_A_SUBSCRIPTION} bytes of URIs, and this one names \
+                     {resources} in {bytes}"
+                ),
+                None,
+            ));
+        }
         let (notification_tx, mut publications) = mpsc::channel(NOTIFICATION_BUFFER);
         self.server
             .subscriptions
@@ -1564,8 +1665,7 @@ mod tests {
         params
     }
 
-    /// The session an application handler is given for `params`, built the
-    /// way the dispatch built it before the SDK.
+    /// The session an application handler is given for `params`.
     fn direct_session(params: &Value) -> SessionContext {
         let (notification_tx, _unread) = mpsc::channel(NOTIFICATION_BUFFER);
         SessionContext::new(Principal::Stdio, notification_tx)
@@ -2428,6 +2528,49 @@ mod tests {
         with_envelope(json!({ "notifications": { "toolsListChanged": true } }))
     }
 
+    /// A `subscriptions/listen` numbered `id` that asks for the tool list
+    /// and watches `uris`.
+    fn listen_watching(id: u64, uris: &[String]) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "subscriptions/listen",
+            "params": with_envelope(json!({ "notifications": {
+                "toolsListChanged": true,
+                "resourceSubscriptions": uris,
+            } })),
+        })
+    }
+
+    /// `count` resources of a scheme the server reads, short and distinct.
+    fn short_uris(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("history://{n}")).collect()
+    }
+
+    /// The acknowledgement and the refusal of a listen that names more than
+    /// a subscription holds: the first names no resource, the second is the
+    /// `-32602` of request `id`. Returns the message of the refusal.
+    async fn acknowledged_then_refused(wire: &mut Wire, id: u64) -> String {
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["method"],
+            json!("notifications/subscriptions/acknowledged"),
+            "{acknowledged}"
+        );
+        assert_eq!(
+            acknowledged["params"]["notifications"],
+            json!({ "toolsListChanged": true }),
+            "no resource of a listen past the bound is looked at"
+        );
+        let refused = wire.next().await;
+        assert_eq!(refused["id"], json!(id), "{refused}");
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        refused["error"]["message"]
+            .as_str()
+            .expect("the message of a refusal")
+            .to_owned()
+    }
+
     /// Every slot of `limits.max_concurrent_commands`, held until dropped.
     async fn every_slot(server: &Arc<McpServer>) -> tokio::sync::OwnedSemaphorePermit {
         let slots = u32::try_from(server.concurrent_limit.available_permits())
@@ -2898,27 +3041,19 @@ mod tests {
 
     /// The cost of a listen is the square of the resources it names, in the
     /// SDK and before the acknowledgement. One more than a subscription
-    /// holds and none of them is watched: the acknowledgement names none,
-    /// and the topics asked with them are still served.
+    /// holds and none of them is looked at: the acknowledgement the SDK
+    /// writes names none, and the listen is then refused, so that nothing
+    /// of it stays.
     #[tokio::test]
-    async fn a_listen_that_names_too_many_resources_watches_none_of_them() {
+    async fn a_listen_that_names_too_many_resources_is_refused() {
         let server = shared_server();
         let mut wire = Wire::open(Arc::clone(&server));
-        let listen = |id: u64, resources: usize| {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "subscriptions/listen",
-                "params": with_envelope(json!({ "notifications": {
-                    "toolsListChanged": true,
-                    "resourceSubscriptions": (0..resources)
-                        .map(|n| format!("history://{n}"))
-                        .collect::<Vec<_>>(),
-                } })),
-            })
-        };
 
-        wire.send(&listen(1, RESOURCES_ON_A_SUBSCRIPTION)).await;
+        wire.send(&listen_watching(
+            1,
+            &short_uris(RESOURCES_ON_A_SUBSCRIPTION),
+        ))
+        .await;
         let acknowledged = wire.next().await;
         assert_eq!(
             acknowledged["params"]["notifications"]["resourceSubscriptions"]
@@ -2928,24 +3063,387 @@ mod tests {
             "as many as a subscription holds are all watched"
         );
 
-        wire.send(&listen(2, RESOURCES_ON_A_SUBSCRIPTION + 1)).await;
-        let acknowledged = wire.next().await;
-        assert_eq!(
-            acknowledged["method"],
-            json!("notifications/subscriptions/acknowledged"),
-            "{acknowledged}"
+        let too_many = short_uris(RESOURCES_ON_A_SUBSCRIPTION + 1);
+        let bytes: usize = too_many.iter().map(String::len).sum();
+        wire.send(&listen_watching(2, &too_many)).await;
+        let refusal = acknowledged_then_refused(&mut wire, 2).await;
+        assert!(
+            refusal.contains(&format!("at most {RESOURCES_ON_A_SUBSCRIPTION} resources"))
+                && refusal.contains(&format!("names {} in {bytes}", too_many.len())),
+            "the refusal says what a subscription holds and what was asked: {refusal}"
         );
         assert_eq!(
-            acknowledged["params"]["notifications"],
-            json!({ "toolsListChanged": true }),
-            "one resource too many, and none is watched"
+            server.subscriptions.len(),
+            1,
+            "the refused listen is no subscription"
         );
-        assert_eq!(server.subscriptions.len(), 2);
         assert_eq!(
             server.subscriptions.subscribed_resource_uris().len(),
             RESOURCES_ON_A_SUBSCRIPTION,
             "the registry holds the resources of the first listen only"
         );
+    }
+
+    /// A refused listen keeps no place among the subscriptions of its
+    /// connection: after as many of them as a connection holds, as many
+    /// subscriptions are still opened.
+    #[tokio::test]
+    async fn a_refused_listen_keeps_no_place_on_its_connection() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let too_many = short_uris(RESOURCES_ON_A_SUBSCRIPTION + 1);
+        for id in (1_u64..).take(SUBSCRIPTIONS_PER_CONNECTION) {
+            wire.send(&listen_watching(id, &too_many)).await;
+            acknowledged_then_refused(&mut wire, id).await;
+        }
+        for _ in 0..SUBSCRIPTIONS_PER_CONNECTION {
+            wire.ask("subscriptions/listen", listening_to_tools()).await;
+            let acknowledged = wire.next().await;
+            assert_eq!(
+                acknowledged["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "{acknowledged}"
+            );
+        }
+        assert_eq!(server.subscriptions.len(), SUBSCRIPTIONS_PER_CONNECTION);
+    }
+
+    /// Each of the two bounds is the last figure a subscription holds, and
+    /// what is past either is told with both figures. The second counts
+    /// bytes, not characters.
+    #[test]
+    fn a_subscription_holds_its_two_bounds_and_nothing_past_either() {
+        let naming = |uris: Vec<String>| {
+            let mut filter = SubscriptionFilter::default();
+            filter.resource_subscriptions = Some(uris);
+            filter
+        };
+        assert_eq!(
+            more_than_a_subscription_holds(&SubscriptionFilter::default()),
+            None
+        );
+        assert_eq!(more_than_a_subscription_holds(&naming(Vec::new())), None);
+
+        let short = |count: usize| naming(vec!["a:".to_owned(); count]);
+        assert_eq!(
+            more_than_a_subscription_holds(&short(RESOURCES_ON_A_SUBSCRIPTION)),
+            None
+        );
+        assert_eq!(
+            more_than_a_subscription_holds(&short(RESOURCES_ON_A_SUBSCRIPTION + 1)),
+            Some((
+                RESOURCES_ON_A_SUBSCRIPTION + 1,
+                2 * (RESOURCES_ON_A_SUBSCRIPTION + 1)
+            ))
+        );
+
+        let long = |bytes: usize| naming(vec!["a".repeat(bytes - 1), "b".to_owned()]);
+        assert_eq!(
+            more_than_a_subscription_holds(&long(RESOURCE_BYTES_ON_A_SUBSCRIPTION)),
+            None
+        );
+        assert_eq!(
+            more_than_a_subscription_holds(&long(RESOURCE_BYTES_ON_A_SUBSCRIPTION + 1)),
+            Some((2, RESOURCE_BYTES_ON_A_SUBSCRIPTION + 1))
+        );
+
+        // Two bytes to a character: half as many characters as the bound
+        // has bytes fill it, and one more is past it.
+        let accented = |characters: usize| naming(vec!["é".repeat(characters)]);
+        assert_eq!(
+            more_than_a_subscription_holds(&accented(RESOURCE_BYTES_ON_A_SUBSCRIPTION / 2)),
+            None
+        );
+        assert_eq!(
+            more_than_a_subscription_holds(&accented(RESOURCE_BYTES_ON_A_SUBSCRIPTION / 2 + 1)),
+            Some((1, RESOURCE_BYTES_ON_A_SUBSCRIPTION + 2))
+        );
+    }
+
+    /// What a listen costs the SDK follows the length of the URIs it
+    /// compares as well as their number, and a line of a byte stream holds
+    /// megabytes of them. As many bytes as a subscription holds are all
+    /// watched; one more, in fewer resources than the bound on their number,
+    /// and the listen is refused like one that names too many.
+    #[tokio::test]
+    async fn a_listen_whose_resources_are_too_long_is_refused() {
+        const URI: usize = 1024;
+        let named = |n: usize, length: usize| {
+            let uri = format!(
+                "history://{n:0>width$}",
+                width = length - "history://".len()
+            );
+            assert_eq!(uri.len(), length);
+            uri
+        };
+        let resources = RESOURCE_BYTES_ON_A_SUBSCRIPTION / URI;
+        assert!(resources < RESOURCES_ON_A_SUBSCRIPTION);
+        assert_eq!(resources * URI, RESOURCE_BYTES_ON_A_SUBSCRIPTION);
+
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let filling: Vec<String> = (0..resources).map(|n| named(n, URI)).collect();
+        wire.send(&listen_watching(1, &filling)).await;
+        let acknowledged = wire.next().await;
+        assert_eq!(
+            acknowledged["params"]["notifications"]["resourceSubscriptions"]
+                .as_array()
+                .map(Vec::len),
+            Some(resources),
+            "as many bytes as a subscription holds are all watched"
+        );
+
+        let mut too_long: Vec<String> = (1..resources).map(|n| named(n, URI)).collect();
+        too_long.push(named(0, URI + 1));
+        wire.send(&listen_watching(2, &too_long)).await;
+        let refusal = acknowledged_then_refused(&mut wire, 2).await;
+        let bytes = RESOURCE_BYTES_ON_A_SUBSCRIPTION + 1;
+        assert!(
+            refusal.contains(&format!("at most {RESOURCE_BYTES_ON_A_SUBSCRIPTION} bytes"))
+                && refusal.contains(&format!("names {resources} in {bytes}")),
+            "the refusal says what a subscription holds and what was asked: {refusal}"
+        );
+        assert_eq!(server.subscriptions.len(), 1);
+        assert_eq!(
+            server.subscriptions.subscribed_resource_uris().len(),
+            resources
+        );
+    }
+
+    /// The count of a connection, apart from any connection: a place is
+    /// refused past the bound, the place of a request comes back when the
+    /// request is cancelled and when its slot is dropped, and each gives
+    /// back one place, its own.
+    #[test]
+    fn a_connection_counts_the_subscriptions_whose_request_is_not_cancelled() {
+        let among = Mutex::<OpenSubscriptions>::default();
+        let place = |request: &CancellationToken| OpenSubscriptions::slot(&among, request);
+        let requests: Vec<CancellationToken> = (0..SUBSCRIPTIONS_PER_CONNECTION)
+            .map(|_| CancellationToken::new())
+            .collect();
+        let mut slots: Vec<SubscriptionSlot<'_>> = requests
+            .iter()
+            .map(|request| place(request).expect("a place under the bound"))
+            .collect();
+        let refused = place(&CancellationToken::new())
+            .err()
+            .expect("no place past the bound");
+        assert_eq!(refused.code, ErrorCode::INVALID_REQUEST);
+        assert!(
+            refused
+                .message
+                .contains(&SUBSCRIPTIONS_PER_CONNECTION.to_string()),
+            "{}",
+            refused.message
+        );
+
+        // Cancelled, a request gives its place back although its slot is
+        // still held: one place, not two.
+        requests.first().expect("a request").cancel();
+        let after_a_cancellation =
+            place(&CancellationToken::new()).expect("the place of a cancelled request");
+        assert!(place(&CancellationToken::new()).is_err());
+        // The slot of that request, dropped later, takes nobody's place back.
+        drop(slots.remove(0));
+        assert!(place(&CancellationToken::new()).is_err());
+
+        // Returned, a request gives its place back although nothing
+        // cancelled it: one place again.
+        drop(slots.pop());
+        let after_a_return =
+            place(&CancellationToken::new()).expect("the place of a request that returned");
+        assert!(place(&CancellationToken::new()).is_err());
+
+        drop((slots, after_a_cancellation, after_a_return));
+        let held = among.lock().expect("a count nothing poisoned");
+        assert_eq!(held.open.len(), 0, "every slot dropped gave its place back");
+    }
+
+    /// A count poisoned by a panic still counts: a place is taken and given
+    /// back as before.
+    #[test]
+    fn a_poisoned_count_of_subscriptions_still_counts() {
+        let among = Arc::new(Mutex::<OpenSubscriptions>::default());
+        let poisoned = std::thread::spawn({
+            let among = Arc::clone(&among);
+            move || {
+                let _held = among.lock().expect("a count nothing poisoned yet");
+                panic!("poison the count");
+            }
+        })
+        .join();
+        assert!(poisoned.is_err() && among.is_poisoned());
+
+        let request = CancellationToken::new();
+        let slot = OpenSubscriptions::slot(&among, &request).expect("a place, poisoned or not");
+        let count = || {
+            among
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .open
+                .len()
+        };
+        assert_eq!(count(), 1);
+        drop(slot);
+        assert_eq!(count(), 0);
+    }
+
+    /// A client that reads nothing opens listens and cancels each of them.
+    /// A listen cancelled before its acknowledgement reached the transport
+    /// writes nothing and returns; the others wait, each in its place, for
+    /// their client to read. Every place comes back: once the client reads,
+    /// all it wrote is taken, though that is several times what the window
+    /// holds, the connection serves, and no subscription is left.
+    #[tokio::test]
+    async fn listens_opened_and_cancelled_unread_all_give_their_place_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const ASKED: usize = 200;
+        let server = shared_server();
+        let window = server.config.read().await.limits.max_concurrent_commands
+            + SUBSCRIPTIONS_PER_CONNECTION
+            + WAITING_REQUESTS_PER_CONNECTION;
+        assert!(4 * window < ASKED);
+        let Wire {
+            mut lines,
+            mut writer,
+            served: _served,
+            ..
+        } = Wire::serve_on(
+            BridgeHandler::new(Arc::clone(&server), Principal::Stdio),
+            CancellationToken::new(),
+            NARROW_PIPE,
+        );
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let writing = tokio::spawn({
+            let opened = Arc::clone(&opened);
+            async move {
+                for id in 1..=ASKED {
+                    let listen = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "subscriptions/listen",
+                        "params": listening_to_tools(),
+                    });
+                    let cancelled = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": id },
+                    });
+                    writer
+                        .write_all(format!("{listen}\n{cancelled}\n").as_bytes())
+                        .await
+                        .expect("the connection should stay open");
+                    opened.fetch_add(1, Ordering::Relaxed);
+                }
+                let last = json!({
+                    "jsonrpc": "2.0",
+                    "id": "last",
+                    "method": "unknown/method",
+                    "params": with_envelope(json!({})),
+                });
+                writer
+                    .write_all(format!("{last}\n").as_bytes())
+                    .await
+                    .expect("the connection should stay open");
+                // The input stays open until the answers are read.
+                writer
+            }
+        });
+
+        // Nothing is read until the client has written all it can.
+        tokio::time::timeout(WIRE_TIMEOUT, async {
+            loop {
+                let before = opened.load(Ordering::Relaxed);
+                tokio::time::sleep(SILENCE).await;
+                if opened.load(Ordering::Relaxed) == before {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the client should come to write nothing more");
+
+        loop {
+            let line = tokio::time::timeout(WIRE_TIMEOUT, lines.next_line())
+                .await
+                .expect("the server should write as the client reads")
+                .expect("the server output should be readable")
+                .expect("the server should not have closed its output");
+            let reply: Value = serde_json::from_str(&line).expect("one JSON value per line");
+            if reply["id"] == json!("last") {
+                assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+                break;
+            }
+            assert_eq!(
+                reply["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "a cancelled listen is acknowledged or not, and never answered: {reply}"
+            );
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), ASKED);
+        let _writer = writing.await.expect("the writer should not panic");
+        tokio::time::timeout(WIRE_TIMEOUT, async {
+            while !server.subscriptions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every cancelled subscription should have left");
+    }
+
+    /// The place of a subscription is free from the moment its request is
+    /// cancelled, not from the moment its handler is next polled: a client
+    /// that ends one and opens another in the same breath, at the bound, is
+    /// served. Both lines are written at once.
+    ///
+    /// The order this test needs is the scheduler's: on a multi-thread
+    /// runtime of one worker, a task spawned from a task is polled next,
+    /// ahead of one woken earlier, so the new handler runs before the
+    /// cancelled one. Under another order the cancelled handler leaves
+    /// first and the test passes whatever the count does: the rule itself
+    /// is pinned by
+    /// `a_connection_counts_the_subscriptions_whose_request_is_not_cancelled`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_subscription_ended_and_another_opened_in_one_breath_is_served_at_the_bound() {
+        let server = shared_server();
+        let mut wire = Wire::open(Arc::clone(&server));
+        let mut open = Vec::new();
+        for _ in 0..SUBSCRIPTIONS_PER_CONNECTION {
+            let id = wire.ask("subscriptions/listen", listening_to_tools()).await;
+            let acknowledged = wire.next().await;
+            assert_eq!(
+                acknowledged["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "{acknowledged}"
+            );
+            open.push(id);
+        }
+
+        for (round, ended_id) in open.iter().enumerate() {
+            let ended = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": ended_id },
+            });
+            let opened = json!({
+                "jsonrpc": "2.0",
+                "id": format!("again-{round}"),
+                "method": "subscriptions/listen",
+                "params": listening_to_tools(),
+            });
+            wire.writer
+                .write_all(format!("{ended}\n{opened}\n").as_bytes())
+                .await
+                .expect("the connection should stay open");
+            let answered = wire.next().await;
+            assert_eq!(
+                answered["method"],
+                json!("notifications/subscriptions/acknowledged"),
+                "round {round}: {answered}"
+            );
+        }
     }
 
     /// With every slot of the concurrency bound taken (the normal busy
@@ -4660,7 +5158,10 @@ mod tests {
             "the cancelled handler has not returned: it holds the only place"
         );
         drop(cancelled);
-        let again = transport.receive().await.expect("request 1, asked again");
+        let again = tokio::time::timeout(WIRE_TIMEOUT, transport.receive())
+            .await
+            .expect("the cancelled handler returned: its place is free")
+            .expect("request 1, asked again");
         assert_eq!(client_of(&again), RequestId::Number(1));
 
         // A window of two: it is handed out while the cancelled handler runs.
@@ -4670,6 +5171,51 @@ mod tests {
         let again = transport.receive().await.expect("request 1, asked again");
         assert_eq!(client_of(&again), RequestId::Number(1));
         assert_ne!(own_id(&cancelled), own_id(&again));
+        assert_eq!(transport.window.available_permits(), 0);
+    }
+
+    /// A cancelled subscription whose handler has not returned holds its
+    /// place like any other cancelled request. A connection counts sixteen
+    /// subscriptions whose request is not cancelled, so a client may have
+    /// more cancelled ones than that still in flight, and no more of them
+    /// than its window holds.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_subscriptions_that_have_not_returned_are_held_to_the_window() {
+        const WINDOW: u32 = 20;
+        assert!(usize::try_from(WINDOW).is_ok_and(|window| window > SUBSCRIPTIONS_PER_CONNECTION));
+        let script = (1..=WINDOW + 1).flat_map(|id| {
+            [
+                scripted_request(id, "subscriptions/listen", &listening_to_tools()),
+                scripted_cancellation(id),
+            ]
+        });
+        let mut transport = ServedLines::new(
+            Scripted::of(script),
+            usize::try_from(WINDOW).expect("a window a `usize` holds"),
+        );
+
+        let mut not_returned = Vec::new();
+        for _ in 0..WINDOW {
+            not_returned.push(transport.receive().await.expect("a listen"));
+            transport.receive().await.expect("its cancellation");
+        }
+        assert_eq!(
+            in_flight(&transport).0,
+            Vec::<RequestId>::new(),
+            "every id is free"
+        );
+        assert_eq!(transport.window.available_permits(), 0);
+        assert!(
+            reads_nothing(&mut transport).await,
+            "no cancelled handler has returned: they hold every place"
+        );
+
+        drop(not_returned.pop());
+        let next = tokio::time::timeout(WIRE_TIMEOUT, transport.receive())
+            .await
+            .expect("a handler returned: its place is free")
+            .expect("one more listen");
+        assert_eq!(client_of(&next), RequestId::Number(i64::from(WINDOW) + 1));
         assert_eq!(transport.window.available_permits(), 0);
     }
 
