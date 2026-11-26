@@ -24,6 +24,19 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Added
 
+- **An offline build kit: `make vendor`, `make vendor-verify` and
+  `make vendor-check`.** `make vendor` writes every registry package of
+  `Cargo.lock` to `vendor/` (about 0.8 GB, not committed).
+  `scripts/vendor_verify.py` checks that the tree is the one the lock names,
+  package by package and file by file, and prints one digest of it.
+  `make vendor-check` builds every target with every feature from that tree
+  alone, `--locked --frozen --offline`, in a target directory of its own.
+  Nothing reads `vendor/` unless it is asked to: `.cargo/config.toml` names
+  the source and does not make crates.io point at it. The `vendor` CI job
+  does the three on every change to the lock, fetches the tree twice and
+  builds with the network cut. This shows that every source the build needs
+  is in a tree that can be checked. It does not show that two builds give the
+  same binary: nothing compares binaries.
 - **`make conformance` and the `conformance-http` CI job** run the official
   suite against the real `bridge-mcp serve-http`, for revision 2026-07-28.
   Both run `scripts/conformance.sh`. The suite and its whole dependency tree

@@ -1,6 +1,6 @@
 # MCP SSH Bridge - Development Makefile
 
-.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance
+.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance vendor vendor-verify vendor-check
 
 # ---------------------------------------------------------------------------
 # Guards around optional tooling.
@@ -224,6 +224,46 @@ audit:
 # License and dependency check
 deny:
 	cargo deny check
+
+# ---------------------------------------------------------------------------
+# Vendored dependencies: an offline build kit.
+#
+# .cargo/config.toml declares the source `vendored-sources` (the directory
+# vendor/) and does not make crates.io point at it: no cargo command reads
+# vendor/ unless it is given $(VENDORED). The tree is about 0.8 GB and is not
+# committed; `make vendor` writes it from Cargo.lock.
+#
+# The switch is a --config argument, not the environment variable
+# CARGO_SOURCE_CRATES_IO_REPLACE_WITH: cargo ignores that variable without a
+# word and resolves from the registry (measured 2026-11-26, cargo 1.100.0),
+# which would turn the offline check into a check of nothing.
+#
+# Not in `ci`: `vendor` needs the network once (or a registry cache that
+# already holds every package), and `vendor-check` compiles every dependency
+# again in its own target directory.
+VENDORED := --config 'source.crates-io.replace-with="vendored-sources"'
+
+# Write vendor/ from Cargo.lock: every registry package, one directory each
+# (<name>-<version>), then check it.
+vendor:
+	rm -rf vendor
+	cargo vendor --quiet --locked --versioned-dirs vendor > /dev/null
+	python3 scripts/vendor_verify.py
+
+# vendor/ is the tree Cargo.lock names. scripts/vendor_verify.py says what it
+# checks and what it cannot.
+vendor-verify:
+	python3 scripts/vendor_verify.py
+
+# The crate builds from vendor/ alone, with the network refused to cargo:
+# every target and every feature, so the dependency of one feature cannot be
+# missing from the tree. Its own target directory, on purpose: in target/ the
+# dependencies are already compiled from the registry, and cargo would reuse
+# them and prove nothing about the sources in vendor/.
+vendor-check:
+	python3 scripts/vendor_verify.py
+	CARGO_TARGET_DIR=target-vendored \
+		cargo check --locked --frozen --offline $(VENDORED) --all-targets --all-features
 
 # Clean build artifacts
 clean:
@@ -694,6 +734,9 @@ help:
 	@echo "  machete          - Check for unused dependencies"
 	@echo "  outdated         - Check for outdated dependencies"
 	@echo "  sbom             - Generate SBOM (CycloneDX)"
+	@echo "  vendor           - Write vendor/ from Cargo.lock (not committed) and verify it"
+	@echo "  vendor-verify    - Check vendor/ against Cargo.lock, print the tree digest"
+	@echo "  vendor-check     - Build from vendor/ alone: --locked --frozen --offline"
 	@echo ""
 	@echo "Testing:"
 	@echo "  coverage         - Generate HTML coverage report (cargo-llvm-cov, --lib)"

@@ -21,3 +21,18 @@ incremental = true
 # is what failed the v4.0.0 release. Even on a native ARM
 # build it would tie the shipped binary to the build machine's CPU. To tune a
 # local build for the host it runs on, use RUSTFLAGS="-C target-cpu=native".
+
+# The vendored dependency tree (`make vendor`): declared here, used by no
+# command unless that command asks for it.
+#
+# This table only NAMES the source. crates.io is not made to point at it, so
+# `cargo check`, rust-analyzer, cargo-deny and the Docker build keep reading
+# the registry and need no vendor/ directory (which is not committed: about
+# 0.8 GB). A command builds from vendor/ when it is given
+#   --config 'source.crates-io.replace-with="vendored-sources"'
+# which is what `make vendor-check` and the `vendor` CI job do, with
+# `--locked --frozen --offline`. Cargo accepts this table while vendor/ does
+# not exist, and refuses to build once the switch is on and the directory is
+# missing (measured with cargo 1.99.1 and 1.100.0).
+[source.vendored-sources]
+directory = "vendor"

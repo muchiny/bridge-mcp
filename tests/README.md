@@ -41,6 +41,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 | `annotation_audit.rs` | Tool annotations and groups: a tool cannot silently lose its `destructive` or `read_only` hint |
 | `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
 | `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |
+| `vendor_verify.rs` | `scripts/vendor_verify.py` tells a vendored tree that is the one `Cargo.lock` names from one that is not. Needs `python3` 3.11 or later |
 
 ### Configuration
 

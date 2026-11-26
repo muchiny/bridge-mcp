@@ -1,0 +1,77 @@
+name: Vendored build
+
+# The dependency tree can be written from Cargo.lock, is the one Cargo.lock
+# names, and builds the crate with the network cut.
+#
+# vendor/ is not committed (about 0.8 GB): `.cargo/config.toml` only names
+# the source, and a command reads it when it is given the switch that
+# `make vendor-check` passes. This job is what keeps `make vendor`,
+# `make vendor-verify` and `make vendor-check` true. Everything it runs is in
+# the Makefile and in scripts/vendor_verify.py, so it can be run the same way
+# on a workstation.
+#
+# What it shows: every source the build needs is in the tree, and the tree is
+# the same when it is fetched twice. What it does not show: that two builds
+# give the same binary. No job compares binaries.
+on:
+  schedule:
+    - cron: "30 6 * * 1" # Weekly, Monday 06:30 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "Makefile"
+      - "scripts/vendor_verify.py"
+      - ".github/workflows/vendor.yml"
+
+concurrency:
+  group: vendor-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # rust-toolchain.toml outranks the `rustup default` that
+  # dtolnay/rust-toolchain sets; see the same variable in ci.yml.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  vendor:
+    name: Vendor, verify, build offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Write vendor/ from Cargo.lock and check it
+        run: |
+          make vendor
+          python3 scripts/vendor_verify.py | tee first.txt
+
+      # The registry cache is dropped first, so the second tree is made of
+      # archives downloaded again, not of the copies the first run left.
+      - name: Fetched again, the tree is the same
+        run: |
+          rm -rf ~/.cargo/registry/cache ~/.cargo/registry/src
+          make vendor
+          python3 scripts/vendor_verify.py | tee second.txt
+          diff first.txt second.txt
+
+      # A network namespace of its own, with no interface that leads
+      # anywhere. `--offline` binds cargo and not what cargo runs: a build
+      # script that reaches for the network fails here and nowhere else.
+      - name: Build from vendor/ with the network cut
+        run: |
+          sudo unshare --net -- sudo -u "$(id -un)" env \
+            "PATH=$PATH" "HOME=$HOME" "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" \
+            make vendor-check
