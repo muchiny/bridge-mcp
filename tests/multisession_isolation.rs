@@ -23,12 +23,11 @@
 /// would get wrong.
 #[tokio::test]
 async fn a_declared_capability_does_not_leak_beyond_its_own_request() {
-    use bridge_mcp::mcp::protocol::JsonRpcNotification;
     use bridge_mcp::mcp::request_meta::RequestMeta;
     use bridge_mcp::mcp::session_context::SessionContext;
 
     fn session() -> SessionContext {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
         SessionContext::new(bridge_mcp::domain::Principal::Stdio, tx)
     }
 

@@ -251,7 +251,12 @@ const SDK_MACHINERY_FILES: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transp
 /// The files that name the SDK's model of the protocol. A file enters this
 /// list in the change that first makes it name the model, and the rule
 /// fails an entry that no longer does.
-const SDK_MODEL_FILES: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transport/http.rs"];
+const SDK_MODEL_FILES: [&str; 4] = [
+    "src/mcp/notifications.rs",
+    "src/mcp/progress.rs",
+    "src/mcp/server/sdk.rs",
+    "src/mcp/transport/http.rs",
+];
 
 /// Which tier of the SDK a line of source names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,12 +268,19 @@ enum SdkUse {
 }
 
 /// What `line` names of the SDK, if anything. A comment names nothing; a
-/// line that names both tiers names the machinery.
+/// line that names both tiers names the machinery, and so does one that
+/// gives the crate another name, under which no line could be read.
 fn sdk_use(line: &str) -> Option<SdkUse> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let code = line.trim_start();
     if code.starts_with("//") {
         return None;
+    }
+    let renamed = code
+        .match_indices("rmcp as ")
+        .any(|(at, _)| !code[..at].chars().next_back().is_some_and(is_word));
+    if renamed || code.starts_with("extern crate rmcp") {
+        return Some(SdkUse::Machinery);
     }
     let mut named = None;
     for (at, path) in code.match_indices("rmcp::") {
@@ -375,6 +387,11 @@ fn the_sdk_scan_reads_a_line_as_the_rules_mean_it() {
         ("    /// See `rmcp::model::Tool`.", None),
         ("use crate::mcp::notifications::Outbox;", None),
         ("let x = armcp::service::y();", None),
+        ("use rmcp as sdk;", Some(SdkUse::Machinery)),
+        ("use ::rmcp as sdk;", Some(SdkUse::Machinery)),
+        ("extern crate rmcp;", Some(SdkUse::Machinery)),
+        ("use rmcp::model as sdk;", Some(SdkUse::Machinery)),
+        ("let small = armcp as u8;", None),
     ];
     for (line, expected) in read {
         assert_eq!(sdk_use(line), expected, "{line}");

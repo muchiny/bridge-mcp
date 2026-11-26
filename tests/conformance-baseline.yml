@@ -77,7 +77,7 @@ server:
   # `-32021` for a capability the request did not declare, and no server-initiated request on
   # any stream (a handler can send a client nothing but notifications).
   # link: src/mcp/server/sdk.rs (`tasks_are_refused_to_a_request_that_does_not_declare_the_extension`) ;
-  # src/mcp/protocol.rs (`JsonRpcNotification`, the only thing the channel of a request carries)
+  # src/mcp/notifications.rs (`Outbox`: the channel of a request carries notifications and nothing else)
   - server-stateless:sep-2575-server-rejects-undeclared-capability
   - server-stateless:sep-2575-missing-capability-http-400
   - server-stateless:sep-2575-http-server-no-independent-requests-on-stream

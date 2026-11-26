@@ -243,6 +243,11 @@ refused over HTTP. What a client sees change is listed under Changed.
     without `name`, a `subscriptions/listen` without `notifications`) is
     still `-32602`; its message no longer names the member at fault
     (`the params of this request do not fit tools/call`).
+  - `progress` and `total` of a `notifications/progress` are written as the
+    SDK's model holds them, as JSON numbers with a fraction (`1.0`, `3.0`);
+    8.0.0 wrote `1` and `3`. The value is the same, and the revision types
+    both as `number`: a client that reads them into an integer type must
+    read a number.
 - **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
@@ -259,6 +264,14 @@ refused over HTTP. What a client sees change is listed under Changed.
   proof. Nothing a caller sees changes, except that the elapsed time of
   `ssh_exec_multi` and `ssh_metrics_multi` now stops at `u64::MAX`
   milliseconds where it wrapped, after 584 million years.
+- **A progress token that is neither a string nor a 64-bit integer gets no
+  progress.** The revision makes `_meta.progressToken` a string or a number
+  and the SDK's model holds a string or a signed 64-bit integer, which is
+  also how the SDK reads the `_meta` of a request. A call carrying another
+  value (`1.5`, `true`, an object, an integer from 2^63 up) is served as
+  before and is sent no `notifications/progress`, where the value used to be
+  echoed as it came. A whole number written as a float (`7.0`) is echoed as
+  the integer (`7`).
 - **Breaking (lib API):** `mcp::tool_handlers::utils::elapsed_ms` is removed.
   `kernel::convert::elapsed_ms` takes the elapsed `Duration` and replaces it
   and the six private copies of it.
@@ -301,22 +314,34 @@ refused over HTTP. What a client sees change is listed under Changed.
     `HEADER_MISMATCH` and `MISSING_REQUIRED_CLIENT_CAPABILITY`,
     `JsonRpcError::{parse_error, invalid_request, method_not_found,
     unsupported_protocol_version, missing_required_client_capability,
-    header_mismatch}` and `JsonRpcNotification::subscriptions_acknowledged`.
+    header_mismatch}`.
     `subscriptions::SubscriptionFilter` no longer implements `Serialize` and
     `Deserialize`.
-  - `protocol::WriterMessage`: the channel a handler notifies its client
-    through carries `JsonRpcNotification` itself. This changes the type of
-    `ToolContext::notification_tx` and `SessionContext::notification_tx`,
-    and of the sender taken by `SessionContext::new`,
-    `SubscriptionRegistry::register` and `remove_for_tx`, `McpLogger::new`
-    and `ProgressReporter::new`: send `notification` where 8.0.0 sent
-    `WriterMessage::Notification(notification)`.
+  - `protocol::WriterMessage` and `protocol::JsonRpcNotification`, with
+    every constructor of the latter: a notification is the SDK's
+    `rmcp::model::ServerNotification`, and the channel a handler notifies
+    its client through carries it (`mcp::notifications::Outbox`). This
+    changes the type of `ToolContext::notification_tx` and
+    `SessionContext::notification_tx`, and of the sender taken by
+    `SessionContext::new`, `SubscriptionRegistry::register` and
+    `remove_for_tx`, `McpLogger::new` and `ProgressReporter::new`. The new
+    module `mcp::notifications` builds every notification of the server
+    (`progress`, `log_message`, `task_status`, `tools_list_changed`,
+    `prompts_list_changed`, `resources_list_changed`, `resource_updated`):
+    send what one of them returns where 8.0.0 sent
+    `WriterMessage::Notification(JsonRpcNotification::…)`.
+  - What the registry of subscriptions no longer needs, now that the SDK
+    writes the id of a subscription into its notifications:
+    `SubscriptionRegistry::register` takes the filter and the channel and no
+    id, `SubscriptionRegistry::filter_of` and `NotificationTopic::method`
+    are removed, and so is the re-export `protocol::META_SUBSCRIPTION_ID`
+    (the key is `request_meta::keys::SUBSCRIPTION_ID`).
+  - `ProgressReporter::new` takes the token as an
+    `rmcp::model::ProgressToken`, which `notifications::progress_token`
+    reads from the value of `_meta.progressToken`.
   - What nothing called any more: `protocol::InitializeParams` (and its
     re-export at the crate root), `ClientCapabilities` and
-    `RootsCapability`, the params of the `initialize` this server refuses,
-    and `JsonRpcNotification::{tools_list_changed, prompts_list_changed,
-    resources_list_changed}`: a list change is published through the
-    subscription registry, which builds its own notification.
+    `RootsCapability`, the params of the `initialize` this server refuses.
 - **The fuzz targets `fuzz_jsonrpc_parse` and `fuzz_completions_params`
   write to a connection served like stdio**, where they called the removed
   parser and dispatcher. The first now checks that no line makes the

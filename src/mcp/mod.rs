@@ -7,6 +7,7 @@ mod injection_sweep;
 mod instructions;
 pub mod logger;
 pub mod meta_tools;
+pub mod notifications;
 pub mod progress;
 pub mod prompt_registry;
 pub mod prompts;

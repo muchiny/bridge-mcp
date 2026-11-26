@@ -447,7 +447,8 @@ mod tests {
 
         let mut sections = Vec::new();
         while let Ok(n) = rx.try_recv() {
-            let params = n.params.unwrap();
+            let n = crate::mcp::notifications::wire(&n);
+            let params = &n["params"];
             assert_eq!(params["logger"], "ssh_security_audit");
             assert_eq!(params["data"]["phase"], "section");
             sections.push(params["data"]["name"].as_str().unwrap().to_string());

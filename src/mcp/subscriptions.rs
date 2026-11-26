@@ -8,9 +8,11 @@
 //! broadcast `tools/list_changed` + `resources/list_changed` to every live
 //! session unconditionally.
 //!
-//! The registry is transport-agnostic on purpose: an entry is an id, a
-//! filter, and the writer channel of whichever session created it, so a
-//! stdio session and an HTTP session register through the same call.
+//! The registry is transport-agnostic on purpose: an entry is a filter and
+//! the channel of the `subscriptions/listen` request that created it, so a
+//! stdio session and an HTTP session register through the same call. It
+//! holds no id: whoever reads the channel knows which request it serves, and
+//! names that request in every notification it writes for it.
 //!
 //! Scope: request-scoped notifications do NOT belong here.
 //! `notifications/progress` correlates to one in-flight request through
@@ -19,11 +21,10 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::protocol::JsonRpcNotification;
+use super::notifications::{self, Outbox};
 
 /// The three list-changed notification types a client can opt into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,18 +35,6 @@ pub enum NotificationTopic {
     PromptsListChanged,
     /// `notifications/resources/list_changed`
     ResourcesListChanged,
-}
-
-impl NotificationTopic {
-    /// JSON-RPC method name delivered for this topic.
-    #[must_use]
-    pub fn method(self) -> &'static str {
-        match self {
-            Self::ToolsListChanged => "notifications/tools/list_changed",
-            Self::PromptsListChanged => "notifications/prompts/list_changed",
-            Self::ResourcesListChanged => "notifications/resources/list_changed",
-        }
-    }
 }
 
 /// What one subscription listens to: the opt-in filter of the 2026-07-28
@@ -107,16 +96,17 @@ impl SubscriptionFilter {
     }
 }
 
-/// One live subscription.
+/// One live subscription: what it listens to, and where what is published
+/// for it is queued.
 ///
-/// `id` is the JSON-RPC `id` of the `subscriptions/listen` request that
-/// created it (`RequestId = string | number`), never a server-minted
-/// value — MCP 2026-07-28 makes the subscription id and the request id
-/// the same thing, so clients can demultiplex a shared stdio pipe.
+/// It is known by its channel and by nothing else. The id a client reads in
+/// a notification is the JSON-RPC `id` of its `subscriptions/listen` request
+/// (MCP 2026-07-28 makes the two the same thing), and it is not kept here:
+/// a request id is chosen by its client, so two connections may each hold a
+/// subscription `1`.
 struct Entry {
-    id: Value,
     filter: SubscriptionFilter,
-    tx: mpsc::Sender<JsonRpcNotification>,
+    tx: Outbox,
 }
 
 /// Server-wide registry of live subscriptions.
@@ -135,27 +125,22 @@ impl SubscriptionRegistry {
         Self::default()
     }
 
-    /// Register a subscription under the JSON-RPC `id` of the
-    /// `subscriptions/listen` request that opened it.
+    /// Register a subscription: what is published for `filter` is queued on
+    /// `tx` from now on.
     ///
-    /// The registry deliberately mints NOTHING: MCP 2026-07-28 states the
-    /// subscription id "is not an independent identifier space" — it is
-    /// byte-for-byte the request id, and every notification on the stream
-    /// carries it so a client can correlate on a shared channel.
-    pub fn register(
-        &self,
-        id: Value,
-        filter: SubscriptionFilter,
-        tx: mpsc::Sender<JsonRpcNotification>,
-    ) {
+    /// The registry mints nothing and names nothing: MCP 2026-07-28 states
+    /// the subscription id "is not an independent identifier space", it is
+    /// the id of the `subscriptions/listen` request, and whoever reads the
+    /// other end of `tx` writes it into each notification.
+    pub fn register(&self, filter: SubscriptionFilter, tx: Outbox) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.push(Entry { id, filter, tx });
+            entries.push(Entry { filter, tx });
         }
     }
 
     /// Drop every subscription created over `tx` (session teardown).
     /// Returns how many were removed.
-    pub fn remove_for_tx(&self, tx: &mpsc::Sender<JsonRpcNotification>) -> usize {
+    pub fn remove_for_tx(&self, tx: &Outbox) -> usize {
         let Ok(mut entries) = self.entries.lock() else {
             return 0;
         };
@@ -174,16 +159,6 @@ impl SubscriptionRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Snapshot of the filter registered under `id`.
-    #[must_use]
-    pub fn filter_of(&self, id: &Value) -> Option<SubscriptionFilter> {
-        let entries = self.entries.lock().ok()?;
-        entries
-            .iter()
-            .find(|e| &e.id == id)
-            .map(|e| e.filter.clone())
     }
 
     /// Every distinct resource URI some live subscription is watching,
@@ -207,21 +182,22 @@ impl SubscriptionRegistry {
     /// asked for `topic` — and to nobody else. Returns the delivery count.
     pub fn publish_topic(&self, topic: NotificationTopic) -> usize {
         let targets = self.targets(|f| f.wants_topic(topic));
-        self.deliver(&targets, |id| {
-            JsonRpcNotification::for_subscription(topic.method(), id)
-        })
+        let notification = match topic {
+            NotificationTopic::ToolsListChanged => notifications::tools_list_changed(),
+            NotificationTopic::PromptsListChanged => notifications::prompts_list_changed(),
+            NotificationTopic::ResourcesListChanged => notifications::resources_list_changed(),
+        };
+        self.deliver(&targets, &notification)
     }
 
     /// Deliver `notifications/resources/updated` for `uri` to the
     /// subscriptions that named it. Returns the delivery count.
     pub fn publish_resource_updated(&self, uri: &str) -> usize {
         let targets = self.targets(|f| f.wants_resource(uri));
-        self.deliver(&targets, |id| {
-            JsonRpcNotification::resources_updated(uri, id)
-        })
+        self.deliver(&targets, &notifications::resource_updated(uri))
     }
 
-    fn targets<P>(&self, predicate: P) -> Vec<(Value, mpsc::Sender<JsonRpcNotification>)>
+    fn targets<P>(&self, predicate: P) -> Vec<Outbox>
     where
         P: Fn(&SubscriptionFilter) -> bool,
     {
@@ -231,7 +207,7 @@ impl SubscriptionRegistry {
         entries
             .iter()
             .filter(|e| predicate(&e.filter))
-            .map(|e| (e.id.clone(), e.tx.clone()))
+            .map(|e| e.tx.clone())
             .collect()
     }
 
@@ -239,18 +215,17 @@ impl SubscriptionRegistry {
     /// client refreshes on demand); a closed channel prunes its entries so
     /// dead subscriptions cannot accumulate.
     ///
-    /// A dead subscription is one whose CHANNEL is closed. Its id says
-    /// nothing: a request id is chosen by its client, so two connections
-    /// may each hold a subscription `1`, and the end of one is not the end
-    /// of the other.
-    fn deliver<F>(&self, targets: &[(Value, mpsc::Sender<JsonRpcNotification>)], make: F) -> usize
-    where
-        F: Fn(&Value) -> JsonRpcNotification,
-    {
+    /// A dead subscription is one whose CHANNEL is closed, which is all the
+    /// registry knows a subscription by: the end of one connection is not
+    /// the end of another that chose the same request id.
+    ///
+    /// Each target is queued its own copy of `notification`, whatever it
+    /// is: nothing here reads it.
+    fn deliver<N: Clone>(&self, targets: &[mpsc::Sender<N>], notification: &N) -> usize {
         let mut delivered = 0;
         let mut any_closed = false;
-        for (id, tx) in targets {
-            match tx.try_send(make(id)) {
+        for tx in targets {
+            match tx.try_send(notification.clone()) {
                 Ok(()) => delivered += 1,
                 Err(TrySendError::Closed(_)) => any_closed = true,
                 Err(TrySendError::Full(_)) => {}
@@ -265,21 +240,26 @@ impl SubscriptionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
     use tokio::sync::mpsc;
 
-    use crate::mcp::protocol::{JsonRpcNotification, META_SUBSCRIPTION_ID};
+    use super::*;
+    use crate::mcp::notifications::{Inbox, wire};
 
-    fn ch() -> (
-        mpsc::Sender<JsonRpcNotification>,
-        mpsc::Receiver<JsonRpcNotification>,
-    ) {
-        mpsc::channel::<JsonRpcNotification>(8)
+    fn ch() -> (Outbox, Inbox) {
+        mpsc::channel(8)
     }
 
     fn tools_only() -> SubscriptionFilter {
         SubscriptionFilter {
             tools_list_changed: true,
+            ..SubscriptionFilter::default()
+        }
+    }
+
+    fn watching(uri: &str) -> SubscriptionFilter {
+        SubscriptionFilter {
+            resource_subscriptions: vec![uri.to_string()],
             ..SubscriptionFilter::default()
         }
     }
@@ -290,9 +270,8 @@ mod tests {
         let (tx_tools, mut rx_tools) = ch();
         let (tx_res, mut rx_res) = ch();
 
-        reg.register(serde_json::json!(1), tools_only(), tx_tools);
+        reg.register(tools_only(), tx_tools);
         reg.register(
-            serde_json::json!(2),
             SubscriptionFilter {
                 resources_list_changed: true,
                 ..SubscriptionFilter::default()
@@ -303,26 +282,66 @@ mod tests {
         assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
 
         let n = rx_tools.try_recv().expect("tools subscriber receives");
-        assert_eq!(n.method, "notifications/tools/list_changed");
+        assert_eq!(
+            wire(&n),
+            json!({ "method": "notifications/tools/list_changed" })
+        );
         assert!(
             rx_res.try_recv().is_err(),
             "a resources-only subscriber MUST NOT receive tools/list_changed"
         );
     }
 
+    /// Each topic is published as the notification of that topic, to the
+    /// subscriptions that asked for it and to no other.
+    #[test]
+    fn each_topic_is_published_as_its_own_notification() {
+        let reg = SubscriptionRegistry::new();
+        let topics = [
+            (
+                NotificationTopic::ToolsListChanged,
+                tools_only(),
+                "notifications/tools/list_changed",
+            ),
+            (
+                NotificationTopic::PromptsListChanged,
+                SubscriptionFilter {
+                    prompts_list_changed: true,
+                    ..SubscriptionFilter::default()
+                },
+                "notifications/prompts/list_changed",
+            ),
+            (
+                NotificationTopic::ResourcesListChanged,
+                SubscriptionFilter {
+                    resources_list_changed: true,
+                    ..SubscriptionFilter::default()
+                },
+                "notifications/resources/list_changed",
+            ),
+        ];
+        let mut listeners = Vec::new();
+        for (_, filter, _) in &topics {
+            let (tx, rx) = ch();
+            reg.register(filter.clone(), tx);
+            listeners.push(rx);
+        }
+
+        for (index, (topic, _, method)) in topics.iter().enumerate() {
+            assert_eq!(reg.publish_topic(*topic), 1, "{method}");
+            for (listener, rx) in listeners.iter_mut().enumerate() {
+                let received = rx.try_recv().ok().map(|n| wire(&n));
+                let expected = (listener == index).then(|| json!({ "method": method }));
+                assert_eq!(received, expected, "{method} read by listener {listener}");
+            }
+        }
+    }
+
     #[test]
     fn resource_updated_only_for_named_uris() {
         let reg = SubscriptionRegistry::new();
         let (tx, mut rx) = ch();
-        let id = serde_json::json!("sub-a");
-        reg.register(
-            id.clone(),
-            SubscriptionFilter {
-                resource_subscriptions: vec!["history://recent".to_string()],
-                ..SubscriptionFilter::default()
-            },
-            tx,
-        );
+        reg.register(watching("history://recent"), tx);
 
         assert_eq!(reg.publish_resource_updated("health://server"), 0);
         assert!(
@@ -332,27 +351,31 @@ mod tests {
 
         assert_eq!(reg.publish_resource_updated("history://recent"), 1);
         let n = rx.try_recv().expect("subscribed URI is delivered");
-        assert_eq!(n.method, "notifications/resources/updated");
-        let params = n.params.expect("params present");
-        assert_eq!(params["uri"], "history://recent");
-        assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], id);
+        // The registry names no subscription: the id is written by whoever
+        // reads the channel, for the request it serves.
+        assert_eq!(
+            wire(&n),
+            json!({
+                "method": "notifications/resources/updated",
+                "params": { "uri": "history://recent" },
+            })
+        );
     }
 
     #[test]
     fn remove_for_tx_drops_every_subscription_of_that_session() {
         let reg = SubscriptionRegistry::new();
-        let (tx_a, _rx_a) = ch();
-        let (tx_b, _rx_b) = ch();
-        reg.register(serde_json::json!(1), tools_only(), tx_a.clone());
+        let (tx_a, mut rx_a) = ch();
+        let (tx_b, mut rx_b) = ch();
+        reg.register(tools_only(), tx_a.clone());
         reg.register(
-            serde_json::json!(2),
             SubscriptionFilter {
                 prompts_list_changed: true,
                 ..SubscriptionFilter::default()
             },
             tx_a.clone(),
         );
-        reg.register(serde_json::json!(3), tools_only(), tx_b);
+        reg.register(tools_only(), tx_b);
 
         assert_eq!(reg.len(), 3);
         assert_eq!(reg.remove_for_tx(&tx_a), 2);
@@ -361,35 +384,36 @@ mod tests {
         // FIND-036's guarantee, carried over from the deleted per-session
         // `resources/subscribe` map: the survivor must be B's. A count
         // alone would be satisfied by dropping B and keeping one of A's.
-        assert!(reg.filter_of(&serde_json::json!(1)).is_none());
-        assert!(reg.filter_of(&serde_json::json!(2)).is_none());
+        assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
+        assert_eq!(reg.publish_topic(NotificationTopic::PromptsListChanged), 0);
         assert!(
-            reg.filter_of(&serde_json::json!(3)).is_some(),
+            rx_b.try_recv().is_ok(),
             "tearing down session A must not touch session B"
         );
+        assert!(rx_a.try_recv().is_err(), "A's subscriptions are gone");
     }
 
     #[test]
     fn closed_channels_are_pruned_on_publish() {
         let reg = SubscriptionRegistry::new();
         let (tx, rx) = ch();
-        reg.register(serde_json::json!(1), tools_only(), tx);
+        reg.register(tools_only(), tx);
         drop(rx);
 
         assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 0);
         assert_eq!(reg.len(), 0, "a dead subscription must be pruned");
     }
 
-    /// Two connections may each hold a subscription under the same id: a
-    /// client chooses the id of its request. The end of one connection
-    /// prunes its subscription and leaves the other's alone.
+    /// Two connections may each hold a subscription under the same request
+    /// id, which a client chooses, and to the same things. The end of one
+    /// connection prunes its subscription and leaves the other's alone.
     #[test]
-    fn a_dead_subscription_is_pruned_without_the_live_one_of_the_same_id() {
+    fn a_dead_subscription_is_pruned_without_the_live_one_like_it() {
         let reg = SubscriptionRegistry::new();
         let (tx_gone, rx_gone) = ch();
         let (tx_live, mut rx_live) = ch();
-        reg.register(serde_json::json!(1), tools_only(), tx_gone);
-        reg.register(serde_json::json!(1), tools_only(), tx_live);
+        reg.register(tools_only(), tx_gone);
+        reg.register(tools_only(), tx_live);
         drop(rx_gone);
 
         assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
@@ -402,6 +426,23 @@ mod tests {
             "the live subscription is still served"
         );
         assert!(rx_live.try_recv().is_ok());
+    }
+
+    /// A subscription that does not read loses what does not fit its queue,
+    /// and stays: it is its client's to refresh, and it is not dead.
+    #[test]
+    fn a_full_channel_loses_the_publication_and_keeps_the_subscription() {
+        let reg = SubscriptionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        reg.register(tools_only(), tx);
+
+        assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
+        assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 0);
+        assert_eq!(reg.len(), 1, "a slow subscription is not a dead one");
+
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(reg.publish_topic(NotificationTopic::ToolsListChanged), 1);
     }
 
     #[test]
@@ -425,16 +466,8 @@ mod tests {
         let reg = SubscriptionRegistry::new();
         let (tx1, _rx1) = ch();
         let (tx2, _rx2) = ch();
+        reg.register(watching("history://recent"), tx1);
         reg.register(
-            serde_json::json!(1),
-            SubscriptionFilter {
-                resource_subscriptions: vec!["history://recent".to_string()],
-                ..SubscriptionFilter::default()
-            },
-            tx1,
-        );
-        reg.register(
-            serde_json::json!(2),
             SubscriptionFilter {
                 resource_subscriptions: vec![
                     "history://recent".to_string(),
@@ -450,43 +483,6 @@ mod tests {
                 "health://server".to_string(),
                 "history://recent".to_string()
             ]
-        );
-    }
-
-    #[test]
-    fn filter_of_returns_the_registered_filter() {
-        let reg = SubscriptionRegistry::new();
-        let (tx, _rx) = ch();
-        let id = serde_json::json!(42);
-        reg.register(id.clone(), tools_only(), tx);
-        assert_eq!(reg.filter_of(&id), Some(tools_only()));
-        assert_eq!(reg.filter_of(&serde_json::json!(1042)), None);
-    }
-
-    /// MCP 2026-07-28: the subscription id is not an independent
-    /// identifier space — it is byte-for-byte the JSON-RPC `id` of the
-    /// `subscriptions/listen` request. A STRING id must survive as a
-    /// string, which a server-minted `u64` could never represent.
-    #[test]
-    fn registered_id_is_the_request_id_verbatim_including_strings() {
-        let reg = SubscriptionRegistry::new();
-        let (tx, mut rx) = ch();
-        let id = serde_json::json!("listen-7f3a");
-        reg.register(
-            id.clone(),
-            SubscriptionFilter {
-                resource_subscriptions: vec!["history://recent".to_string()],
-                ..SubscriptionFilter::default()
-            },
-            tx,
-        );
-
-        assert_eq!(reg.publish_resource_updated("history://recent"), 1);
-        let n = rx.try_recv().expect("subscriber receives");
-        let params = n.params.expect("params present");
-        assert_eq!(
-            params["_meta"][META_SUBSCRIPTION_ID], id,
-            "the correlation id must be the request id verbatim"
         );
     }
 }

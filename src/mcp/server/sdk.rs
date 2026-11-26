@@ -2,11 +2,13 @@
 //!
 //! The SDK owns the wire: JSON-RPC framing, the per-request `_meta` envelope
 //! and its validation, the protocol revision check, the transports. This
-//! module is the only one that implements a trait of the SDK or reads one of
-//! its messages. One other names an `rmcp` type: `transport/http.rs`, which
-//! mounts the SDK's Streamable HTTP service around the handler built here
-//! (`tests/architecture_rules.rs` holds the rest of the crate to that). This
-//! module implements the SDK's
+//! module is the only one that implements a trait of the SDK or reads what a
+//! client sent through it. One other drives the SDK: `transport/http.rs`,
+//! which mounts its Streamable HTTP service around the handler built here.
+//! The SDK's model of the protocol (`rmcp::model`: data, which runs nothing)
+//! is named by a closed list of files besides, and
+//! `tests/architecture_rules.rs` holds the crate to both. This module
+//! implements the SDK's
 //! `ServerHandler` by handing each request to the application handler
 //! `McpServer` already has for it (`handle_tools_call`, `handle_discover`, …)
 //! and translating what comes back into the SDK's model.
@@ -69,14 +71,11 @@ use tracing::{Instrument, Span, debug, error, warn};
 
 use super::McpServer;
 use crate::domain::Principal;
-use crate::mcp::protocol::{
-    JsonRpcError, JsonRpcNotification, JsonRpcResponse, SERVER_NAME, SERVER_VERSION,
-};
+use crate::mcp::notifications::{Inbox, Outbox};
+use crate::mcp::protocol::{JsonRpcError, JsonRpcResponse, SERVER_NAME, SERVER_VERSION};
 use crate::mcp::request_meta::{RequestMeta, keys};
 use crate::mcp::session_context::SessionContext;
-use crate::mcp::subscriptions::{
-    NotificationTopic, SubscriptionFilter as RegistryFilter, SubscriptionRegistry,
-};
+use crate::mcp::subscriptions::{SubscriptionFilter as RegistryFilter, SubscriptionRegistry};
 
 /// The revisions the SDK may serve. One entry, by the owner's rule: this
 /// server speaks MCP 2026-07-28 and nothing older. The SDK refuses a request
@@ -110,10 +109,6 @@ const WAITING_REQUESTS_PER_CONNECTION: usize = 16;
 /// The SDK alone reads them. A client that named one could reach no request
 /// by it: its requests are known by the ids it chose itself.
 const OWN_ID_PREFIX: &str = "bridge-mcp/request/";
-
-/// Method of the notification `SubscriptionRegistry` publishes for a watched
-/// resource. Pinned against the registry's own constructor by a test.
-const RESOURCE_UPDATED_METHOD: &str = "notifications/resources/updated";
 
 /// The handshake of the older revisions, which this server refuses.
 const INITIALIZE_METHOD: &str = "initialize";
@@ -284,7 +279,7 @@ impl BridgeHandler {
         &self,
         caller: &Principal,
         context: &RequestContext<RoleServer>,
-        notification_tx: mpsc::Sender<JsonRpcNotification>,
+        notification_tx: Outbox,
     ) -> SessionContext {
         let mut params = Map::new();
         if let Ok(meta) = serde_json::to_value(&context.meta) {
@@ -902,21 +897,10 @@ fn into_call_tool_response(response: JsonRpcResponse) -> Result<CallToolResponse
     decoded.map_err(|error| invalid_result(&error))
 }
 
-/// Hand one notification of a request's channel to the SDK peer.
-/// Returns `false` once the peer no longer takes notifications.
-async fn forward(peer: &Peer<RoleServer>, notification: JsonRpcNotification) -> bool {
-    let mut encoded = Map::new();
-    encoded.insert("method".to_owned(), Value::String(notification.method));
-    if let Some(params) = notification.params {
-        encoded.insert("params".to_owned(), params);
-    }
-    match serde_json::from_value::<ServerNotification>(Value::Object(encoded)) {
-        Ok(notification) => peer.send_notification(notification).await.is_ok(),
-        Err(error) => {
-            warn!(%error, "a notification does not fit the protocol model; dropped");
-            true
-        }
-    }
+/// Hand one notification of a request's channel to the SDK peer. A peer
+/// that no longer takes notifications loses it: its client is gone.
+async fn forward(peer: &Peer<RoleServer>, notification: ServerNotification) {
+    let _ = peer.send_notification(notification).await;
 }
 
 /// Forward to its caller what a request queues for it, until `answered` is
@@ -929,10 +913,10 @@ async fn forward(peer: &Peer<RoleServer>, notification: JsonRpcNotification) -> 
 /// must not keep the request open.
 async fn forward_until(
     peer: &Peer<RoleServer>,
-    mut notifications: mpsc::Receiver<JsonRpcNotification>,
+    mut notifications: Inbox,
     answered: &CancellationToken,
     cancelled: &CancellationToken,
-) -> Option<mpsc::Receiver<JsonRpcNotification>> {
+) -> Option<Inbox> {
     let forwarding = async move {
         loop {
             tokio::select! {
@@ -962,31 +946,16 @@ fn registry_filter(accepted: &SubscriptionFilter) -> RegistryFilter {
     }
 }
 
-/// Hand one publication of the registry to the subscription stream. Returns
-/// `false` once the stream is closed.
-async fn deliver(sink: &SubscriptionSink, notification: JsonRpcNotification) -> bool {
-    let method = notification.method.as_str();
-    let sent = if method == NotificationTopic::ToolsListChanged.method() {
-        sink.notify_tool_list_changed().await
-    } else if method == NotificationTopic::PromptsListChanged.method() {
-        sink.notify_prompt_list_changed().await
-    } else if method == NotificationTopic::ResourcesListChanged.method() {
-        sink.notify_resource_list_changed().await
-    } else if method == RESOURCE_UPDATED_METHOD {
-        let uri = notification
-            .params
-            .as_ref()
-            .and_then(|params| params.get("uri"))
-            .and_then(Value::as_str);
-        let Some(uri) = uri else {
-            return true;
-        };
-        sink.notify_resource_updated(uri).await
-    } else {
-        debug!(method, "not a subscription notification; dropped");
-        return true;
-    };
-    match sent {
+/// Hand one publication of the registry to the subscription stream, which
+/// names the subscription in it. Returns `false` once the stream no longer
+/// takes it.
+///
+/// The registry publishes for a subscription only what its filter accepted,
+/// and the sink refuses anything else: a refusal ends the stream like a
+/// closed one, since what the registry holds for it is no longer what the
+/// client was acknowledged.
+async fn deliver(sink: &SubscriptionSink, notification: ServerNotification) -> bool {
+    match sink.send(notification).await {
         Ok(()) => true,
         Err(error) => {
             debug!(%error, "subscription stream no longer takes notifications");
@@ -999,7 +968,7 @@ async fn deliver(sink: &SubscriptionSink, notification: JsonRpcNotification) -> 
 /// it ends: the SDK drops the `listen` future of a client that went away.
 struct Registration<'a> {
     registry: &'a SubscriptionRegistry,
-    notification_tx: mpsc::Sender<JsonRpcNotification>,
+    notification_tx: Outbox,
 }
 
 impl Drop for Registration<'_> {
@@ -1183,17 +1152,16 @@ impl ServerHandler for BridgeHandler {
                 forward_until(&context.peer, notifications, &answered, &context.ct),
             );
 
-            // A call turned into a task leaves a worker holding a sender: its
-            // status notifications follow for as long as the peer takes them.
+            // A call turned into a task leaves a worker holding a sender: the
+            // state of the task follows the answer, until the worker ends
+            // and drops it.
             if let Some(mut notifications) = notifications
                 && !notifications.is_closed()
             {
                 let peer = context.peer.clone();
                 tokio::spawn(async move {
                     while let Some(message) = notifications.recv().await {
-                        if !forward(&peer, message).await {
-                            break;
-                        }
+                        forward(&peer, message).await;
                     }
                 });
             }
@@ -1404,13 +1372,9 @@ impl ServerHandler for BridgeHandler {
     /// what the registry publishes for it, until the client ends it.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         let (notification_tx, mut publications) = mpsc::channel(NOTIFICATION_BUFFER);
-        let subscription_id =
-            serde_json::to_value(client_id(context.request_context())).unwrap_or(Value::Null);
-        self.server.subscriptions.register(
-            subscription_id,
-            registry_filter(context.accepted()),
-            notification_tx.clone(),
-        );
+        self.server
+            .subscriptions
+            .register(registry_filter(context.accepted()), notification_tx.clone());
         let registration = Registration {
             registry: &self.server.subscriptions,
             notification_tx,
@@ -1448,10 +1412,10 @@ mod tests {
 
     use super::super::tests::{create_test_server, test_config};
     use super::*;
-    use crate::mcp::protocol::{
-        JsonRpcNotification, SUPPORTED_PROTOCOL_VERSIONS, TaskNotificationParams,
-    };
+    use crate::mcp::notifications;
+    use crate::mcp::protocol::{SUPPORTED_PROTOCOL_VERSIONS, TaskNotificationParams};
     use crate::mcp::request_meta::keys;
+    use crate::mcp::subscriptions::NotificationTopic;
 
     const WIRE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1757,12 +1721,6 @@ mod tests {
             .map(ProtocolVersion::as_str)
             .collect();
         assert_eq!(served, SUPPORTED_PROTOCOL_VERSIONS);
-    }
-
-    #[test]
-    fn the_resource_update_method_is_the_one_the_registry_publishes() {
-        let published = JsonRpcNotification::resources_updated("metrics://host", &json!(1));
-        assert_eq!(published.method, RESOURCE_UPDATED_METHOD);
     }
 
     #[tokio::test]
@@ -2522,7 +2480,7 @@ mod tests {
         let published = wire.next().await;
         assert_eq!(
             published["method"],
-            json!(NotificationTopic::ToolsListChanged.method()),
+            json!("notifications/tools/list_changed"),
             "{published}"
         );
         assert_eq!(
@@ -5304,13 +5262,12 @@ mod tests {
     }
 
     /// What a client reads of the notification of `params`: the message the
-    /// server builds for it, once through the SDK's model and back.
+    /// server builds for it, as the SDK writes it.
     fn task_notification_as_written(params: &TaskNotificationParams) -> Value {
-        let built = JsonRpcNotification::task_notification(params);
-        let decoded: ServerNotification =
-            serde_json::from_value(json!({ "method": built.method, "params": built.params }))
-                .expect("the notification should fit the model of the SDK");
-        serde_json::to_value(decoded).expect("the SDK should write what it read")
+        notifications::wire(
+            &notifications::task_status(params)
+                .expect("the state of the task should fit the model of the SDK"),
+        )
     }
 
     /// A task fails only when its call is cancelled while it runs, which no

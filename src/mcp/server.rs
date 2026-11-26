@@ -26,6 +26,7 @@ use crate::ssh::SessionManager;
 
 use super::completion_provider::{DefaultCompletionProvider, MAX_COMPLETIONS};
 use super::logger::McpLogger;
+use super::notifications::{self, Outbox};
 use super::progress::ProgressReporter;
 use super::protocol::{RootEntry, RootsListResult};
 use super::request_state::{RequestStateSigner, StateError, params_digest};
@@ -45,8 +46,8 @@ use super::protocol::{
     BUILD_META_KEY, BUILD_REV, CANCELLED_ERROR_CODE, CacheHints, CacheScope, CompletionRef,
     CompletionResult, CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult,
     DISCOVER_TTL_MS, DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon,
-    InputRequiredResult, JsonRpcError, JsonRpcNotification, JsonRpcResponse, LoggingCapability,
-    PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult, PromptsListResult,
+    InputRequiredResult, JsonRpcError, JsonRpcResponse, LoggingCapability, PROTOCOL_VERSION,
+    PromptsCapability, PromptsGetParams, PromptsGetResult, PromptsListResult,
     ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult, ResourcesReadParams,
     ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
     ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams, TaskNotificationParams,
@@ -2179,14 +2180,12 @@ impl McpServer {
         // Create progress reporter if the client sent a progressToken.
         // Use the per-session `notification_tx` only — there is no
         // cross-session fallback (FIND-034 audit 2026-05-09).
-        let progress_reporter = call_params
-            .meta
-            .as_ref()
-            .and_then(|m| m.progress_token.clone())
-            .and_then(|token| {
-                let tx = session.map(|s| s.notification_tx.clone())?;
-                Some(ProgressReporter::new(token, tx, Some(3)))
-            });
+        let progress_reporter = session.and_then(|session| {
+            let token = call_params.meta.as_ref()?.progress_token.as_ref()?;
+            let token = notifications::progress_token(token)?;
+            let tx = session.notification_tx.clone();
+            Some(ProgressReporter::new(token, tx, Some(3)))
+        });
 
         // Destructive-op gate: when `security.require_elicitation_on_destructive`
         // is set, ask the client to confirm via `elicitation/create` before
@@ -2277,7 +2276,7 @@ impl McpServer {
         // level meant `Warning`, so a failing tool logged to a client that
         // had asked for nothing. The task-augmented path deliberately gets
         // no logger: its enclosing request has already returned, so its
-        // progress is reported through `notifications/tasks/status`.
+        // progress is reported through `notifications/tasks`.
         let request_logger: Option<Arc<McpLogger>> = session.and_then(|s| {
             let level = call_params.meta.as_ref().and_then(|m| m.logging_level)?;
             Some(Arc::new(McpLogger::new(
@@ -2553,8 +2552,10 @@ impl McpServer {
         // Emit `notifications/tasks` for the initial non-existent → working
         // transition. The worker emits the matching terminal notification.
         // A `working` task has no payload to carry.
-        let params = TaskNotificationParams::new(task_info.clone(), None);
-        let _ = task_notification_tx.try_send(JsonRpcNotification::task_notification(&params));
+        tell_of_task(
+            &task_notification_tx,
+            &TaskNotificationParams::new(task_info.clone(), None),
+        );
 
         // Propagate the task's cancel_token into the ToolContext so the
         // handler can do clean shutdown (e.g. evicting the SSH connection
@@ -2701,9 +2702,10 @@ impl McpServer {
             // `tasks/get` method." A notification a client must follow with a
             // poll would be a notification that saved nobody anything.
             if let Some(info) = info {
-                let params = TaskNotificationParams::new(info, payload);
-                let msg = JsonRpcNotification::task_notification(&params);
-                let _ = task_notification_tx.try_send(msg);
+                tell_of_task(
+                    &task_notification_tx,
+                    &TaskNotificationParams::new(info, payload),
+                );
             }
         });
 
@@ -3229,6 +3231,24 @@ impl McpServer {
     }
 }
 
+/// Queue the state of a task for the client that started it.
+///
+/// Best effort: a full or closed channel loses the notification, and
+/// `tasks/get` answers the same state. A state that is not a task of the
+/// revision (a completed task without its result) is not sent at all.
+fn tell_of_task(outbox: &Outbox, params: &TaskNotificationParams) {
+    match notifications::task_status(params) {
+        Ok(notification) => {
+            let _ = outbox.try_send(notification);
+        }
+        Err(error) => warn!(
+            %error,
+            task = %params.task.task_id,
+            "the state of a task does not fit the protocol model; not notified"
+        ),
+    }
+}
+
 /// Vendor-namespaced build provenance for `serverInfo._meta`.
 ///
 /// Built through `serde_json::Map` rather than `json!` so the key stays a
@@ -3252,6 +3272,7 @@ mod tests {
         AuditConfig, HttpTransportConfig, LimitsConfig, SecurityConfig, SessionConfig,
         SshConfigDiscovery, ToolGroupsConfig,
     };
+    use crate::mcp::notifications::Inbox;
     use crate::mcp::request_meta::RequestMeta;
     use crate::mcp::subscriptions::SubscriptionFilter;
 
@@ -3312,8 +3333,8 @@ mod tests {
     /// That is why this builds the context from params instead of mutating
     /// one after the fact — a test that mutated would be describing a
     /// lifetime the server no longer has.
-    fn session_declaring(caps: &Value) -> (SessionContext, mpsc::Receiver<JsonRpcNotification>) {
-        let (tx, rx) = mpsc::channel::<JsonRpcNotification>(64);
+    fn session_declaring(caps: &Value) -> (SessionContext, Inbox) {
+        let (tx, rx) = mpsc::channel(64);
         let params = json!({
             "_meta": { "io.modelcontextprotocol/clientCapabilities": caps }
         });
@@ -3324,8 +3345,8 @@ mod tests {
 
     /// A session whose request declares the tasks extension, the way a
     /// client sends it: inside the request's own `_meta`.
-    fn session_declaring_tasks() -> (SessionContext, mpsc::Receiver<JsonRpcNotification>) {
-        let (tx, rx) = mpsc::channel::<JsonRpcNotification>(64);
+    fn session_declaring_tasks() -> (SessionContext, Inbox) {
+        let (tx, rx) = mpsc::channel(64);
         let params = json!({
             "_meta": {
                 "io.modelcontextprotocol/clientCapabilities": {
@@ -3430,10 +3451,10 @@ mod tests {
         );
 
         // The producer the flag promises, exercised end to end.
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         server
             .subscriptions
-            .register(json!(2), watching("history://recent"), tx);
+            .register(watching("history://recent"), tx);
         server.history.record_success("host", "uptime", 0, 5);
         let mut last_revision: u64 = 0;
         assert_eq!(
@@ -3745,7 +3766,7 @@ rbac:
         };
         config.security.require_elicitation_on_destructive = true;
         let (server, _task) = McpServer::new(config);
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false.
 
@@ -4032,7 +4053,7 @@ rbac:
         // advertise elicitation MUST be rejected by the gate before
         // execution.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse.
@@ -5057,7 +5078,7 @@ rbac:
         // is reached VIA mcp_call_tool, the gate still blocks it if the session
         // lacks elicitation support.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse, even through the dispatcher.
@@ -7004,7 +7025,7 @@ rbac:
     #[tokio::test]
     async fn a_long_running_tool_stays_synchronous_for_a_non_declaring_client() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         // A session with NO envelope on this request: the non-declaring case.
         let session = SessionContext::new(Principal::Stdio, tx);
         let params = json!({
@@ -7060,8 +7081,9 @@ rbac:
         while let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
         {
-            if msg.method == "notifications/tasks" {
-                let params = msg.params.expect("a task notification carries params");
+            let msg = notifications::wire(&msg);
+            if msg["method"] == "notifications/tasks" {
+                let params = &msg["params"];
                 if params["taskId"] == task_id.as_str() && params["status"] == "working" {
                     found_working = true;
                     break;
@@ -7401,14 +7423,15 @@ rbac:
             // The tripwire is aimed at `ssh_runbook_execute`, which does
             // report progress and is a candidate to join the list once the
             // elicitation gate speaks MRTR.
+            let n = notifications::wire(&n);
             assert_ne!(
-                n.method, "notifications/progress",
+                n["method"], "notifications/progress",
                 "progress MUST NOT be sent for a task"
             );
-            if n.method == "notifications/tasks" {
-                let params = n.params.expect("params");
+            if n["method"] == "notifications/tasks" {
+                let params = &n["params"];
                 if params["taskId"] == task_id.as_str() && params["status"] != "working" {
-                    terminal = Some(params);
+                    terminal = Some(params.clone());
                     break;
                 }
             }
@@ -8235,10 +8258,10 @@ rbac:
     #[tokio::test]
     async fn test_resource_update_emits_only_to_subscribers_of_that_uri() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, mut rx) = mpsc::channel(8);
         server
             .subscriptions
-            .register(json!(1), watching("history://recent"), tx);
+            .register(watching("history://recent"), tx);
 
         let uris = server.subscriptions.subscribed_resource_uris();
         assert_eq!(uris, vec!["history://recent".to_string()]);
@@ -8255,11 +8278,12 @@ rbac:
         for uri in resource_update_tick(&uris, true) {
             server.subscriptions.publish_resource_updated(&uri);
         }
-        let n = rx
-            .try_recv()
-            .expect("subscriber receives resources/updated");
-        assert_eq!(n.method, "notifications/resources/updated");
-        assert_eq!(n.params.expect("params")["uri"], "history://recent");
+        let n = notifications::wire(
+            &rx.try_recv()
+                .expect("subscriber receives resources/updated"),
+        );
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
 
         // A URI nobody subscribed to reaches nobody.
         assert_eq!(
@@ -8307,10 +8331,10 @@ rbac:
     #[tokio::test]
     async fn test_watch_once_publishes_to_a_live_subscription() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, mut rx) = mpsc::channel(8);
         server
             .subscriptions
-            .register(json!(1), watching("history://recent"), tx);
+            .register(watching("history://recent"), tx);
 
         let mut last_revision = server.history.revision();
 
@@ -8329,11 +8353,12 @@ rbac:
             1,
             "the tick must reach the subscriber via publish_resource_updated"
         );
-        let n = rx
-            .try_recv()
-            .expect("subscriber receives resources/updated");
-        assert_eq!(n.method, "notifications/resources/updated");
-        assert_eq!(n.params.expect("params")["uri"], "history://recent");
+        let n = notifications::wire(
+            &rx.try_recv()
+                .expect("subscriber receives resources/updated"),
+        );
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
 
         // The revision is consumed: with no new command the tick is silent
         // again, which is what keeps an idle bridge quiet.
@@ -8352,10 +8377,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_resource_update_watch_publishes_on_its_interval() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, mut rx) = mpsc::channel(8);
         server
             .subscriptions
-            .register(json!(1), watching("history://recent"), tx);
+            .register(watching("history://recent"), tx);
 
         let handle = server.spawn_resource_update_watch();
 
@@ -8373,9 +8398,9 @@ rbac:
             .await
             .expect("the watch loop must publish within a few intervals")
             .expect("the writer channel stays open");
-        let n = msg;
-        assert_eq!(n.method, "notifications/resources/updated");
-        assert_eq!(n.params.expect("params")["uri"], "history://recent");
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
         handle.abort();
     }
 
@@ -8400,10 +8425,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_global_tasks_starts_and_stops_the_resource_watch() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, mut rx) = mpsc::channel(8);
         server
             .subscriptions
-            .register(json!(1), watching("health://server"), tx);
+            .register(watching("health://server"), tx);
         assert_eq!(
             server.subscriptions.subscribed_resource_uris(),
             vec!["health://server".to_string()],
@@ -8421,9 +8446,9 @@ rbac:
             .await
             .expect("the watch loop must be one of the spawned handles")
             .expect("the writer channel stays open");
-        let n = msg;
-        assert_eq!(n.method, "notifications/resources/updated");
-        assert_eq!(n.params.expect("params")["uri"], "health://server");
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "health://server");
 
         // Exactly what `serve()` does to this vec on shutdown.
         for h in handles {
@@ -8445,13 +8470,12 @@ rbac:
     #[tokio::test]
     async fn test_list_changed_reaches_only_subscribers() {
         let server = create_test_server();
-        let (tx_sub, mut rx_sub) = mpsc::channel::<JsonRpcNotification>(8);
-        let (tx_silent, mut rx_silent) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx_sub, mut rx_sub) = mpsc::channel(8);
+        let (tx_silent, mut rx_silent) = mpsc::channel(8);
         // A live session that never sent subscriptions/listen.
         let _session_silent = SessionContext::new(Principal::Stdio, tx_silent);
 
         server.subscriptions.register(
-            json!(1),
             SubscriptionFilter {
                 tools_list_changed: true,
                 ..SubscriptionFilter::default()
@@ -8466,8 +8490,8 @@ rbac:
             1
         );
 
-        let n = rx_sub.try_recv().expect("subscriber receives its topic");
-        assert_eq!(n.method, "notifications/tools/list_changed");
+        let n = notifications::wire(&rx_sub.try_recv().expect("subscriber receives its topic"));
+        assert_eq!(n["method"], "notifications/tools/list_changed");
         assert!(
             rx_silent.try_recv().is_err(),
             "a session that never sent subscriptions/listen MUST receive nothing"
@@ -9010,7 +9034,7 @@ rbac:
     #[tokio::test]
     async fn test_tool_context_capability_flags_come_from_request_meta() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let base = SessionContext::new(Principal::Stdio, tx);
         // No `initialize` ever ran.
         assert!(!base.supports_elicitation());
@@ -9050,7 +9074,7 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let base = SessionContext::new(Principal::Stdio, tx);
         // No handshake: `runtime_max_output` was never written.
         assert!(base.runtime_max_output.read().await.is_none());
@@ -9082,7 +9106,7 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let base = SessionContext::new(Principal::Stdio, tx);
         // Explicit operator action (`ssh_config_set`) wins over the profile.
         *base.runtime_max_output.write().await = Some(9999);
@@ -9114,7 +9138,7 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+        let (tx, _rx) = mpsc::channel(8);
         let session_ctx = SessionContext::new(Principal::Stdio, tx);
 
         let ctx = server

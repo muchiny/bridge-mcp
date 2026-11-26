@@ -19,9 +19,9 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 
-use super::protocol::JsonRpcNotification;
+use super::notifications::Outbox;
 use super::request_meta::RequestMeta;
 use crate::domain::Principal;
 
@@ -36,7 +36,7 @@ pub struct SessionContext {
     /// asked for, the status of a task it started): a channel of its own,
     /// forwarded to the client that made the request and to no other
     /// (FIND-034, audit 2026-05-09).
-    pub notification_tx: mpsc::Sender<JsonRpcNotification>,
+    pub notification_tx: Outbox,
     /// Runtime override for `max_output_chars`, shared by the requests of
     /// one connection and read by `create_tool_context` (FIND-033).
     pub runtime_max_output: Arc<RwLock<Option<usize>>>,
@@ -53,7 +53,7 @@ impl SessionContext {
     /// A bundle for a request of `principal`, with no envelope and an output
     /// limit of its own, whose notifications go to `notification_tx`.
     #[must_use]
-    pub fn new(principal: Principal, notification_tx: mpsc::Sender<JsonRpcNotification>) -> Self {
+    pub fn new(principal: Principal, notification_tx: Outbox) -> Self {
         Self {
             principal,
             notification_tx,
@@ -141,10 +141,12 @@ impl SessionContext {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+
     use super::*;
 
-    fn dummy_writer_tx() -> mpsc::Sender<JsonRpcNotification> {
-        let (tx, _rx) = mpsc::channel::<JsonRpcNotification>(8);
+    fn dummy_writer_tx() -> Outbox {
+        let (tx, _rx) = mpsc::channel(8);
         tx
     }
 

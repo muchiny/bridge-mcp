@@ -23,7 +23,7 @@ use bridge_mcp::mcp::session_context::SessionContext;
 
 use bridge_mcp::config::Config;
 use bridge_mcp::mcp::McpServer;
-use bridge_mcp::mcp::protocol::JsonRpcNotification;
+use rmcp::model::{CustomNotification, ServerNotification};
 use serde_json::json;
 use tokio::sync::{RwLock, mpsc};
 
@@ -87,23 +87,23 @@ async fn notification_tx_does_not_cross_sessions() {
     let _server = Arc::new(server);
 
     // One (tx, rx) per client, as the SDK binding allocates them.
-    let (tx_a, mut rx_a) = mpsc::channel::<JsonRpcNotification>(8);
-    let (tx_b, mut rx_b) = mpsc::channel::<JsonRpcNotification>(8);
+    let (tx_a, mut rx_a) = mpsc::channel::<ServerNotification>(8);
+    let (tx_b, mut rx_b) = mpsc::channel::<ServerNotification>(8);
+    let sentinel = |who: &str| {
+        ServerNotification::CustomNotification(CustomNotification::new(
+            "notifications/test",
+            Some(json!({ "who": who })),
+        ))
+    };
 
     // Send a sentinel notification to A only.
-    tx_a.send(bridge_mcp::mcp::protocol::JsonRpcNotification {
-        jsonrpc: "2.0".to_string(),
-        method: "notifications/test".to_string(),
-        params: Some(serde_json::json!({"who": "A"})),
-    })
-    .await
-    .expect("send to A");
+    tx_a.send(sentinel("A")).await.expect("send to A");
 
     // A's channel observes the message; B's does not.
     let msg_a = rx_a.try_recv().expect("A receives its own notification");
-    let n = msg_a;
-    assert_eq!(n.method, "notifications/test");
-    assert_eq!(n.params.unwrap()["who"], "A");
+    let n = serde_json::to_value(&msg_a).expect("a notification is JSON");
+    assert_eq!(n["method"], "notifications/test");
+    assert_eq!(n["params"]["who"], "A");
 
     // CRITICAL: nothing should be on B's channel — the per-session
     // fanout must NOT cross-deliver to a different session.
@@ -116,16 +116,10 @@ async fn notification_tx_does_not_cross_sessions() {
     drop(tx_a);
     assert!(rx_a.try_recv().is_err()); // channel closed/empty
     // B remains usable.
-    tx_b.send(bridge_mcp::mcp::protocol::JsonRpcNotification {
-        jsonrpc: "2.0".to_string(),
-        method: "notifications/test".to_string(),
-        params: Some(serde_json::json!({"who": "B"})),
-    })
-    .await
-    .expect("send to B");
+    tx_b.send(sentinel("B")).await.expect("send to B");
     let msg_b = rx_b.try_recv().expect("B still works");
-    let n = msg_b;
-    assert_eq!(n.params.unwrap()["who"], "B");
+    let n = serde_json::to_value(&msg_b).expect("a notification is JSON");
+    assert_eq!(n["params"]["who"], "B");
 }
 
 /// `FIND-036`'s 2026-07-28 replacement. The per-URI `resources/subscribe`
@@ -144,25 +138,32 @@ async fn subscriptions_are_removed_per_session_channel() {
     use bridge_mcp::mcp::subscriptions::{SubscriptionFilter, SubscriptionRegistry};
 
     let registry = SubscriptionRegistry::new();
-    let (tx_a, _rx_a) = mpsc::channel::<JsonRpcNotification>(8);
-    let (tx_b, _rx_b) = mpsc::channel::<JsonRpcNotification>(8);
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
 
     let watching_history = SubscriptionFilter {
         resource_subscriptions: vec!["history://recent".to_string()],
         ..SubscriptionFilter::default()
     };
-    registry.register(json!("a-1"), watching_history.clone(), tx_a.clone());
-    registry.register(json!("b-1"), watching_history, tx_b);
+    registry.register(watching_history.clone(), tx_a.clone());
+    registry.register(watching_history, tx_b);
 
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.remove_for_tx(&tx_a), 1);
-    assert!(
-        registry.filter_of(&json!("a-1")).is_none(),
-        "A's subscription is gone"
-    );
-    assert!(
-        registry.filter_of(&json!("b-1")).is_some(),
-        "A's teardown must not affect B's subscription"
+    assert_eq!(registry.len(), 1);
+
+    // The survivor is B's: what is published now reaches B and not A.
+    assert_eq!(registry.publish_resource_updated("history://recent"), 1);
+    assert!(rx_a.try_recv().is_err(), "A's subscription is gone");
+    let n = rx_b
+        .try_recv()
+        .expect("A's teardown must not affect B's subscription");
+    assert_eq!(
+        serde_json::to_value(&n).expect("a notification is JSON"),
+        json!({
+            "method": "notifications/resources/updated",
+            "params": { "uri": "history://recent" },
+        })
     );
 }
 
