@@ -234,42 +234,13 @@ impl JsonRpcError {
 // MCP Protocol Types
 // ============================================================================
 
-/// MCP Initialize Request Parameters
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeParams {
-    pub protocol_version: String,
-    pub capabilities: ClientCapabilities,
-    pub client_info: ClientInfo,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct ClientCapabilities {
-    #[serde(default)]
-    pub roots: Option<RootsCapability>,
-    #[serde(default)]
-    pub sampling: Option<Value>,
-    #[serde(default)]
-    pub elicitation: Option<Value>,
-    #[serde(default)]
-    pub extensions: Option<HashMap<String, Value>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RootsCapability {
-    pub list_changed: Option<bool>,
-}
-
+/// What a client says of itself in the `_meta` of a request
+/// (`io.modelcontextprotocol/clientInfo`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub name: String,
-    // A client that omits only `clientInfo.version` used to fail the whole
-    // `InitializeParams` typed deserialize, silently dropping
-    // `capabilities` (elicitation, sampling, roots) with it — see
-    // `McpServer::handle_initialize`. `version` is metadata we log, not
-    // something we validate, so defaulting it to "" keeps the rest of the
-    // client's declared capabilities intact instead of discarding them.
+    // `version` is metadata we log, not something we validate: a client
+    // that omits it is still named.
     #[serde(default)]
     pub version: String,
 }
@@ -1137,36 +1108,6 @@ pub struct JsonRpcNotification {
 pub use super::request_meta::keys::SUBSCRIPTION_ID as META_SUBSCRIPTION_ID;
 
 impl JsonRpcNotification {
-    /// Create a `notifications/tools/list_changed` notification.
-    #[must_use]
-    pub fn tools_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/tools/list_changed".to_string(),
-            params: None,
-        }
-    }
-
-    /// Create a `notifications/prompts/list_changed` notification.
-    #[must_use]
-    pub fn prompts_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/prompts/list_changed".to_string(),
-            params: None,
-        }
-    }
-
-    /// Create a `notifications/resources/list_changed` notification.
-    #[must_use]
-    pub fn resources_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/resources/list_changed".to_string(),
-            params: None,
-        }
-    }
-
     /// Create a `notifications/tasks` notification (MCP 2026-07-28).
     ///
     /// The method name lost its `/status` suffix: 2025-11-25 spelled it
@@ -1787,23 +1728,6 @@ mod tests {
     // ============== MCP Types Serialization Tests ==============
 
     #[test]
-    fn test_initialize_params_deserialization() {
-        let json = json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "roots": {"listChanged": true}
-            },
-            "clientInfo": {
-                "name": "TestClient",
-                "version": "1.0.0"
-            }
-        });
-        let params: InitializeParams = serde_json::from_value(json).unwrap();
-        assert_eq!(params.protocol_version, "2024-11-05");
-        assert_eq!(params.client_info.name, "TestClient");
-    }
-
-    #[test]
     fn test_initialize_result_serialization() {
         let result = InitializeResult {
             protocol_version: PROTOCOL_VERSION.to_string(),
@@ -2238,33 +2162,18 @@ mod tests {
 
     // ============== Notification Tests ==============
 
+    /// A notification has no `id`, and no `params` member when it carries
+    /// none.
     #[test]
-    fn test_notification_tools_list_changed() {
-        let n = JsonRpcNotification::tools_list_changed();
-        assert_eq!(n.jsonrpc, "2.0");
-        assert_eq!(n.method, "notifications/tools/list_changed");
+    fn test_notification_without_params_has_neither_id_nor_params() {
+        let n = JsonRpcNotification {
+            jsonrpc: "2.0".to_string(),
+            method: "notifications/tools/list_changed".to_string(),
+            params: None,
+        };
         let json = serde_json::to_string(&n).unwrap();
         assert!(json.contains("\"method\":\"notifications/tools/list_changed\""));
-        // Notifications MUST NOT have an id field
         assert!(!json.contains("\"id\""));
-    }
-
-    #[test]
-    fn test_notification_prompts_list_changed() {
-        let n = JsonRpcNotification::prompts_list_changed();
-        assert_eq!(n.method, "notifications/prompts/list_changed");
-    }
-
-    #[test]
-    fn test_notification_resources_list_changed() {
-        let n = JsonRpcNotification::resources_list_changed();
-        assert_eq!(n.method, "notifications/resources/list_changed");
-    }
-
-    #[test]
-    fn test_notification_params_omitted_when_none() {
-        let n = JsonRpcNotification::tools_list_changed();
-        let json = serde_json::to_string(&n).unwrap();
         assert!(!json.contains("\"params\""));
     }
 

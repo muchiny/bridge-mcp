@@ -1176,10 +1176,9 @@ impl McpServer {
         // `notifications/resources/updated` to live subscriptions.
         let cleanup_handles = self.spawn_global_tasks();
 
-        // Start config watcher. The watcher holds a closure that reads
-        // the *current* `notification_tx` from the server each time a
-        // reload fires — this keeps A.2 regression-free for stdio
-        // (single session) and A.3 will make it per-session aware.
+        // Start the config watcher. On a reload it publishes
+        // `tools/list_changed` and `resources/list_changed` through the
+        // subscription registry, to the connections that asked for them.
         let _config_watcher = config_path.and_then(|path| self.spawn_config_watcher(path));
 
         info!("Bridge MCP server starting...");
@@ -1698,10 +1697,10 @@ impl McpServer {
 
     /// How many subscriptions are live, across all sessions.
     ///
-    /// Exists so an HTTP test can prove the STREAM GUARD actually fires. That
-    /// guarantee has no other observable: the guard runs on `Drop`, and
-    /// without a count the only way to "test" it would be to assert the guard
-    /// exists, which asserts nothing about whether it runs.
+    /// Exists so an HTTP test can prove that a subscription ends with the
+    /// response stream that carries it. That guarantee has no other
+    /// observable: the registration is dropped when the SDK cancels the
+    /// request, and without a count nothing would show that it was.
     ///
     /// `feature = "http"` as well as `test`: that HTTP test is the only
     /// caller, so a default-feature test build compiled this with nobody
@@ -2000,10 +1999,10 @@ impl McpServer {
     /// message and `data` (`JsonRpcError::initialize_removed`), which is where
     /// the SHOULD above puts it.
     ///
-    /// The requested version is read straight off the raw `Value` rather than
-    /// through `InitializeParams`, so a payload that fails deserialization —
-    /// missing `clientInfo`, missing `capabilities` — still echoes back what
-    /// the client asked for. Nothing here mutates server or session state.
+    /// The requested version is read straight off the raw `Value`, so a
+    /// payload with no `clientInfo` or no `capabilities` is still logged with
+    /// the version its client asked for. Nothing here mutates server or
+    /// session state.
     pub(crate) fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
@@ -2024,20 +2023,10 @@ impl McpServer {
         id: Option<Value>,
         params: Option<&Value>,
     ) -> JsonRpcResponse {
-        use super::registry::tool_group;
         use crate::config::types::ToolListingMode;
 
         let page_size = 50;
         let listing = self.config.read().await.tool_groups.listing;
-
-        // Filtering by annotation hints and tool group
-        let filter_read_only = params
-            .and_then(|p| p.get("readOnlyHint"))
-            .and_then(Value::as_bool);
-        let filter_destructive = params
-            .and_then(|p| p.get("destructiveHint"))
-            .and_then(Value::as_bool);
-        let filter_group = params.and_then(|p| p.get("group")).and_then(|v| v.as_str());
 
         // Progressive mode: only the discovery meta-tools + the generic
         // dispatcher are listed — the full registry (~2K chars of schema
@@ -2055,28 +2044,6 @@ impl McpServer {
         meta_defs.push(super::meta_tools::call_tool_definition());
         meta_defs.extend(all_tools);
         all_tools = meta_defs;
-
-        if let Some(group_name) = filter_group {
-            all_tools.retain(|t| tool_group(&t.name) == group_name);
-        }
-        if let Some(read_only) = filter_read_only {
-            all_tools.retain(|t| {
-                t.annotations
-                    .as_ref()
-                    .and_then(|a| a.read_only_hint)
-                    .unwrap_or(false)
-                    == read_only
-            });
-        }
-        if let Some(destructive) = filter_destructive {
-            all_tools.retain(|t| {
-                t.annotations
-                    .as_ref()
-                    .and_then(|a| a.destructive_hint)
-                    .unwrap_or(false)
-                    == destructive
-            });
-        }
 
         // Cursor-based pagination (only when cursor is provided)
         let cursor = params
@@ -8697,69 +8664,6 @@ rbac:
         assert!(tools.len() > 50);
         // And no nextCursor
         assert!(result.get("nextCursor").is_none() || result["nextCursor"].is_null());
-    }
-
-    #[tokio::test]
-    async fn test_tools_list_filter_by_group() {
-        let server = create_test_server();
-
-        let params = json!({ "group": "docker" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_ne!(tools.first(), None);
-        for tool in tools {
-            let name = tool["name"].as_str().unwrap();
-            assert!(
-                name.starts_with("ssh_docker"),
-                "Expected docker tool, got {name}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_tools_list_filter_read_only() {
-        let server = create_test_server();
-
-        let params = json!({ "readOnlyHint": true });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_ne!(tools.first(), None);
-        for tool in tools {
-            let read_only = tool["annotations"]["readOnlyHint"]
-                .as_bool()
-                .unwrap_or(false);
-            assert!(read_only, "Tool {} not read-only", tool["name"]);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_tools_list_filter_destructive() {
-        let server = create_test_server();
-
-        let params = json!({ "destructiveHint": true });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        for tool in tools {
-            let destructive = tool["annotations"]["destructiveHint"]
-                .as_bool()
-                .unwrap_or(false);
-            assert!(destructive, "Tool {} not destructive", tool["name"]);
-        }
     }
 
     // ============== Request Routing Coverage ==============

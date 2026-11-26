@@ -228,6 +228,55 @@ fn ports_must_not_import_cli() {
 
 // ─── Sanity checks ─────────────────────────────────────────────────
 
+// ─── SDK boundary ──────────────────────────────────────────────────
+
+/// The official SDK (`rmcp`) is named by two files and no other:
+/// `src/mcp/server/sdk.rs`, which binds the server to it, and
+/// `src/mcp/transport/http.rs`, which mounts its Streamable HTTP service
+/// around the handler `sdk.rs` builds. The rest of the crate speaks the
+/// server's own model, so a new version of the SDK is a change to those two.
+///
+/// Unlike the rules above this one reads every line of code, not only the
+/// `use` lines: an inline `rmcp::…` path counts.
+#[test]
+fn the_sdk_is_named_only_by_its_binding_and_the_http_transport() {
+    const NAMING_THE_SDK: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transport/http.rs"];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let names_the_sdk = |file: &Path| {
+        let content = std::fs::read_to_string(file).expect("failed to read a source file");
+        content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                let code = line.trim_start();
+                !code.starts_with("//") && code.contains("rmcp::")
+            })
+            .map(|(index, line)| (index + 1, line.trim().to_string()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut violations = BTreeMap::new();
+    for file in collect_rs_files(&root.join("src")) {
+        let relative = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let found = names_the_sdk(&file);
+        if NAMING_THE_SDK.contains(&relative.as_str()) {
+            // The control: the scan does see the SDK where it is named.
+            assert!(!found.is_empty(), "{relative} no longer names the SDK");
+        } else if !found.is_empty() {
+            violations.insert(relative, found);
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "The SDK must be named only by its binding and the HTTP transport:\n{}",
+        format_violations(&violations)
+    );
+}
+
 #[test]
 fn architecture_file_counts_sanity_check() {
     let domain_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/domain");

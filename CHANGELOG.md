@@ -173,12 +173,17 @@ refused over HTTP. What a client sees change is listed under Changed.
     request after those, and whatever follows it, is read when one of them
     is over. A client that reads its answers does not meet that bound; one
     that writes requests without reading their answers is no longer read
-    from, where 8.0.0 stopped at its 100 queued answers.
+    from, where 8.0.0 stopped at its 100 queued answers. Past that bound a
+    cancellation waits like any other line: it is behind the request that
+    waits, and is read when one of the requests in flight is over.
   - A connection holds at most 16 subscriptions open. One more is answered
-    `-32600`, before anything is acknowledged. 8.0.0 set no limit.
+    `-32600`, before anything is acknowledged. 8.0.0 set no limit. Over
+    HTTP a subscription is a request of its own, and their number is not
+    bounded, as in 8.0.0.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
-    as an answer under that id would read as the answer of the first.
+    as an answer under that id would read as the answer of the first. The
+    id of a cancelled request is free again once its handler has returned.
   - When the client closes its side, the calls in flight have 5 s to answer
     (2 s in 8.0.0), then they are cancelled; 8.0.0 left them running until
     the process ended. Subscriptions end at once and are not answered.
@@ -233,6 +238,12 @@ refused over HTTP. What a client sees change is listed under Changed.
     `SubscriptionRegistry::register` and `remove_for_tx`, `McpLogger::new`
     and `ProgressReporter::new`: send `notification` where 8.0.0 sent
     `WriterMessage::Notification(notification)`.
+  - What nothing called any more: `protocol::InitializeParams` (and its
+    re-export at the crate root), `ClientCapabilities` and
+    `RootsCapability`, the params of the `initialize` this server refuses,
+    and `JsonRpcNotification::{tools_list_changed, prompts_list_changed,
+    resources_list_changed}`: a list change is published through the
+    subscription registry, which builds its own notification.
 - **The fuzz targets `fuzz_jsonrpc_parse` and `fuzz_completions_params`
   write to a connection served like stdio**, where they called the removed
   parser and dispatcher. The first now checks that no line makes the

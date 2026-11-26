@@ -1378,15 +1378,16 @@ impl InFlightCall {
 
 /// The tool calls this server has dispatched and not yet seen finish.
 ///
-/// **Why a new registry and not one of the four that already exist**, each
+/// **Why a new registry and not one of those that already exist**, each
 /// measured before this was written:
 ///
-/// - [`ActiveRequests`] is the closest skeleton and the wrong one twice over.
-///   It maps a request id to a `CancellationToken` and carries no tool name,
-///   no host and no arguments; and it is **per session** by a deliberate
-///   security fix (FIND-038, see its own doc), so it is unreachable from
-///   [`McpServer::serve`] and must not be promoted to a singleton to make it
-///   reachable.
+/// - The cancellation tokens of the requests in flight are the closest
+///   skeleton and the wrong one twice over. They map a request id to a
+///   `CancellationToken` and carry no tool name, no host and no arguments;
+///   and they are **per connection** by a deliberate security fix (FIND-038;
+///   the SDK keeps them inside the loop serving each connection), so they
+///   are unreachable from [`McpServer::serve`] and must not be promoted to a
+///   singleton to make them reachable.
 /// - `TaskStore` is global and reachable, but covers only the calls promoted
 ///   to `io.modelcontextprotocol/tasks`, and `create_task` takes no arguments
 ///   at all, so it stores neither a tool nor a host.
@@ -1401,14 +1402,13 @@ impl InFlightCall {
 /// `std::sync::Mutex`, not tokio's, for that last reason stated positively:
 /// the lock is held for a hashmap insert, remove or drain and nothing else, no
 /// `.await` is taken inside the critical section, and therefore the shutdown
-/// snapshot **cannot park**. Same choice and same justification as
-/// [`ActiveRequests`].
+/// snapshot **cannot park**.
 #[derive(Clone, Default)]
 pub(crate) struct InFlightCalls {
     calls: Arc<std::sync::Mutex<std::collections::HashMap<u64, InFlightCall>>>,
     /// Source of the keys. A counter and not the JSON-RPC `id`, which is
-    /// caller-chosen, not unique across sessions (`ActiveRequests`' doc says
-    /// so) and absent entirely from the tasks worker.
+    /// caller-chosen, not unique across sessions and absent entirely from the
+    /// tasks worker.
     next_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1449,9 +1449,7 @@ impl InFlightCalls {
     ///
     /// This **is** the claim: `HashMap::remove` returns the entry, so of the
     /// two racers — the handler finishing and the shutdown snapshot — exactly
-    /// one can be handed it, and the other gets `None`. The pattern is
-    /// `ActiveRequests::cancel`'s, whose doc states the same property ("the
-    /// map entry is removed atomically with the cancel signal").
+    /// one can be handed it, and the other gets `None`.
     fn take(&self, id: u64) -> Option<InFlightCall> {
         self.lock().remove(&id)
     }
@@ -1473,9 +1471,8 @@ impl InFlightCalls {
 
     /// The map, with a poisoned lock recovered rather than tolerated.
     ///
-    /// [`ActiveRequests`] answers a poisoned lock with `if let Ok(..)`, which
-    /// silently does nothing. That is right for a cancellation — losing one
-    /// is not worth a panic — and wrong here: a `PoisonError` would retire
+    /// Answering a poisoned lock with `if let Ok(..)`, which silently does
+    /// nothing, would be wrong here: a `PoisonError` would retire
     /// this registry permanently, and a registry that is permanently empty
     /// writes no shutdown lines and reports success by writing nothing. So
     /// the guard is taken back out of the poison, which is also what
@@ -1486,7 +1483,7 @@ impl InFlightCalls {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// How many calls are registered. Test helper, like `ActiveRequests::len`.
+    /// How many calls are registered. Test helper.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()

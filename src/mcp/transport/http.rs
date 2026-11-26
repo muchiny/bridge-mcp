@@ -2195,19 +2195,16 @@ mod tests {
         );
     }
 
-    /// THE STREAM GUARD FIRES. Dropping the response body drops the
-    /// subscription.
-    ///
-    /// This is the guarantee the migration notes said had to be owned by the
-    /// stream rather than by the handler, and it has no observable other than
-    /// the registry count — the guard runs on `Drop`, so asserting that the
-    /// guard EXISTS asserts nothing about whether it RUNS.
+    /// Dropping the response body drops the subscription: the SDK cancels
+    /// the request whose stream its client left, and the handler holding the
+    /// subscription returns. It has no observable other than the registry
+    /// count.
     ///
     /// Three measurement points, because fewer would not separate the
     /// failure modes: zero before (the fixture is clean), one while the
-    /// stream is live (registration happened at all), zero after the drop
-    /// (the guard fired). Asserting only the last is satisfied by a server
-    /// that never registered anything.
+    /// stream is live (registration happened at all), zero after the drop.
+    /// Asserting only the last is satisfied by a server that never
+    /// registered anything.
     #[tokio::test]
     async fn test_dropping_the_listen_stream_drops_the_subscription() {
         use tokio_stream::StreamExt as _;
@@ -2236,15 +2233,17 @@ mod tests {
         );
 
         drop(body);
-        // The guard runs on drop of the stream the closure captured it into;
-        // yield so the drop is observed before the assertion.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        assert_eq!(
-            server.live_subscription_count(),
-            0,
+        // The cancellation crosses the SDK and the handler before the
+        // registration is dropped: wait for it, up to a deadline.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while server.live_subscription_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
             "dropping the stream must drop the subscription, or a disconnected \
-             client's filter keeps matching forever"
+             client's filter keeps matching forever",
         );
     }
 

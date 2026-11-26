@@ -131,9 +131,9 @@ pub use mcp::resources::{
 // and those are what the fuzz targets need.
 #[doc(hidden)]
 pub use mcp::protocol::{
-    CompletionsCompleteParams, ElicitationCreateParams, ElicitationCreateResult, InitializeParams,
-    PromptsGetParams, ResourcesReadParams, SamplingCreateMessageParams,
-    SamplingCreateMessageResult, TaskCancelParams, TaskGetParams,
+    CompletionsCompleteParams, ElicitationCreateParams, ElicitationCreateResult, PromptsGetParams,
+    ResourcesReadParams, SamplingCreateMessageParams, SamplingCreateMessageResult,
+    TaskCancelParams, TaskGetParams,
 };
 
 #[cfg(all(
