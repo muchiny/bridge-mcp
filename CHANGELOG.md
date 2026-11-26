@@ -303,6 +303,12 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Fixed
 
+- **The telnet login sent `[REDACTED]` as the password.** A configured
+  password is held in a type that prints as `[REDACTED]` wherever it is
+  written, and the telnet adapter built its login from what the type prints:
+  the device was sent those ten characters, and no telnet host with a password
+  of its own could be logged in to. The login now sends the configured
+  password. `telnet` is a cargo feature that no release binary is built with.
 - **CORS answered for the last entry of `http.allowed_origins` only.** Each
   entry replaced the one before it, so `Access-Control-Allow-Origin` always
   named the last origin of the list (`https://[::1]` with the default list),

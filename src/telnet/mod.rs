@@ -81,13 +81,13 @@ impl TelnetConnection {
             host_config.port
         };
 
-        let password = match &host_config.auth {
-            crate::config::AuthConfig::Password { password } => password.to_string(),
-            _ => {
-                return Err(BridgeError::Config(format!(
-                    "Telnet host '{host_name}' requires password authentication"
-                )));
-            }
+        // The secret itself, borrowed for the one write that needs it. What a
+        // `RedactedSecret` prints is `[REDACTED]`, which is no password: a
+        // login built from `to_string()` sent those ten characters.
+        let crate::config::AuthConfig::Password { password } = &host_config.auth else {
+            return Err(BridgeError::Config(format!(
+                "Telnet host '{host_name}' requires password authentication"
+            )));
         };
 
         let addr = format!("{}:{port}", host_config.hostname);
@@ -129,7 +129,7 @@ impl TelnetConnection {
             .map_err(|e| BridgeError::SshExec {
                 reason: format!("Telnet password prompt not received: {e}"),
             })?;
-        conn.write_line(&password)
+        conn.write_line(password.as_str())
             .await
             .map_err(|e| BridgeError::SshExec {
                 reason: format!("Telnet password send failed: {e}"),
@@ -384,6 +384,103 @@ mod tests {
         let mut received = Vec::new();
         device.read_to_end(&mut received).await.expect("read");
         assert!(received.is_empty(), "the device received {received:?}");
+    }
+
+    /// A telnet host on the loopback, reached on `port` and logged in to
+    /// with `auth`.
+    fn host_on(port: u16, auth: crate::config::AuthConfig) -> HostConfig {
+        HostConfig {
+            hostname: "127.0.0.1".to_string(),
+            port,
+            user: "admin".to_string(),
+            auth,
+            description: None,
+            host_key_verification: crate::config::HostKeyVerification::default(),
+            proxy_jump: None,
+            socks_proxy: None,
+            sudo_password: None,
+            tags: Vec::new(),
+            os_type: crate::config::OsType::default(),
+            shell: None,
+            retry: None,
+            protocol: crate::config::Protocol::default(),
+            winrm_use_tls: None,
+            winrm_accept_invalid_certs: None,
+            winrm_operation_timeout_secs: None,
+            winrm_max_envelope_size: None,
+            ansible: None,
+        }
+    }
+
+    /// The login sends the password of the configuration, byte for byte.
+    ///
+    /// A configured password is a `RedactedSecret`, which prints as
+    /// `[REDACTED]` wherever it is written. The login was built from what
+    /// it prints, so the device was sent those ten characters and no telnet
+    /// host with a password of its own could be logged in to.
+    #[tokio::test]
+    async fn the_login_sends_the_password_of_the_configuration() {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // A device that asks who is there, then for a password, then shows
+        // its prompt, and tells what it was answered.
+        let device = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut stream = tokio::io::BufReader::new(stream);
+            let (mut user, mut password) = (String::new(), String::new());
+            stream.get_mut().write_all(b"login: ").await.expect("ask");
+            stream.read_line(&mut user).await.expect("the user");
+            stream
+                .get_mut()
+                .write_all(b"Password: ")
+                .await
+                .expect("ask");
+            stream.read_line(&mut password).await.expect("the password");
+            stream
+                .get_mut()
+                .write_all(b"\r\nswitch> ")
+                .await
+                .expect("prompt");
+            (user, password)
+        });
+
+        let host = host_on(
+            port,
+            crate::config::AuthConfig::Password {
+                password: crate::config::RedactedSecret::from("the-word-of-the-switch"),
+            },
+        );
+        let connected = TelnetConnection::connect("switch", &host, &LimitsConfig::default()).await;
+        assert!(connected.is_ok(), "{:?}", connected.err());
+
+        let (user, password) = device.await.expect("the device");
+        assert_eq!(user, "admin\r\n");
+        assert_eq!(password, "the-word-of-the-switch\r\n");
+    }
+
+    /// A host with no password has no telnet login: it is refused as a
+    /// fault of the configuration, before any connection is opened.
+    #[tokio::test]
+    async fn a_host_without_a_password_is_refused_before_any_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host = host_on(port, crate::config::AuthConfig::Agent);
+
+        let refused = TelnetConnection::connect("switch", &host, &LimitsConfig::default()).await;
+        assert!(
+            matches!(refused, Err(BridgeError::Config(_))),
+            "{:?}",
+            refused.err()
+        );
+
+        let nobody = timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(nobody.is_err(), "the device was connected to");
     }
 
     #[test]
