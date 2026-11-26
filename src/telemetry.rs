@@ -409,10 +409,7 @@ impl SpanDurationGuard {
 
 impl Drop for SpanDurationGuard {
     fn drop(&mut self) {
-        // Cast truncation is acceptable: u128 → u64 overflow would require a
-        // span longer than 584 million years.
-        #[allow(clippy::cast_possible_truncation)]
-        let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        let elapsed_ms = crate::kernel::convert::elapsed_ms(self.start.elapsed());
         tracing::Span::current().record("duration_ms", elapsed_ms);
     }
 }

@@ -52,6 +52,7 @@ fn which_gcloud() -> Option<std::path::PathBuf> {
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// GCP OS Command connection.
@@ -161,14 +162,14 @@ impl GcpRunConnection {
                 reason: format!("gcloud CLI not available: {e}"),
             })?;
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let exit_code = output.status.code().unwrap_or(1) as u32;
+        // A negative code keeps its bits, and reads as a large one.
+        let exit_code = output.status.code().unwrap_or(1).cast_unsigned();
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             exit_code,
-            duration_ms: elapsed_ms(start),
+            duration_ms: elapsed_ms(start.elapsed()),
         })
     }
 
@@ -203,12 +204,6 @@ async fn get_gcloud_config(key: &str) -> Result<String> {
     }
 
     Ok(value)
-}
-
-/// Convert elapsed duration to milliseconds, saturating on overflow.
-#[allow(clippy::cast_possible_truncation)]
-fn elapsed_ms(start: Instant) -> u64 {
-    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -301,14 +296,6 @@ mod tests {
         // gcloud returns "(unset)" for unconfigured values
         let value = "(unset)";
         assert!(value.is_empty() || value == "(unset)");
-    }
-
-    #[test]
-    fn test_elapsed_ms() {
-        use super::*;
-        let start = std::time::Instant::now();
-        let ms = elapsed_ms(start);
-        assert!(ms < 100);
     }
 
     #[test]

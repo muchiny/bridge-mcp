@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Kubernetes Exec connection — wraps a K8s API client.
@@ -203,8 +204,7 @@ impl K8sExecConnection {
             0
         };
 
-        #[expect(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&stdout_buf).to_string(),

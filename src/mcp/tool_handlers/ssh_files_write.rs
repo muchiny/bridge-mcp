@@ -12,6 +12,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::usize_to_u64;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -198,7 +199,7 @@ impl ToolHandler for SshFilesWriteHandler {
 
         // Step 5: Process each file. Per-entry `notifications/progress`
         // when the client supplied a progressToken — no-op otherwise.
-        let progress = ctx.progress_reporter(Some(args.files.len() as u64));
+        let progress = ctx.progress_reporter(Some(usize_to_u64(args.files.len())));
         let mut output = String::new();
         let mut success_count: u32 = 0;
         let mut error_count: u32 = 0;
@@ -207,7 +208,7 @@ impl ToolHandler for SshFilesWriteHandler {
         for (i, entry) in args.files.iter().enumerate() {
             if let Some(reporter) = progress.as_ref() {
                 reporter.report(
-                    (i + 1) as u64,
+                    usize_to_u64(i).saturating_add(1),
                     Some(&format!(
                         "{} ({}/{})",
                         entry.remote_path,

@@ -246,6 +246,8 @@ debug = "none"
 unsafe_code = "forbid"
 # 330 items need docs — enable progressively per-module
 missing_docs = "allow"
+# `#[cfg(kani)]` holds the proofs of src/kernel; only Kani sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 # Correctness
@@ -271,4 +273,10 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+# Hardened lints: a warning here, an error in CI and in `make lint` by
+# `-D warnings`. An exception is an `#[expect(clippy::…, reason = "…")]` on
+# the item, never an `allow` here.
+todo = "warn"
+as_conversions = "warn"
 

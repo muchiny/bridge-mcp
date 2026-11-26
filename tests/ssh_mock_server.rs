@@ -864,7 +864,7 @@ impl russh_sftp::server::Handler for MockSftpSession {
         let mut f = std::fs::File::open(&h.path).map_err(|e| io_error_to_status(&e))?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| io_error_to_status(&e))?;
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| StatusCode::Failure)?];
         let n = f.read(&mut buf).map_err(|e| io_error_to_status(&e))?;
         if n == 0 {
             return Err(StatusCode::Eof);

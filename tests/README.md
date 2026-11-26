@@ -37,7 +37,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 
 | File | What it holds to |
 |---|---|
-| `architecture_rules.rs` | The layering the build enforces: the domain and the ports import no adapter; the SDK is named by `server/sdk.rs` and `transport/http.rs` only |
+| `architecture_rules.rs` | The layering the build enforces: the domain and the ports import no adapter; the SDK is named by `server/sdk.rs` and `transport/http.rs` only; a file of `src/kernel` names nothing but the standard library and holds a proof |
 | `annotation_audit.rs` | Tool annotations and groups: a tool cannot silently lose its `destructive` or `read_only` hint |
 | `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
 | `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |

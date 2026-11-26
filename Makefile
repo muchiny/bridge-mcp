@@ -1,6 +1,6 @@
 # MCP SSH Bridge - Development Makefile
 
-.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance vendor vendor-verify vendor-check
+.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance vendor vendor-verify vendor-check kani
 
 # ---------------------------------------------------------------------------
 # Guards around optional tooling.
@@ -395,7 +395,7 @@ quality: fmt-check lint typos machete
 ci: fmt-check lint lint-stable lint-no-default test doc-check audit deny typos markdownlint
 
 # Full CI check (comprehensive - replaces GitHub Actions)
-ci-full: fmt-check lint lint-stable lint-no-default test audit typos markdownlint hack geiger doc-check
+ci-full: fmt-check lint lint-stable lint-no-default test audit typos markdownlint hack geiger doc-check kani
 	@echo "Full CI complete."
 
 # Setup development environment
@@ -488,6 +488,24 @@ careful:
 	else \
 		echo "cargo-careful not installed, skipping. cargo install cargo-careful"; \
 	fi
+
+# Proofs of src/kernel, by Kani (cargo install --locked kani-verifier, then
+# cargo kani setup). Kani reads each file of the kernel alone, which is why a
+# file there names nothing outside the standard library, and proves every
+# `#[kani::proof]` harness of it for every input.
+#
+# `kani FILE` answers 0 on a file that holds no harness, so the grep is what
+# keeps a file nothing proves from passing. The flags give the file the
+# edition of the crate and tell rustc that `cfg(test)` is a known name.
+KANI_RUSTFLAGS := --edition 2024 --check-cfg=cfg(test)
+kani:
+	@$(call need,kani,cargo install --locked kani-verifier && cargo kani setup)
+	@set -e; for file in $$(ls src/kernel/*.rs | grep -v '/mod\.rs$$'); do \
+		grep -q '^ *#\[kani::proof\]$$' "$$file" \
+			|| { echo "$$file: no #[kani::proof] harness, nothing would be proved"; exit 1; }; \
+		echo "kani $$file"; \
+		RUSTFLAGS='$(KANI_RUSTFLAGS)' kani "$$file"; \
+	done
 
 # Run benchmarks
 bench:
@@ -747,6 +765,7 @@ help:
 	@echo "  mutants-full     - [CI-ONLY] refuses locally, points to CI jobs"
 	@echo "  semver-checks    - Check for semver-breaking changes"
 	@echo "  careful          - Extra runtime checks (cargo-careful + nightly)"
+	@echo "  kani             - Prove the functions of src/kernel for every input (Kani)"
 	@echo "  bench            - Run benchmarks"
 	@echo "  bench-save       - Save benchmark baseline"
 	@echo "  bench-compare    - Compare against saved baseline"

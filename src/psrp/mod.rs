@@ -26,6 +26,7 @@ use tracing::debug;
 
 use crate::config::LimitsConfig;
 use crate::error::Result;
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 use crate::winrm::{ScriptShape, script_shape};
 
@@ -149,8 +150,7 @@ impl PsrpConnection {
         }
         let result = result?;
 
-        #[allow(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(pipeline_result_to_command_output(
             &result,

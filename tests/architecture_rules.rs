@@ -299,3 +299,126 @@ fn architecture_file_counts_sanity_check() {
         ports_files.len()
     );
 }
+
+// ─── Kernel rules ──────────────────────────────────────────────────
+
+/// The files of the kernel, the module file aside, in a stable order.
+fn kernel_files() -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kernel");
+    let mut files: Vec<PathBuf> = collect_rs_files(&dir)
+        .into_iter()
+        .filter(|file| file.file_name().is_some_and(|name| name != "mod.rs"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "src/kernel holds no file: the rules about it would check nothing"
+    );
+    files
+}
+
+/// A file of the kernel is read alone by the model checker, so it stands
+/// alone: it names nothing of this crate, and imports nothing but the
+/// standard library and, inside its own `tests` and `proofs` modules, itself.
+///
+/// This sees paths into the crate and `use` lines. A name of another crate
+/// written inline is seen by `make kani`, which compiles each file alone.
+#[test]
+fn a_file_of_the_kernel_names_nothing_but_the_standard_library() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let leaves_the_file = |line: &str| {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            return false;
+        }
+        let import = code
+            .strip_prefix("pub use ")
+            .or_else(|| code.strip_prefix("use "));
+        let own_items = line.starts_with(' ') && code == "use super::*;";
+        code.contains("crate::")
+            || code.starts_with("extern crate")
+            || code.starts_with("mod ") && code.ends_with(';')
+            || import.is_some_and(|path| {
+                !(path.starts_with("std::") || path.starts_with("core::") || own_items)
+            })
+    };
+
+    let mut violations = BTreeMap::new();
+    for file in kernel_files() {
+        let content = std::fs::read_to_string(&file).expect("failed to read a kernel file");
+        let found: Vec<(usize, String)> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| leaves_the_file(line))
+            .map(|(index, line)| (index + 1, line.trim().to_string()))
+            .collect();
+        if !found.is_empty() {
+            let relative = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            violations.insert(relative, found);
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "A file of the kernel must stand alone:\n{}",
+        format_violations(&violations)
+    );
+
+    // The control: the rule does see what it forbids.
+    for line in [
+        "use crate::error::Result;",
+        "    let limit = crate::config::LIMIT;",
+        "use serde_json::Value;",
+        "use super::convert::elapsed_ms;",
+        "pub use super::*;",
+        "extern crate alloc;",
+        "mod helper;",
+    ] {
+        assert!(leaves_the_file(line), "not seen: {line}");
+    }
+    for line in [
+        "use std::time::Duration;",
+        "use core::num::NonZeroU64;",
+        "    use super::*;",
+        "// use crate::error::Result;",
+        "mod tests {",
+    ] {
+        assert!(!leaves_the_file(line), "refused: {line}");
+    }
+}
+
+/// A file of the kernel is compiled, and is proved: the module declares it,
+/// and it holds at least one harness under `cfg(kani)`. `make kani` refuses
+/// a file without a harness too; this says so without Kani installed.
+#[test]
+fn a_file_of_the_kernel_is_declared_and_holds_a_proof() {
+    let module =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kernel/mod.rs"))
+            .expect("failed to read src/kernel/mod.rs");
+
+    for file in kernel_files() {
+        let name = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("a kernel file has a name");
+        assert!(
+            module
+                .lines()
+                .any(|line| line.trim() == format!("pub mod {name};")),
+            "src/kernel/mod.rs does not declare `{name}`: the file is not compiled"
+        );
+        let content = std::fs::read_to_string(&file).expect("failed to read a kernel file");
+        let harnesses = content
+            .lines()
+            .filter(|line| line.trim() == "#[kani::proof]")
+            .count();
+        assert!(harnesses > 0, "{name}.rs holds no #[kani::proof]");
+        assert!(
+            content.lines().any(|line| line.trim() == "#[cfg(kani)]"),
+            "{name}.rs holds its harnesses outside `cfg(kani)`: a normal build would not compile"
+        );
+    }
+}

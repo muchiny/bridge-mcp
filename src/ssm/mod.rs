@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig, OsType};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Default SSM document for Linux command execution.
@@ -194,7 +195,7 @@ impl SsmConnection {
                         MAX_WAIT.as_secs()
                     ),
                     exit_code: 124, // timeout exit code
-                    duration_ms: elapsed_ms(start),
+                    duration_ms: elapsed_ms(start.elapsed()),
                 });
             }
 
@@ -226,7 +227,7 @@ impl SsmConnection {
                                     .to_string(),
                                 exit_code: u32::try_from(result.response_code())
                                     .unwrap_or(default_exit),
-                                duration_ms: elapsed_ms(start),
+                                duration_ms: elapsed_ms(start.elapsed()),
                             });
                         }
                         // InProgress, Pending, Delayed — keep polling
@@ -251,12 +252,6 @@ impl SsmConnection {
         self.failed = true;
         warn!(host = %self.host_name, "SSM connection marked as failed");
     }
-}
-
-/// Convert elapsed duration to milliseconds, saturating on overflow.
-#[allow(clippy::cast_possible_truncation)]
-fn elapsed_ms(start: Instant) -> u64 {
-    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -307,21 +302,6 @@ mod tests {
         let instance_id = "i-0abc123def456";
         assert!(instance_id.starts_with("i-"));
         assert_eq!(instance_id.len(), 15);
-    }
-
-    #[test]
-    fn test_elapsed_ms() {
-        let start = Instant::now();
-        std::thread::sleep(Duration::from_millis(10));
-        let ms = elapsed_ms(start);
-        assert!(ms >= 10);
-    }
-
-    #[test]
-    fn test_elapsed_ms_immediate() {
-        let start = Instant::now();
-        let ms = elapsed_ms(start);
-        assert!(ms < 100);
     }
 
     #[test]

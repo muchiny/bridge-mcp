@@ -50,6 +50,14 @@ refused over HTTP. What a client sees change is listed under Changed.
   builds with the network cut. This shows that every source the build needs
   is in a tree that can be checked. It does not show that two builds give the
   same binary: nothing compares binaries.
+- **`src/kernel`: functions that are proved, not only tested.** The module
+  holds pure functions on values of the standard library, and each file of it
+  carries `#[kani::proof]` harnesses that the Kani model checker decides for
+  every input. `kernel::convert` is the first: `elapsed_ms`, `usize_to_u64`,
+  `u64_to_usize`, `u64_to_f64` and `f64_to_u64` each say what they do with a
+  value that does not fit, and are proved to do it and not to panic. `make
+  kani` and the `Kani proofs` CI job run the proofs; a file of the kernel
+  without a harness fails both.
 - **`make conformance` and the `conformance-http` CI job** run the official
   suite against the real `bridge-mcp serve-http`, for revision 2026-07-28.
   Both run `scripts/conformance.sh`. The suite and its whole dependency tree
@@ -242,6 +250,18 @@ refused over HTTP. What a client sees change is listed under Changed.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
+- **No `as` conversion is left in production code, and the build refuses a
+  new one.** `clippy::as_conversions` and `clippy::todo` are on for the
+  crate, and are errors in `make lint` and in CI. The 51 conversions that
+  were written `as` go through `kernel::convert`, `char::from` or
+  `i32::cast_unsigned`, and the two that have no other spelling (an integer
+  to a float, a float to an integer) are in `kernel::convert` with their
+  proof. Nothing a caller sees changes, except that the elapsed time of
+  `ssh_exec_multi` and `ssh_metrics_multi` now stops at `u64::MAX`
+  milliseconds where it wrapped, after 584 million years.
+- **Breaking (lib API):** `mcp::tool_handlers::utils::elapsed_ms` is removed.
+  `kernel::convert::elapsed_ms` takes the elapsed `Duration` and replaces it
+  and the six private copies of it.
 - **Breaking (lib API):** a transport hands over the two byte streams of a
   connection, says who its client is, and reads no message itself.
   `mcp::transport::Session` holds

@@ -10,8 +10,8 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{elapsed_ms, u64_to_usize};
 use crate::mcp::protocol::ToolCallResult;
-use crate::mcp::tool_handlers::utils::elapsed_ms;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::security::NO_HOST;
@@ -83,8 +83,7 @@ impl ToolHandler for SshConfigSetHandler {
                     ));
                 };
 
-                #[allow(clippy::cast_possible_truncation)]
-                let new_value = parsed.value as usize;
+                let new_value = u64_to_usize(parsed.value);
 
                 let started = Instant::now();
                 *handle.write().await = Some(new_value);
@@ -103,7 +102,7 @@ impl ToolHandler for SshConfigSetHandler {
                     self.name(),
                     NO_HOST,
                     &format!("{} key=max_output_chars value={new_value}", self.name()),
-                    elapsed_ms(started),
+                    elapsed_ms(started.elapsed()),
                 );
 
                 Ok(ToolCallResult::text(format!(

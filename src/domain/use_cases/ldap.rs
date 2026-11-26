@@ -47,7 +47,7 @@ fn ldap_filter_escape(value: &str) -> String {
             b'*' => out.push_str(r"\2a"),
             b'\\' => out.push_str(r"\5c"),
             0 => out.push_str(r"\00"),
-            _ => out.push(b as char),
+            _ => out.push(char::from(b)),
         }
     }
     out

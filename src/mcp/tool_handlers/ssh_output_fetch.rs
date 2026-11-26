@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::u64_to_usize;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -87,12 +88,10 @@ impl ToolHandler for SshOutputFetchHandler {
             ));
         };
 
-        #[allow(clippy::cast_possible_truncation)]
-        let offset = args.offset.unwrap_or(0) as usize;
-        #[allow(clippy::cast_possible_truncation)]
+        let offset = args.offset.map_or(0, u64_to_usize);
         let limit = args
             .limit
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
 
         let Some(result) = cache.fetch(&args.output_id, offset, limit).await else {
             return Ok(ToolCallResult::error(format!(

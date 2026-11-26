@@ -787,6 +787,10 @@ pub enum LogLevel {
 impl LogLevel {
     /// Numeric severity (0 = debug, 7 = emergency).
     #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        reason = "a fieldless enum to the discriminant it declares, 0 to 7: the language has no other conversion for it"
+    )]
     pub fn severity(self) -> u8 {
         self as u8
     }

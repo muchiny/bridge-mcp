@@ -11,6 +11,7 @@ use crate::domain::data_reduction::DataReductionArgs;
 use crate::domain::output_kind::OutputKind;
 use crate::domain::use_cases::parse_metrics::{self, SECTION_SEPARATOR, SystemMetrics};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::u64_to_f64;
 use crate::mcp::apps::dashboard;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp::standard_tool::apply_reduction_recorded;
@@ -287,10 +288,8 @@ impl ToolHandler for SshMetricsHandler {
             dash = dash.metric("CPU Usage", format!("{usage:.1}% ({} cores)", cpu.cores));
         }
         if let Some(mem) = &system_metrics.memory {
-            #[allow(clippy::cast_precision_loss)]
-            let used_gb = mem.used_bytes as f64 / 1_073_741_824.0;
-            #[allow(clippy::cast_precision_loss)]
-            let total_gb = mem.total_bytes as f64 / 1_073_741_824.0;
+            let used_gb = u64_to_f64(mem.used_bytes) / 1_073_741_824.0;
+            let total_gb = u64_to_f64(mem.total_bytes) / 1_073_741_824.0;
             dash = dash.metric(
                 "Memory",
                 format!(

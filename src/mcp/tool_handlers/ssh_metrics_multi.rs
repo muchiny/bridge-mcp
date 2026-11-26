@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::domain::use_cases::parse_metrics::{self, SECTION_SEPARATOR, SystemMetrics};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{elapsed_ms, usize_to_u64};
 use crate::mcp::apps::dashboard;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
@@ -250,7 +251,7 @@ impl ToolHandler for SshMetricsMultiHandler {
         // Collect raw outputs, reporting progress as each host completes.
         // The reporter is `None` if the client did not request progress;
         // calls then become a cheap no-op.
-        let progress = ctx.progress_reporter(Some(args.hosts.len() as u64));
+        let progress = ctx.progress_reporter(Some(usize_to_u64(args.hosts.len())));
         let mut raw_outputs: Vec<std::result::Result<RawHostOutput, Box<HostMetricsResult>>> =
             Vec::with_capacity(args.hosts.len());
         let mut completed: u64 = 0;
@@ -472,7 +473,7 @@ async fn collect_from_host(
             success: false,
             metrics: None,
             error: Some("Rate limit exceeded".to_string()),
-            duration_ms: Some(elapsed_ms(&start)),
+            duration_ms: Some(elapsed_ms(start.elapsed())),
             exit_code: None,
         }));
     }
@@ -484,7 +485,7 @@ async fn collect_from_host(
             success: false,
             metrics: None,
             error: Some("Host config not found".to_string()),
-            duration_ms: Some(elapsed_ms(&start)),
+            duration_ms: Some(elapsed_ms(start.elapsed())),
             exit_code: None,
         }));
     };
@@ -525,7 +526,7 @@ async fn collect_from_host(
     )
     .await;
 
-    let duration_ms = elapsed_ms(&start);
+    let duration_ms = elapsed_ms(start.elapsed());
 
     match output {
         Ok(output) => Ok(RawHostOutput {
@@ -576,11 +577,6 @@ fn parse_sections(stdout: &str, host: &str, metrics: &[MetricType]) -> SystemMet
     }
 
     sm
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn elapsed_ms(start: &Instant) -> u64 {
-    start.elapsed().as_millis() as u64
 }
 
 #[cfg(test)]

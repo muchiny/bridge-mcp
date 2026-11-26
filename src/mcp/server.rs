@@ -14,6 +14,7 @@ use crate::config::{Config, ConfigWatcher};
 use crate::domain::output_truncator::truncate_chars;
 use crate::domain::{ExecuteCommandUseCase, OutputCache, Principal, TaskStore, TunnelManager};
 use crate::error::Result;
+use crate::kernel::convert::usize_to_u64;
 use crate::mcp::instructions;
 use crate::ports::ExecutorRouter;
 use crate::ports::{MrtrSlot, ToolContext};
@@ -2381,7 +2382,7 @@ impl McpServer {
                 // Record metrics
                 self.metrics.record_tool_call(&tool_name, &host_for_metrics);
                 self.metrics
-                    .record_tool_output(&tool_name, output_chars as u64);
+                    .record_tool_output(&tool_name, usize_to_u64(output_chars));
 
                 // Contextual log: give Claude structured info about the execution
                 if let Some(logger) = request_logger.as_ref() {

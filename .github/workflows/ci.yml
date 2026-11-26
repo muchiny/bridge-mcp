@@ -576,6 +576,28 @@ jobs:
       - name: Check rustdoc (broken links, bare URLs)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
+  # The functions of src/kernel are proved, for every input, not to panic and
+  # to do at the edge what they document. Kani brings its own compiler: the
+  # toolchain of this job only builds its installer.
+  kani:
+    name: Kani proofs (src/kernel)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - name: Install Kani 0.68.0
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - run: make kani
+
   typos:
     name: Typos
     runs-on: ubuntu-latest

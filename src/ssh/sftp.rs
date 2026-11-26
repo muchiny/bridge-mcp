@@ -14,6 +14,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{elapsed_ms, u64_to_f64};
 
 /// Validate that a path doesn't contain path traversal components.
 fn validate_remote_path(path: &str) -> Result<()> {
@@ -222,25 +223,10 @@ fn add_len(total: u64, n: usize) -> u64 {
     total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX))
 }
 
-/// Milliseconds since `start`, saturating at `u64::MAX`.
-fn elapsed_ms(start: std::time::Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// `u64` to `f64` for display ratios. Rounding above 2^53 is harmless there.
-#[expect(clippy::cast_precision_loss)]
-#[allow(
-    clippy::as_conversions,
-    reason = "display ratio, no lossless u64 -> f64"
-)]
-fn ratio_operand(n: u64) -> f64 {
-    n as f64
-}
-
 /// Progress as a percentage; a zero-length total reads as complete.
 fn percentage(done: u64, total: u64) -> f64 {
     if total > 0 {
-        (ratio_operand(done) / ratio_operand(total)) * 100.0
+        (u64_to_f64(done) / u64_to_f64(total)) * 100.0
     } else {
         100.0
     }
@@ -249,7 +235,7 @@ fn percentage(done: u64, total: u64) -> f64 {
 /// Throughput in bytes per second; zero when no time has elapsed.
 fn throughput(bytes: u64, duration_ms: u64) -> f64 {
     if duration_ms > 0 {
-        (ratio_operand(bytes) / ratio_operand(duration_ms)) * 1000.0
+        (u64_to_f64(bytes) / u64_to_f64(duration_ms)) * 1000.0
     } else {
         0.0
     }
@@ -563,7 +549,7 @@ impl SftpClient {
                 reason: format!("Close error: {e}"),
             })?;
 
-        let duration_ms = elapsed_ms(start);
+        let duration_ms = elapsed_ms(start.elapsed());
         let bytes_transferred = total_written.saturating_sub(start_offset);
         let bytes_per_second = throughput(bytes_transferred, duration_ms);
 
@@ -744,7 +730,7 @@ impl SftpClient {
             }
         }
 
-        let duration_ms = elapsed_ms(start);
+        let duration_ms = elapsed_ms(start.elapsed());
         let bytes_transferred = total_read.saturating_sub(start_offset);
         let bytes_per_second = throughput(bytes_transferred, duration_ms);
 
@@ -894,7 +880,7 @@ impl SftpClient {
             }
         }
 
-        let duration_ms = elapsed_ms(start);
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(DirectoryTransferResult {
             files_transferred,
@@ -985,7 +971,7 @@ impl SftpClient {
             }
         }
 
-        let duration_ms = elapsed_ms(start);
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(DirectoryTransferResult {
             files_transferred,
@@ -1054,7 +1040,7 @@ impl SftpClient {
                 reason: format!("Close error: {e}"),
             })?;
 
-        let duration_ms = elapsed_ms(start);
+        let duration_ms = elapsed_ms(start.elapsed());
         let bytes_transferred = add_len(0, data.len());
         let bytes_per_second = throughput(bytes_transferred, duration_ms);
 

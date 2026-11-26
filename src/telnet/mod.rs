@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Default Telnet port.
@@ -175,8 +176,7 @@ impl TelnetConnection {
         // Strip the command echo (first line) and the trailing prompt line.
         let stdout = strip_echo_and_prompt(&raw, command);
 
-        #[allow(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         // Telnet doesn't have separate stdout/stderr or exit codes.
         Ok(CommandOutput {

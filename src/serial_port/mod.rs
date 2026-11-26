@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Default serial baud rate.
@@ -131,8 +132,7 @@ impl SerialConnection {
         })
         .await;
 
-        #[expect(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         match read_result {
             Ok(Ok(())) | Err(_) => {

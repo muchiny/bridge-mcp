@@ -13,6 +13,7 @@ use tracing::warn;
 use crate::config::{AuthConfig, HostConfig, HostKeyVerification, LimitsConfig, SocksVersion};
 use crate::domain::output_truncator::truncate_chars;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::known_hosts;
 use crate::ssh::sftp::SftpClient;
 
@@ -878,8 +879,7 @@ impl SshClient {
 
         let (stdout, stderr, exit_code) = Self::read_command_output(&mut channel, limits).await?;
 
-        #[expect(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&stdout).into_owned(),

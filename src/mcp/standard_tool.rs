@@ -25,6 +25,7 @@ use tracing::{info, warn};
 use crate::config::{HostConfig, OsType, ShellType};
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{u64_to_usize, usize_to_u64};
 use crate::mcp::protocol::ToolCallResult;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::ssh::{is_retryable_error_for, with_retry_if};
@@ -845,10 +846,9 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         let post_reduction_chars = response.stdout.len();
 
         // Step 15: Truncate stdout for display
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output()
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
         let truncated_stdout = truncate_output_with_cache(
             &response.stdout,
             max_chars,
@@ -878,8 +878,8 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         if let Some(ref metrics) = ctx.metrics {
             let truncated = truncated_stdout.len() < post_reduction_chars;
             metrics.record_pipeline_stats(
-                raw_chars as u64,
-                post_reduction_chars as u64,
+                usize_to_u64(raw_chars),
+                usize_to_u64(post_reduction_chars),
                 truncated,
                 &format!("{:?}", T::OUTPUT_KIND),
                 &dr.used_params(),
@@ -913,8 +913,7 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         // Record telemetry fields for this successful execution.
         let span = tracing::Span::current();
         span.record("exit_code", response.exit_code);
-        #[allow(clippy::cast_possible_truncation)]
-        span.record("bytes_out", post_reduction_chars as u64);
+        span.record("bytes_out", usize_to_u64(post_reduction_chars));
 
         // Step 18c: Fallback — populate structured_content from App data if
         // structured() returned None (backward-compat with App-based tools).
@@ -1049,8 +1048,8 @@ pub fn apply_reduction_recorded(
     let applied = apply_reduction(stdout, dr, kind)?;
     if let Some(metrics) = &ctx.metrics {
         metrics.record_pipeline_stats(
-            before as u64,
-            stdout.len() as u64,
+            usize_to_u64(before),
+            usize_to_u64(stdout.len()),
             false,
             &format!("{kind:?}"),
             &dr.used_params(),

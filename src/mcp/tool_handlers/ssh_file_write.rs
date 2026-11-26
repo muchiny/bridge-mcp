@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::domain::use_cases::file_ops::FileOpsCommandBuilder;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::u64_to_usize;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -170,10 +171,9 @@ impl ToolHandler for SshFileWriteHandler {
         };
 
         // Truncate output for display
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
         let truncated =
             truncate_output_with_cache(&output_text, max_chars, ctx.output_cache.as_deref(), None)
                 .await;

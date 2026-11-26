@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Poll interval for command status.
@@ -158,7 +159,10 @@ impl AzureRunConnection {
                 reason: format!("Azure response parse error: {e}"),
             })?;
 
-        Ok(parse_azure_response(&response_body, elapsed_ms(start)))
+        Ok(parse_azure_response(
+            &response_body,
+            elapsed_ms(start.elapsed()),
+        ))
     }
 
     /// Poll an async Azure operation until completion.
@@ -171,7 +175,7 @@ impl AzureRunConnection {
                     stdout: String::new(),
                     stderr: format!("Azure command timed out after {}s", MAX_WAIT.as_secs()),
                     exit_code: 124,
-                    duration_ms: elapsed_ms(start),
+                    duration_ms: elapsed_ms(start.elapsed()),
                 });
             }
 
@@ -195,7 +199,7 @@ impl AzureRunConnection {
             let status = body["status"].as_str().unwrap_or("");
             match status {
                 "Succeeded" | "Failed" | "Canceled" => {
-                    return Ok(parse_azure_response(&body, elapsed_ms(start)));
+                    return Ok(parse_azure_response(&body, elapsed_ms(start.elapsed())));
                 }
                 _ => {} // InProgress, etc.
             }
@@ -279,12 +283,6 @@ fn parse_azure_response(body: &serde_json::Value, duration_ms: u64) -> CommandOu
             duration_ms,
         }
     }
-}
-
-/// Convert elapsed duration to milliseconds, saturating on overflow.
-#[allow(clippy::cast_possible_truncation)]
-fn elapsed_ms(start: Instant) -> u64 {
-    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -436,13 +434,6 @@ mod tests {
         let script = body["script"].as_array().unwrap();
         assert_eq!(script.len(), 1);
         assert_eq!(script[0].as_str().unwrap(), "whoami");
-    }
-
-    #[test]
-    fn test_elapsed_ms() {
-        let start = std::time::Instant::now();
-        let ms = elapsed_ms(start);
-        assert!(ms < 100);
     }
 
     #[test]

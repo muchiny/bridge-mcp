@@ -3,6 +3,7 @@
 //! Pure parsing functions that transform raw Linux command output
 //! into structured metric types. No I/O — only string parsing.
 
+use crate::kernel::convert::{f64_to_u64, u64_to_f64};
 use serde::Serialize;
 
 /// Separator used between metric sections in the compound command output
@@ -146,8 +147,7 @@ pub fn parse_memory(raw: &str) -> Option<MemoryMetrics> {
         return None;
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let usage_percent = round2(mem_used as f64 / mem_total as f64 * 100.0);
+    let usage_percent = round2(u64_to_f64(mem_used) / u64_to_f64(mem_total) * 100.0);
 
     Some(MemoryMetrics {
         total_bytes: mem_total,
@@ -281,11 +281,10 @@ pub fn parse_load(raw: &str) -> Option<LoadMetrics> {
     let load_15min: f64 = parts[2].parse().ok()?;
 
     let uptime_parts: Vec<&str> = uptime_line.split_whitespace().collect();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let uptime_seconds: u64 = uptime_parts
+    let uptime_seconds = uptime_parts
         .first()
         .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64;
+        .map_or(0, f64_to_u64);
 
     Some(LoadMetrics {
         load_1min,

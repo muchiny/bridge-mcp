@@ -1,6 +1,16 @@
 // No unwrap/expect in production code (tests are exempted via
 // allow-unwrap-in-tests / allow-expect-in-tests in clippy.toml).
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+// Test code is held to no conversion rule: it builds its values the short
+// way. Production code is, by the same lint, when the crate is built without
+// `cfg(test)`, which `make lint` and CI do in the same run.
+#![cfg_attr(
+    test,
+    expect(
+        clippy::as_conversions,
+        reason = "tests build their values with `as`; production code is checked by the non-test build"
+    )
+)]
 
 // Alias the current crate under its own name so the `#[mcp_tool]`
 // proc macro (defined in `bridge-mcp-macros`) can emit fully-
@@ -61,6 +71,7 @@ pub mod config;
 pub mod daemon;
 pub mod domain;
 pub mod error;
+pub mod kernel;
 pub mod mcp;
 pub mod metrics;
 pub mod path_utils;
