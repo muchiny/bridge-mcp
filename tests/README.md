@@ -1,322 +1,160 @@
-# 🧪 Integration Tests
+# Integration tests
 
-Integration tests for Bridge MCP.
+Tests that go through the public API of the `bridge_mcp` library or run the
+`bridge-mcp` binary. Unit tests live next to the code they test, in the
+`#[cfg(test)] mod tests` of each module under `src/`.
 
-## 📁 Structure
+## Where a test belongs
 
-```
-tests/
-├── 📄 integration.rs              → General integration tests
-├── 📄 mcp_protocol.rs             → MCP JSON-RPC protocol tests
-├── 📄 ssh_integration.rs          → SSH connection integration tests
-├── 📄 sftp_integration.rs         → SFTP file transfer tests
-├── 📄 security_audit.rs           → Security audit tests
-├── 📄 stress_tests.rs             → Concurrent stress tests (validation, sanitization, pool, sessions)
-├── 📄 config_validation.rs        → Configuration validation tests
-├── 📄 error_propagation.rs        → Error propagation and handling tests
-├── 📄 output_cache_integration.rs → Output cache and pagination tests
-├── 📄 tool_filtering.rs           → Tool group filtering tests
-├── 📄 proptest_commands.rs        → Property-based command builder tests
-├── 📄 snapshot_commands.rs        → Snapshot tests for command outputs (insta)
-└── 📄 e2e_raspberry.rs            → E2E tests on Raspberry Pi (56 tests, 20 phases)
-```
+| What is tested | Where |
+|---|---|
+| What reaches a handler from the wire, and how an answer is written | `src/mcp/server/sdk.rs`, on a real connection (`Wire`) |
+| What an application handler computes | `src/mcp/server.rs`, calling the handler |
+| One tool handler | its own file under `src/mcp/tool_handlers/` (eight standard tests, see `.claude/rules/testing.md`) |
+| The HTTP transport as a router | `src/mcp/transport/http.rs` (`tower::ServiceExt::oneshot`) |
+| Several modules through the public API, or a real process | this directory |
+| Conformance to the MCP revision | the official suite, `make conformance` |
+| A parser or a builder on arbitrary input | `fuzz/fuzz_targets/` |
 
-## 🚀 Execution
+## Running
 
 ```bash
-# All tests (unit + integration)
-cargo test
-
-# Integration tests only
-cargo test --test integration
-cargo test --test mcp_protocol
-
-# With detailed output
-cargo test -- --nocapture
-
-# Specific test
-cargo test test_security_config_modes
+make test                          # everything: nextest, all targets, all features, then doctests
+cargo test --test security_audit   # one file of this directory
+cargo test --lib <name>            # one unit test, without building the integration binaries
 ```
 
-## 🏗️ Test Architecture
+`make test` is what `make ci` runs. On a machine with little memory prefer the
+two narrow forms: each file of this directory is its own test binary.
 
-```mermaid
-graph TB
-    subgraph Tests["🧪 tests/"]
-        INT["📄 integration.rs"]
-        MCP["📄 mcp_protocol.rs"]
-        SSH_INT["📄 ssh_integration.rs"]
-        SFTP_INT["📄 sftp_integration.rs"]
-        SEC_AUD["📄 security_audit.rs"]
-        STRESS["📄 stress_tests.rs"]
-        CFG_VAL["📄 config_validation.rs"]
-        ERR_PROP["📄 error_propagation.rs"]
-        OUT_CACHE["📄 output_cache_integration.rs"]
-        TOOL_FILT["📄 tool_filtering.rs"]
-        PROPTEST["📄 proptest_commands.rs"]
-        SNAPSHOT["📄 snapshot_commands.rs"]
-        E2E["📄 e2e_raspberry.rs"]
-    end
+Three files need a feature: `http_audit_trail.rs`, `http_middleware.rs` and
+`oauth_keys_loaded.rs` need `http`; `reduction_yaml.rs` needs `jq`. `make test`
+builds with `--all-features`; alone, add `--features http` or `--features jq`.
 
-    subgraph Tested["📦 Tested Modules"]
-        CONFIG["⚙️ config/"]
-        SECURITY["🔒 security/"]
-        DOMAIN["💎 domain/"]
-        PROTOCOL["📡 mcp/protocol"]
-        HISTORY["📜 mcp/history"]
-        SSH_MOD["🔑 ssh/"]
-        HANDLERS["🔧 tool_handlers/"]
-        REGISTRY["📋 mcp/registry"]
-    end
+## What is here
 
-    INT --> CONFIG
-    INT --> SECURITY
-    INT --> DOMAIN
-    INT --> HISTORY
+### Layering and metadata guards
 
-    MCP --> PROTOCOL
-    SSH_INT --> SSH_MOD
-    SFTP_INT --> SSH_MOD
-    CFG_VAL --> CONFIG
-    ERR_PROP --> DOMAIN
-    OUT_CACHE --> DOMAIN
-    TOOL_FILT --> REGISTRY
-    PROPTEST --> DOMAIN
-    SNAPSHOT --> DOMAIN
-    E2E --> HANDLERS
-```
+| File | What it holds to |
+|---|---|
+| `architecture_rules.rs` | The layering the build enforces: the domain and the ports import no adapter; the SDK is named by `server/sdk.rs` and `transport/http.rs` only |
+| `annotation_audit.rs` | Tool annotations and groups: a tool cannot silently lose its `destructive` or `read_only` hint |
+| `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
+| `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |
 
-## 📄 integration.rs
+### Configuration
 
-Integration tests for main components.
+| File | What it holds to |
+|---|---|
+| `config_validation.rs` | Validation of a loaded configuration |
+| `deny_unknown_fields.rs` | A configuration with an unknown key is refused, at every level |
+| `destructive_default.rs` | The confirmation of destructive tools is on by default |
+| `ssh_config_discovery_default.rs` | Reading `~/.ssh/config` is opt-in |
+| `sudo_password_zeroizing.rs` | `sudo_password` is held in a zeroizing type that does not print |
+| `saphyr_budget.rs` | YAML is parsed under a budget |
 
-### 🔒 Configuration Tests
+### Security
 
-| Test | Description |
-|------|-------------|
-| `test_default_security_config` | Default security configuration |
-| `test_security_config_modes` | Strict/permissive modes |
-| `test_config_host_lookup` | Host lookup |
-| `test_host_key_verification_config` | Verification modes |
-| `test_limits_config_defaults` | Default limit values |
-| `test_limits_config_retry_config_conversion` | Conversion to `RetryConfig` |
-| `test_auth_config_variants` | Authentication variants |
+| File | What it holds to |
+|---|---|
+| `security_audit.rs` | Injection, traversal and validation cases against the command builders and the validator |
+| `security_audit_redaction.rs` | No secret reaches the audit log |
+| `security_history_redaction.rs` | No secret reaches the command history |
+| `sanitizer_structure.rs` | Redaction keeps the structure of the output it redacts |
+| `session_reaper_audit.rs` | A reaped session writes the audit line that says why |
+| `audit_2026_05_09_proptests.rs` | Property tests kept from the audit of 2026-05-09 |
 
-### 💎 Domain Tests
+### Protocol and transports
 
-```mermaid
-sequenceDiagram
-    participant T as 🧪 Test
-    participant UC as 🎯 UseCase
-    participant V as ✅ Validator
-    participant S as 🧹 Sanitizer
+| File | What it holds to |
+|---|---|
+| `mcp_protocol.rs` | The protocol types the application handlers speak |
+| `mcp_conformance.rs` | Shapes the revision requires of results and errors |
+| `multisession_isolation.rs` | What a request declares does not leak to another request or session |
+| `per_session_state.rs` | State that is per connection stays per connection |
+| `stdio_transport_e2e.rs` | The stdio accept loop and its shutdown |
+| `daemon_integration.rs` | The daemon over its Unix socket: start, status, a request, stop |
+| `http_middleware.rs`, `http_audit_trail.rs`, `oauth_keys_loaded.rs` | The HTTP transport: middleware order, audit trail, OAuth keys loaded at boot |
+| `cli_exit_code.rs` | The exit code of the real binary |
 
-    T->>UC: test_use_case_validation_integration
-    UC->>V: validate("ls")
-    V-->>UC: Err (strict mode, empty whitelist)
+The isolation of a connection on the wire (a cancellation reaches only the
+connection it arrives on, a response from a client answers nothing) is tested
+in `src/mcp/server/sdk.rs`.
 
-    T->>UC: test_use_case_process_success_sanitization
-    UC->>S: sanitize(output with password)
-    S-->>UC: output with [REDACTED]
-```
+### SSH and SFTP without a host
 
-| Test | Description |
-|------|-------------|
-| `test_use_case_validation_integration` | Validation via UseCase |
-| `test_use_case_process_success_sanitization` | Output sanitization |
-| `test_use_case_process_success_with_stderr` | Stdout + stderr handling |
-| `test_use_case_process_success_nonzero_exit` | Non-zero exit code |
+| File | What it holds to |
+|---|---|
+| `ssh_mock_server.rs` | The in-process SSH server the two files below connect to |
+| `ssh_client_mock.rs` | `SshClient` against that server |
+| `sftp_mock.rs` | `SftpClient` against the in-process SFTP server |
+| `ssh_preferred_algos.rs` | The client pins its algorithms and rekey limits |
+| `network_simulation.rs` | Fault injection: latency, resets, partial reads |
 
-### 📜 History Tests
+### Pipeline, builders and reduction
 
-| Test | Description |
-|------|-------------|
-| `test_command_history_integration` | Recording and retrieval |
-| `test_sanitizer_patterns` | Sanitization patterns |
+| File | What it holds to |
+|---|---|
+| `integration.rs` | Configuration, validation, sanitizing and history together |
+| `e2e_mock.rs` | The whole tool pipeline with a mock executor |
+| `error_propagation.rs` | An error keeps its kind from the executor to the answer |
+| `output_cache_integration.rs` | The output cache and its pagination |
+| `reduction_yaml.rs` | A YAML document is reduced as YAML |
+| `builder_syntax.rs` | Every command builder produces valid Bash |
+| `pwsh_parse_oracle.rs` | PowerShell quoting, parsed by the real parser; skipped when `pwsh` is not on `PATH` |
+| `snapshot_commands.rs` | Snapshots of built commands (`tests/snapshots/`, reviewed with `cargo insta review`) |
+| `proptest_commands.rs`, `proptest_invariants.rs` | Properties of the builders, of the configuration round trip and of truncation |
+| `replay_tests.rs` | Recorded sessions replayed deterministically (`tests/fixtures/*.json`) |
+| `stress_tests.rs` | Validation, sanitizing, pool and sessions under concurrency |
 
-## 📄 mcp_protocol.rs
+## Suites that need something outside
 
-MCP JSON-RPC 2.0 protocol tests.
+Every test of these files is `#[ignore]`: `make test` does not run them.
 
-### 📋 Format Tests
+| File | Needs | Run |
+|---|---|---|
+| `e2e_docker.rs` | Docker (an OpenSSH server from `docker-compose.test.yml`, port 2222) | `make e2e-docker` |
+| `ssh_integration.rs` | An SSH host described in `tests/ssh_test_config.yaml` | `cargo test --test ssh_integration -- --ignored` |
+| `sftp_integration.rs` | The same host, with SFTP | `cargo test --test sftp_integration -- --ignored` |
+| `e2e_raspberry.rs` | The same file pointing at a Raspberry Pi | `cargo test --test e2e_raspberry -- --ignored --test-threads=1` |
 
-```mermaid
-graph LR
-    subgraph Requests["📥 Requests"]
-        INIT["initialize"]
-        LIST["tools/list"]
-        CALL["tools/call"]
-        NOTIF["notifications"]
-    end
+`tests/ssh_test_config.yaml` is not committed; copy
+`tests/ssh_test_config.example.yaml`. The Raspberry Pi suite writes under
+`/tmp/bridge-mcp-tests/` on the host and removes what it wrote.
 
-    subgraph Validation["✅ Validation"]
-        FORMAT["JSON-RPC Format"]
-        FIELDS["Required fields"]
-        TYPES["Correct types"]
-    end
+## Conformance suite
 
-    Requests --> Validation
-```
+`make conformance` runs the official `@modelcontextprotocol/conformance` suite
+against the real `bridge-mcp serve-http`. It is not part of `make test`: it
+needs Node and the npm registry.
 
-| Test | Description |
-|------|-------------|
-| `test_initialize_request_format` | `initialize` request format |
-| `test_tools_list_request_format` | `tools/list` request format |
-| `test_tools_call_request_format` | `tools/call` request format |
-| `test_notification_format` | Notification format |
+| File | Role |
+|---|---|
+| `conformance-suite/` | `package.json` and `package-lock.json` pinning the suite and its dependency tree |
+| `conformance-config.yaml` | The configuration the server under test loads; its single host is unreachable |
+| `conformance-baseline.yml` | The failures the suite is expected to report, each with its reason and a link |
 
-### ✅ Response Tests
+A failure that is not in the baseline fails the run, and so does a listed one
+that passes.
 
-| Test | Description |
-|------|-------------|
-| `test_response_validation_success` | Valid success response |
-| `test_response_validation_error` | Valid error response |
-| `test_response_validation_wrong_id` | Incorrect ID detection |
+## Fixtures
 
-### ❌ Error Code Tests
+| Path | Used by |
+|---|---|
+| `fixtures/*.json` | `replay_tests.rs` |
+| `fixtures/docker-sshd/` | the image of `e2e_docker.rs` |
+| `fixtures/oauth/` | `oauth_keys_loaded.rs` |
+| `fixtures/reduction/` | `reduction_yaml.rs` |
+| `fixtures/sanitizer/` | `sanitizer_structure.rs` |
+| `snapshots/` | `snapshot_commands.rs` |
 
-```mermaid
-graph TB
-    subgraph Errors["❌ error_codes::"]
-        PARSE["-32700 parse_error"]
-        INVALID["-32600 invalid_request"]
-        METHOD["-32601 method_not_found"]
-        PARAMS["-32602 invalid_params"]
-        INTERNAL["-32603 internal_error"]
-    end
-```
-
-| Test | Code | Description |
-|------|------|-------------|
-| `test_parse_error_response` | -32700 | Invalid JSON |
-| `test_invalid_request_response` | -32600 | Malformed request |
-| `test_method_not_found_response` | -32601 | Unknown method |
-| `test_invalid_params_response` | -32602 | Invalid parameters |
-| `test_internal_error_response` | -32603 | Internal error |
-
-### 🔧 Tool Definition Tests
-
-| Test | Description |
-|------|-------------|
-| `test_ssh_exec_tool_schema` | `ssh_exec` schema |
-| `test_ssh_status_tool_schema` | `ssh_status` schema |
-
-## ➕ Adding a Test
-
-### Integration Test
-
-```rust
-// tests/integration.rs
-
-#[test]
-fn test_my_integration() {
-    use bridge_mcp::config::SecurityConfig;
-    use bridge_mcp::security::CommandValidator;
-
-    let config = SecurityConfig::default();
-    let validator = CommandValidator::new(&config);
-
-    // Strict mode + empty whitelist = all denied
-    assert!(validator.validate("ls").is_err());
-}
-```
-
-### Protocol Test
-
-```rust
-// tests/mcp_protocol.rs
-
-#[test]
-fn test_my_format() {
-    use serde_json::json;
-
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "my_method",
-        "params": {}
-    });
-
-    assert_eq!(request["jsonrpc"], "2.0");
-}
-```
-
-## 📄 e2e_raspberry.rs
-
-End-to-end tests against a real Raspberry Pi (`192.168.1.51`). All tests are `#[ignore]` and require `--ignored` flag.
+## Coverage and mutation
 
 ```bash
-cargo test --test e2e_raspberry -- --ignored --test-threads=1
+make coverage          # cargo-llvm-cov on the library, HTML under coverage/
+make coverage-check    # the same, failing under COVERAGE_MIN (93 % of lines)
+make mutants-file FILE=src/path/to/file.rs
 ```
 
-### Test Phases (20 phases, 56 tests)
-
-| Phase | Group | Tests | Description |
-|-------|-------|-------|-------------|
-| 1 | Connection | 2 | SSH connect, command execution |
-| 2 | File Transfer | 3 | Upload, download, sync |
-| 3 | Sessions | 3 | Create, exec, list, close |
-| 4 | Monitoring | 2 | Metrics, tail |
-| 5 | Database | 1 | SQLite query |
-| 6 | Backup | 2 | Create, list |
-| 7 | Security | 2 | Blacklist, sanitization |
-| 8 | Docker | 1 | Docker ps (optional) |
-| 9 | Git | 2 | Status, log |
-| 10 | Output | 2 | Save/fetch output cache |
-| 11 | Systemd | 3 | Service status, list, logs |
-| 12 | Network | 6 | Connections, interfaces, routes, ping, traceroute, dns |
-| 13 | Process | 2 | Process list, top |
-| 14 | Package | 2 | Package list, search |
-| 15 | Cron | 1 | Cron list |
-| 16 | Certificates | 3 | Cert check, info, expiry |
-| 17 | Firewall | 2 | Firewall status, list |
-| 18 | Nginx | 3 | Status, test, list sites |
-| 19 | Redis | 2 | Info, keys |
-| 20 | Security validation | 5 | Input injection rejection |
-
-## 🧪 Unit Tests
-
-Unit tests are in each source module (`#[cfg(test)]`).
-
-```mermaid
-graph TB
-    subgraph Unit["🔬 Unit Tests (in src/)"]
-        SEC["security/validator::tests"]
-        SAN["security/sanitizer::tests"]
-        AUD["security/audit::tests"]
-        POOL["ssh/pool::tests"]
-        RETRY["ssh/retry::tests"]
-        REG["mcp/registry::tests"]
-        HIST["mcp/history::tests"]
-        WATCH["config/watcher::tests (25)"]
-    end
-
-    subgraph Integration["🧪 Integration Tests (in tests/)"]
-        INT["integration.rs"]
-        PROT["mcp_protocol.rs"]
-    end
-```
-
-| Location | Type | Command |
-|----------|------|---------|
-| `src/**/*.rs` | Unit | `cargo test` |
-| `tests/*.rs` | Integration | `cargo test --test integration` |
-
-## 📊 Coverage
-
-```bash
-# With cargo-llvm-cov (if installed) — WSL-safe scope
-make coverage
-
-# Open coverage/html/index.html
-# CI runs the full --all-features suite with --fail-under-lines 70
-```
-
-## 🎨 Best Practices
-
-| Practice | Description |
-|----------|-------------|
-| 🔬 Isolation | Each test is independent |
-| 📝 Descriptive names | `test_<what>_<condition>_<expected>` |
-| ✅ Clear assertions | One assert = one verification |
-| 🧹 No side effects | Don't modify global state |
+Mutation testing runs through the Makefile targets only: they carry the
+settings that keep it within the memory of a small machine.
