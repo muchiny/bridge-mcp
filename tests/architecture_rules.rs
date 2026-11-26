@@ -230,51 +230,155 @@ fn ports_must_not_import_cli() {
 
 // ─── SDK boundary ──────────────────────────────────────────────────
 
-/// The official SDK (`rmcp`) is named by two files and no other:
-/// `src/mcp/server/sdk.rs`, which binds the server to it, and
-/// `src/mcp/transport/http.rs`, which mounts its Streamable HTTP service
-/// around the handler `sdk.rs` builds. The rest of the crate speaks the
-/// server's own model, so a new version of the SDK is a change to those two.
+/// The official SDK (`rmcp`) is held in two tiers.
 ///
-/// Unlike the rules above this one reads every line of code, not only the
-/// `use` lines: an inline `rmcp::…` path counts.
-#[test]
-fn the_sdk_is_named_only_by_its_binding_and_the_http_transport() {
-    const NAMING_THE_SDK: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transport/http.rs"];
+/// What runs the protocol (the service, the transports, the handler trait,
+/// the peers and the request contexts) is named by two files and no other:
+/// `src/mcp/server/sdk.rs`, which binds the server to the SDK, and
+/// `src/mcp/transport/http.rs`, which mounts its Streamable HTTP service
+/// around the handler `sdk.rs` builds.
+///
+/// The SDK's model of the protocol (`rmcp::model::…` and `rmcp::ErrorData`:
+/// messages, results and errors, which are data) is named by the closed
+/// list [`SDK_MODEL_FILES`].
+///
+/// Unlike the rules above these read every line of code, not only the `use`
+/// lines: an inline `rmcp::…` path counts. A file of the model tier writes
+/// its imports `use rmcp::model::{…}` and `use rmcp::ErrorData`, one path a
+/// line, so that the scan sees which tier each line belongs to.
+const SDK_MACHINERY_FILES: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transport/http.rs"];
+
+/// The files that name the SDK's model of the protocol. A file enters this
+/// list in the change that first makes it name the model, and the rule
+/// fails an entry that no longer does.
+const SDK_MODEL_FILES: [&str; 2] = ["src/mcp/server/sdk.rs", "src/mcp/transport/http.rs"];
+
+/// Which tier of the SDK a line of source names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SdkUse {
+    /// Only `rmcp::model::…` and `rmcp::ErrorData`.
+    Model,
+    /// Anything else of the SDK.
+    Machinery,
+}
+
+/// What `line` names of the SDK, if anything. A comment names nothing; a
+/// line that names both tiers names the machinery.
+fn sdk_use(line: &str) -> Option<SdkUse> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let code = line.trim_start();
+    if code.starts_with("//") {
+        return None;
+    }
+    let mut named = None;
+    for (at, path) in code.match_indices("rmcp::") {
+        // `armcp::x` is another name: a path starts a word.
+        if code[..at].chars().next_back().is_some_and(is_word) {
+            continue;
+        }
+        let rest = &code[at + path.len()..];
+        let model = rest.starts_with("model::")
+            || rest
+                .strip_prefix("ErrorData")
+                .is_some_and(|after| !after.starts_with(is_word));
+        if !model {
+            return Some(SdkUse::Machinery);
+        }
+        named = Some(SdkUse::Model);
+    }
+    named
+}
+
+/// The lines of every file of `src/` that name `tier` of the SDK, by file.
+fn sdk_uses(tier: SdkUse) -> BTreeMap<String, Vec<(usize, String)>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let names_the_sdk = |file: &Path| {
-        let content = std::fs::read_to_string(file).expect("failed to read a source file");
-        content
+    let mut uses = BTreeMap::new();
+    for file in collect_rs_files(&root.join("src")) {
+        let content = std::fs::read_to_string(&file).expect("failed to read a source file");
+        let found: Vec<(usize, String)> = content
             .lines()
             .enumerate()
-            .filter(|(_, line)| {
-                let code = line.trim_start();
-                !code.starts_with("//") && code.contains("rmcp::")
-            })
+            .filter(|(_, line)| sdk_use(line) == Some(tier))
             .map(|(index, line)| (index + 1, line.trim().to_string()))
-            .collect::<Vec<_>>()
-    };
-
-    let mut violations = BTreeMap::new();
-    for file in collect_rs_files(&root.join("src")) {
-        let relative = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .display()
-            .to_string();
-        let found = names_the_sdk(&file);
-        if NAMING_THE_SDK.contains(&relative.as_str()) {
-            // The control: the scan does see the SDK where it is named.
-            assert!(!found.is_empty(), "{relative} no longer names the SDK");
-        } else if !found.is_empty() {
-            violations.insert(relative, found);
+            .collect();
+        if !found.is_empty() {
+            let relative = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            uses.insert(relative, found);
         }
     }
-    assert!(
-        violations.is_empty(),
-        "The SDK must be named only by its binding and the HTTP transport:\n{}",
-        format_violations(&violations)
+    uses
+}
+
+/// Hold `tier` of the SDK to the files of `allowed`: no other file names
+/// it, and each of them does, so that a list keeps no entry it no longer
+/// needs.
+fn assert_sdk_tier_is_held(tier: SdkUse, allowed: &[&str], rule: &str) {
+    let mut uses = sdk_uses(tier);
+    for file in allowed {
+        assert!(
+            uses.remove(*file).is_some(),
+            "{file} no longer names this tier of the SDK ({tier:?}): take it off the list"
+        );
+    }
+    assert!(uses.is_empty(), "{rule}:\n{}", format_violations(&uses));
+}
+
+#[test]
+fn the_sdk_is_driven_only_by_its_binding_and_the_http_transport() {
+    assert_sdk_tier_is_held(
+        SdkUse::Machinery,
+        &SDK_MACHINERY_FILES,
+        "The SDK must be driven only by its binding and the HTTP transport",
     );
+}
+
+#[test]
+fn the_model_of_the_sdk_is_named_by_a_closed_list_of_files() {
+    assert_sdk_tier_is_held(
+        SdkUse::Model,
+        &SDK_MODEL_FILES,
+        "The SDK's model must be named only by the files of SDK_MODEL_FILES",
+    );
+}
+
+/// The scan tells the two tiers of the SDK apart, and a comment from code.
+#[test]
+fn the_sdk_scan_reads_a_line_as_the_rules_mean_it() {
+    let read = [
+        (
+            "use rmcp::model::{ErrorCode, RequestId};",
+            Some(SdkUse::Model),
+        ),
+        (
+            "    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {",
+            Some(SdkUse::Model),
+        ),
+        ("use rmcp::ErrorData;", Some(SdkUse::Model)),
+        (
+            "use rmcp::{ErrorData, ServerHandler};",
+            Some(SdkUse::Machinery),
+        ),
+        (
+            "use rmcp::service::{Peer, RequestContext};",
+            Some(SdkUse::Machinery),
+        ),
+        (
+            "    fn x(e: rmcp::model::ErrorCode, p: rmcp::Peer<R>) {}",
+            Some(SdkUse::Machinery),
+        ),
+        ("use rmcp::ErrorDataExt;", Some(SdkUse::Machinery)),
+        ("// use rmcp::service::Peer;", None),
+        ("    /// See `rmcp::model::Tool`.", None),
+        ("use crate::mcp::notifications::Outbox;", None),
+        ("let x = armcp::service::y();", None),
+    ];
+    for (line, expected) in read {
+        assert_eq!(sdk_use(line), expected, "{line}");
+    }
 }
 
 #[test]
