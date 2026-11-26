@@ -29,18 +29,21 @@
 //!   subscriptions with its input.** The SDK starts a task for every request
 //!   it reads and queues every answer it writes, with no bound on either.
 //!   See [`ServedLines`].
+//! - **Telling a request from another that reuses its id.** The SDK knows a
+//!   request by the id its client chose and forgets it when it is cancelled,
+//!   while its handler still runs. See [`ServedLines`].
 //! - **The envelope of every request on a byte stream.** See [`OnAStream`].
 //! - **Telling malformed params from an unknown method.** See
 //!   [`BridgeHandler::on_custom_request`].
 
 use std::borrow::Cow;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CancelledNotification, CancelledNotificationParam, ClientNotification, ClientRequest,
     CompleteRequestParams, CompleteResult, CreateTaskResult, CustomRequest, CustomResult,
-    DiscoverResult, ErrorCode, GetExtensions, GetPromptRequestParams, GetPromptResponse,
+    DiscoverResult, ErrorCode, GetExtensions, GetMeta, GetPromptRequestParams, GetPromptResponse,
     GetPromptResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
     InitializeResult, InputRequiredResult, JsonRpcMessage, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
@@ -96,6 +99,12 @@ const SUBSCRIPTIONS_PER_CONNECTION: usize = 16;
 /// `limits.max_concurrent_commands` lets run and the subscriptions it may
 /// hold: those waiting for a slot, and `tasks/*`, which take none.
 const WAITING_REQUESTS_PER_CONNECTION: usize = 16;
+
+/// How the ids [`ServedLines`] mints begin. What follows is a number.
+///
+/// The SDK alone reads them. A client that named one could reach no request
+/// by it: its requests are known by the ids it chose itself.
+const OWN_ID_PREFIX: &str = "bridge-mcp/request/";
 
 /// Method of the notification `SubscriptionRegistry` publishes for a watched
 /// resource. Pinned against the registry's own constructor by a test.
@@ -390,7 +399,7 @@ impl Service<RoleServer> for OnAStream {
     }
 }
 
-/// The SDK's line transport, as this server serves a connection: with two
+/// The SDK's line transport, as this server serves a connection: with three
 /// rules about the requests read from it.
 ///
 /// # It is read no faster than it is served
@@ -409,12 +418,37 @@ impl Service<RoleServer> for OnAStream {
 /// always cancel what it asked. Past the window it cannot: its cancellation
 /// is behind the request that waits, and is read when a place is free.
 ///
-/// A request that reuses the id of a request still in flight is ignored.
-/// The SDK would run both, write the first answer and drop the second, and
-/// lose the means to cancel the first; nothing could be answered under that
-/// id that would not read as the answer of the other. An id is in flight
-/// until its request is answered, or cancelled AND its handler has returned
-/// ([`Claim`]).
+/// # The SDK knows each request by an id minted here
+///
+/// The SDK keeps what it knows of a request under the id its client chose,
+/// and forgets a request the moment its client cancels it, while its handler
+/// still runs. What that handler writes afterwards is then taken for the
+/// business of whatever request the client sent next under the same id: its
+/// answer would answer the newer request, and cancel it; a notification of
+/// the subscription it was would be delivered as one of the newer
+/// subscription. The SDK cannot tell the two requests apart, and offers no
+/// way to learn when it is done with one.
+///
+/// So the id a client chose never reaches the SDK as the id of a request.
+/// Each request is handed to it under an id minted here and never used twice
+/// on the connection ([`OWN_ID_PREFIX`]), and what the SDK writes is given
+/// the id of the client back on its way out ([`ServedLines::outgoing`]).
+/// What names a request that is no longer in flight is not written. Nothing
+/// a request still writes after its end can then be taken for the business
+/// of another, whatever the order the SDK takes its events in: no other
+/// request ever has its id.
+///
+/// A request is in flight from the line that carries it until its answer is
+/// handed to this transport, or the line that cancels it is read. Its id is
+/// free from that moment, though its place may not be yet. A request that
+/// reuses the id of a request in flight is ignored: its client could not
+/// tell the two answers apart.
+///
+/// The SDK still cancels. This transport gives it a cancellation under the
+/// id it knows the request by, and keeps back one that names no request in
+/// flight, which the SDK would look up among its own. A response from the
+/// client and a cancellation that names nothing are passed as they are read:
+/// they could only name a request this server sent, and it sends none.
 ///
 /// # Its subscriptions end with its input
 ///
@@ -436,63 +470,47 @@ struct ServedLines<T> {
     /// The requests read from this connection and neither cancelled by its
     /// client nor answered since, in the order they were read.
     in_flight: Vec<InFlight>,
+    /// How many ids this connection has minted.
+    minted: u64,
     /// A request read while the window was full.
     waiting: Option<RxJsonRpcMessage<RoleServer>>,
     input_ended: bool,
 }
 
 struct InFlight {
-    id: RequestId,
+    /// The id its client chose.
+    client: RequestId,
+    /// The id the SDK knows it by.
+    own: RequestId,
     /// Whether it is a `subscriptions/listen`.
     subscription: bool,
-    claim: Claim,
-}
-
-/// What the transport holds of a request in flight.
-enum Claim {
-    /// Its copy of the place: the request is neither answered nor cancelled.
-    Held(Place),
-    /// The means to tell whether the handler has returned, and no place:
-    /// the client cancelled the request. Until that handler returns, the id
-    /// is not free. The SDK forgets a cancelled request at once, and would
-    /// write the answer its handler still gives as the answer of a newer
-    /// request under the same id, cancelling that one.
-    ///
-    /// The return of the handler is the last thing the transport sees of a
-    /// cancelled request. The SDK discards its answer an instant later, in
-    /// a loop that takes its events in no fixed order: a request read under
-    /// the same id within that instant is still given that answer. Only a
-    /// client that reuses its ids, which the revision forbids, can meet it,
-    /// and only on its own connection; closing it would mean taking
-    /// cancellation from the SDK.
-    Cancelled(Weak<OwnedSemaphorePermit>),
-}
-
-impl InFlight {
-    /// Give up the transport's copy of the place: the client cancelled.
-    fn cancel(&mut self) {
-        if let Claim::Held(place) = &self.claim {
-            let handler = Arc::downgrade(&place.permit);
-            self.claim = Claim::Cancelled(handler);
-        }
-    }
-
-    /// Whether the request is cancelled and its handler has returned.
-    fn is_over(&self) -> bool {
-        matches!(&self.claim, Claim::Cancelled(handler) if handler.strong_count() == 0)
-    }
+    /// The transport's copy of its place.
+    place: Place,
 }
 
 /// The place a request holds in the window of its connection, free again
 /// once every copy of it is dropped.
 ///
 /// One copy stays with the transport, until the answer is written or the
-/// request cancelled. The other travels with the request: the SDK moves what
-/// a request carries into the context of its handler, and drops that context
-/// when the handler returns.
+/// request cancelled. The other travels with the request ([`Admission`]).
 #[derive(Clone)]
 struct Place {
-    permit: Arc<OwnedSemaphorePermit>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// What a request carries from its transport to its handler: the SDK moves
+/// what a request carries into the context of its handler, and drops that
+/// context when the handler returns.
+#[derive(Clone)]
+struct Admission {
+    /// The id its client chose. The context names the one minted for it.
+    client: RequestId,
+    _place: Place,
+}
+
+/// Whether `id` is one [`ServedLines`] minted.
+fn is_own(id: &RequestId) -> bool {
+    matches!(id, RequestId::String(text) if text.starts_with(OWN_ID_PREFIX))
 }
 
 impl<T> ServedLines<T> {
@@ -502,9 +520,47 @@ impl<T> ServedLines<T> {
             lines,
             window: Arc::new(Semaphore::new(window.min(Semaphore::MAX_PERMITS))),
             in_flight: Vec::new(),
+            minted: 0,
             waiting: None,
             input_ended: false,
         }
+    }
+
+    /// An id no request of this connection was given, or `None` once there
+    /// is none left.
+    fn mint(&mut self) -> Option<RequestId> {
+        let own = RequestId::String(format!("{OWN_ID_PREFIX}{}", self.minted).into());
+        self.minted = self.minted.checked_add(1)?;
+        Some(own)
+    }
+
+    /// The request the SDK answers under `own`, no longer in flight from
+    /// here on.
+    fn answered(&mut self, own: &RequestId) -> Option<InFlight> {
+        let at = self.in_flight.iter().position(|known| known.own == *own)?;
+        Some(self.in_flight.remove(at))
+    }
+
+    /// The id its client chose for the subscription the SDK knows as `own`,
+    /// while it is open.
+    fn subscriber(&self, own: &RequestId) -> Option<RequestId> {
+        self.in_flight
+            .iter()
+            .find(|known| known.subscription && known.own == *own)
+            .map(|known| known.client.clone())
+    }
+
+    /// The request `client` names is cancelled by its client: the id the SDK
+    /// knows it by, or `None` when no request in flight has that id.
+    ///
+    /// Its id is free at once. Its place is not: the transport gives up its
+    /// copy here, and the handler holds the other until it returns.
+    fn cancelled(&mut self, client: &RequestId) -> Option<RequestId> {
+        let at = self
+            .in_flight
+            .iter()
+            .position(|known| known.client == *client)?;
+        Some(self.in_flight.remove(at).own)
     }
 
     /// The cancellation of one subscription still open, or `None` once there
@@ -513,13 +569,71 @@ impl<T> ServedLines<T> {
         let last = self
             .in_flight
             .iter()
-            .rposition(|known| known.subscription && matches!(known.claim, Claim::Held(_)))?;
-        let id = self.in_flight.remove(last).id;
+            .rposition(|known| known.subscription)?;
+        let own = self.in_flight.remove(last).own;
         Some(JsonRpcMessage::notification(
             ClientNotification::CancelledNotification(CancelledNotification::new(
-                CancelledNotificationParam::new(Some(id), Some("the connection ended".to_owned())),
+                CancelledNotificationParam::new(Some(own), Some("the connection ended".to_owned())),
             )),
         ))
+    }
+
+    /// `item` as its client is to read it, with the place of the request it
+    /// answers. `None` when it names a request that is no longer in flight:
+    /// it is not to be written.
+    ///
+    /// These are all the places where the SDK's model holds the id of a
+    /// request a client made: the id of a response and of an error, the
+    /// subscription a notification belongs to (in its `_meta`, and in the
+    /// result that ends it), and the request a cancellation names. An SDK
+    /// that wrote one anywhere else would send a client an id minted here:
+    /// the tests of this module look for one in every line the server writes
+    /// (`Wire::read`).
+    fn outgoing(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> Option<(TxJsonRpcMessage<RoleServer>, Option<Place>)> {
+        match item {
+            JsonRpcMessage::Response(mut response) => {
+                let request = self.answered(&response.id)?;
+                if let ServerResult::SubscriptionsListenResult(ended) = &mut response.result {
+                    ended.meta.set_subscription_id(request.client.clone());
+                }
+                response.id = request.client;
+                Some((JsonRpcMessage::Response(response), Some(request.place)))
+            }
+            JsonRpcMessage::Error(mut error) => {
+                // An error that names no request answers a line in which
+                // none could be read.
+                let Some(own) = &error.id else {
+                    return Some((JsonRpcMessage::Error(error), None));
+                };
+                let request = self.answered(own)?;
+                error.id = Some(request.client);
+                Some((JsonRpcMessage::Error(error), Some(request.place)))
+            }
+            JsonRpcMessage::Notification(mut notification) => {
+                let stamped = notification.notification.get_meta().subscription_id();
+                if let Some(own) = stamped {
+                    let client = self.subscriber(&own)?;
+                    notification
+                        .notification
+                        .get_meta_mut()
+                        .set_subscription_id(client);
+                }
+                // A server of this revision cancels a subscription of its
+                // client. Any other id names a request the server sent.
+                if let ServerNotification::CancelledNotification(cancelled) =
+                    &mut notification.notification
+                    && let Some(named) = &mut cancelled.params.request_id
+                    && is_own(named)
+                {
+                    *named = self.subscriber(named)?;
+                }
+                Some((JsonRpcMessage::Notification(notification), None))
+            }
+            request @ JsonRpcMessage::Request(_) => Some((request, None)),
+        }
     }
 }
 
@@ -530,22 +644,17 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
         &mut self,
         item: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let answered = match &item {
-            JsonRpcMessage::Response(response) => Some(&response.id),
-            JsonRpcMessage::Error(error) => error.id.as_ref(),
-            JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => None,
-        };
+        let outgoing = self.outgoing(item);
+        if outgoing.is_none() {
+            debug!("the SDK wrote for a request that is no longer in flight; not written");
+        }
         // The place of an answered request is kept until its answer is
         // written: an answer its client has not read is still held here.
-        let place = answered.and_then(|id| {
-            let at = self.in_flight.iter().position(|known| known.id == *id)?;
-            match self.in_flight.remove(at).claim {
-                Claim::Held(place) => Some(place),
-                Claim::Cancelled(_) => None,
-            }
-        });
-        let write = self.lines.send(item);
+        let write = outgoing.map(|(item, place)| (self.lines.send(item), place));
         async move {
+            let Some((write, place)) = write else {
+                return Ok(());
+            };
             let outcome = write.await;
             drop(place);
             outcome
@@ -560,14 +669,17 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
             return self.cancel_next_subscription();
         }
         while self.waiting.is_none() {
-            let Some(message) = self.lines.receive().await else {
+            let Some(mut message) = self.lines.receive().await else {
                 self.input_ended = true;
                 return self.cancel_next_subscription();
             };
-            self.in_flight.retain(|known| !known.is_over());
-            match &message {
+            match &mut message {
                 JsonRpcMessage::Request(request) => {
-                    if self.in_flight.iter().any(|known| known.id == request.id) {
+                    if self
+                        .in_flight
+                        .iter()
+                        .any(|known| known.client == request.id)
+                    {
                         warn!(
                             id = ?LoggedId(&request.id),
                             "a request reuses the id of a request still in flight; ignored"
@@ -578,14 +690,14 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
                 }
                 JsonRpcMessage::Notification(notification) => {
                     if let ClientNotification::CancelledNotification(cancelled) =
-                        &notification.notification
-                        && let Some(cancelled) = &cancelled.params.request_id
+                        &mut notification.notification
+                        && let Some(named) = &mut cancelled.params.request_id
                     {
-                        for known in &mut self.in_flight {
-                            if known.id == *cancelled {
-                                known.cancel();
-                            }
-                        }
+                        let Some(own) = self.cancelled(named) else {
+                            debug!("a cancellation names no request in flight; ignored");
+                            continue;
+                        };
+                        *named = own;
                     }
                     return Some(message);
                 }
@@ -593,21 +705,28 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
             }
         }
         // The window is never closed. Were it, nothing more could be served:
-        // the end of the input, as the SDK reads it.
+        // the end of the input, as the SDK reads it. So is a connection that
+        // has no id left to give.
         let permit = Arc::clone(&self.window).acquire_owned().await.ok()?;
-        let place = Place {
-            permit: Arc::new(permit),
-        };
+        let own = self.mint()?;
         let mut message = self.waiting.take()?;
         if let JsonRpcMessage::Request(request) = &mut message {
-            request.request.extensions_mut().insert(place.clone());
+            let place = Place {
+                _permit: Arc::new(permit),
+            };
+            let client = std::mem::replace(&mut request.id, own.clone());
+            request.request.extensions_mut().insert(Admission {
+                client: client.clone(),
+                _place: place.clone(),
+            });
             self.in_flight.push(InFlight {
-                id: request.id.clone(),
+                client,
+                own,
                 subscription: matches!(
                     request.request,
                     ClientRequest::SubscriptionsListenRequest(_)
                 ),
-                claim: Claim::Held(place),
+                place,
             });
         }
         Some(message)
@@ -618,13 +737,23 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for ServedLines<T> {
     }
 }
 
+/// The id its client chose for the request. On a byte stream the context
+/// names the id [`ServedLines`] minted for it; over HTTP, where each request
+/// is served on its own, the context names the client's.
+fn client_id(context: &RequestContext<RoleServer>) -> &RequestId {
+    context
+        .extensions
+        .get::<Admission>()
+        .map_or(&context.id, |admission| &admission.client)
+}
+
 /// The JSON-RPC id of the request, in the form the application handlers take.
 fn request_id(context: &RequestContext<RoleServer>) -> Option<Value> {
-    serde_json::to_value(&context.id).ok()
+    serde_json::to_value(client_id(context)).ok()
 }
 
 fn request_span(context: &RequestContext<RoleServer>, method: &'static str) -> Span {
-    tracing::info_span!("mcp.request", id = ?LoggedId(&context.id), method)
+    tracing::info_span!("mcp.request", id = ?LoggedId(client_id(context)), method)
 }
 
 /// The id of a request, as a log field. A client chooses its ids: a text one
@@ -1208,7 +1337,7 @@ impl ServerHandler for BridgeHandler {
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         let (notification_tx, mut publications) = mpsc::channel(NOTIFICATION_BUFFER);
         let subscription_id =
-            serde_json::to_value(&context.request_context().id).unwrap_or(Value::Null);
+            serde_json::to_value(client_id(context.request_context())).unwrap_or(Value::Null);
         self.server.subscriptions.register(
             subscription_id,
             registry_filter(context.accepted()),
@@ -1330,13 +1459,23 @@ mod tests {
                 .await;
         }
 
+        /// One line the server wrote. None may hold an id [`ServedLines`]
+        /// minted: those are for the SDK alone.
+        fn read(line: &str) -> Value {
+            assert!(
+                !line.contains(OWN_ID_PREFIX),
+                "the server wrote an id of its own minting: {line}"
+            );
+            serde_json::from_str(line).expect("the server should write one JSON value per line")
+        }
+
         async fn next(&mut self) -> Value {
             let line = tokio::time::timeout(WIRE_TIMEOUT, self.lines.next_line())
                 .await
                 .expect("the server should write within the timeout")
                 .expect("the server output should be readable")
                 .expect("the server should not have closed its output");
-            serde_json::from_str(&line).expect("the server should write one JSON value per line")
+            Self::read(&line)
         }
 
         /// What the server writes within [`SILENCE`], if anything.
@@ -1345,7 +1484,7 @@ mod tests {
                 .await
                 .ok()?
                 .expect("the server output should be readable")?;
-            Some(serde_json::from_str(&line).expect("one JSON value per line"))
+            Some(Self::read(&line))
         }
 
         /// The answer to request `id`, skipping the notifications before it.
@@ -1377,7 +1516,7 @@ mod tests {
                     .await
                     .expect("the server output should be readable")
                 {
-                    written.push(serde_json::from_str(&line).expect("one JSON value per line"));
+                    written.push(Self::read(&line));
                 }
                 (&mut self.served)
                     .await
@@ -3081,6 +3220,53 @@ mod tests {
         assert_eq!(tool_calls(&server), 1);
     }
 
+    /// The id of a cancelled request is free at once, while its handler
+    /// still runs: a request made under it is served, and answered for
+    /// itself. The revision forbids a client to reuse an id; one that does
+    /// is not left without an answer, nor given the answer of the request
+    /// it cancelled.
+    #[tokio::test]
+    async fn a_request_reusing_the_id_of_a_cancelled_request_is_served_for_itself() {
+        let server = shared_server();
+        let slots = every_slot(&server).await;
+        let mut wire = Wire::open(Arc::clone(&server));
+        // A call that waits for a slot, then cancelled by its client.
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": with_envelope(json!({ "name": "ssh_status", "arguments": {} })),
+        }))
+        .await;
+        wire.notify("notifications/cancelled", json!({ "requestId": 7 }))
+            .await;
+        // The same id, for a request that takes no slot.
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tasks/get",
+            "params": with_tasks_envelope(json!({ "taskId": "no-such-task" })),
+        }))
+        .await;
+
+        let reply = wire.next().await;
+        assert_eq!(reply["id"], json!(7), "{reply}");
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            json!("Task not found: no-such-task"),
+            "the answer of the request asked last"
+        );
+        assert_eq!(wire.next_if_any().await, None);
+        drop(slots);
+        assert_eq!(
+            wire.next_if_any().await,
+            None,
+            "nothing of the cancelled call"
+        );
+        assert_eq!(tool_calls(&server), 0);
+    }
+
     /// A subscription whose client is slow to read still ends when that
     /// client cancels it: the cancellation does not wait for the publication
     /// being written.
@@ -3261,6 +3447,8 @@ mod tests {
     struct Scripted {
         incoming: std::collections::VecDeque<RxJsonRpcMessage<RoleServer>>,
         read: Arc<Semaphore>,
+        /// What it was given to write, in order.
+        sent: Arc<std::sync::Mutex<Vec<Value>>>,
     }
 
     impl Scripted {
@@ -3269,6 +3457,7 @@ mod tests {
             Self {
                 incoming: incoming.into_iter().collect(),
                 read: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                sent: Arc::default(),
             }
         }
 
@@ -3289,8 +3478,12 @@ mod tests {
 
         fn send(
             &mut self,
-            _item: TxJsonRpcMessage<RoleServer>,
+            item: TxJsonRpcMessage<RoleServer>,
         ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            self.sent
+                .lock()
+                .expect("no test panics while it holds this lock")
+                .push(serde_json::to_value(&item).expect("a message"));
             let read = Arc::clone(&self.read);
             async move {
                 if let Ok(permit) = read.acquire_owned().await {
@@ -3317,7 +3510,20 @@ mod tests {
         incoming(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
     }
 
+    /// A request under an id of any form a client may choose.
+    fn scripted_request_as(
+        id: &Value,
+        method: &str,
+        params: &Value,
+    ) -> RxJsonRpcMessage<RoleServer> {
+        incoming(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+    }
+
     fn scripted_cancellation(id: u32) -> RxJsonRpcMessage<RoleServer> {
+        scripted_cancellation_of(&json!(id))
+    }
+
+    fn scripted_cancellation_of(id: &Value) -> RxJsonRpcMessage<RoleServer> {
         incoming(json!({
             "jsonrpc": "2.0",
             "method": "notifications/cancelled",
@@ -3325,26 +3531,62 @@ mod tests {
         }))
     }
 
-    fn scripted_answer(id: i64) -> TxJsonRpcMessage<RoleServer> {
+    /// The answer of the SDK to the request it knows as `own`.
+    fn scripted_answer(own: &RequestId) -> TxJsonRpcMessage<RoleServer> {
         JsonRpcMessage::error(
             ErrorData::internal_error("answered", None),
-            Some(RequestId::Number(id)),
+            Some(own.clone()),
         )
     }
 
-    fn scripted_id(message: &RxJsonRpcMessage<RoleServer>) -> Value {
-        serde_json::to_value(message).expect("a message")["id"].clone()
+    /// The id under which the SDK is handed `message`, a request.
+    fn own_id(message: &RxJsonRpcMessage<RoleServer>) -> RequestId {
+        match message {
+            JsonRpcMessage::Request(request) => request.id.clone(),
+            other => panic!("not a request: {other:?}"),
+        }
     }
 
-    /// The ids of the requests `transport` counts in flight, and of those
-    /// that are subscriptions.
+    /// The id its client chose for `message`, a request the transport handed
+    /// out: what its handler will read in its context.
+    fn client_of(message: &RxJsonRpcMessage<RoleServer>) -> RequestId {
+        match message {
+            JsonRpcMessage::Request(request) => request
+                .request
+                .extensions()
+                .get::<Admission>()
+                .expect("a request the transport handed out carries its admission")
+                .client
+                .clone(),
+            other => panic!("not a request: {other:?}"),
+        }
+    }
+
+    /// The request a cancellation handed to the SDK names.
+    fn cancelled_id(message: &RxJsonRpcMessage<RoleServer>) -> Value {
+        serde_json::to_value(message).expect("a message")["params"]["requestId"].clone()
+    }
+
+    fn as_json(id: &RequestId) -> Value {
+        serde_json::to_value(id).expect("an id")
+    }
+
+    /// What the line transport under `transport` was given to write so far.
+    fn written(sent: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        sent.lock()
+            .expect("no test panics while it holds this lock")
+            .clone()
+    }
+
+    /// The ids their client chose for the requests `transport` counts in
+    /// flight, and for those that are subscriptions.
     fn in_flight<T>(transport: &ServedLines<T>) -> (Vec<RequestId>, Vec<RequestId>) {
         let ids = |subscriptions_only: bool| {
             transport
                 .in_flight
                 .iter()
                 .filter(|known| known.subscription || !subscriptions_only)
-                .map(|known| known.id.clone())
+                .map(|known| known.client.clone())
                 .collect()
         };
         (ids(false), ids(true))
@@ -3364,23 +3606,27 @@ mod tests {
     #[tokio::test]
     async fn only_the_subscriptions_still_open_are_cancelled_at_the_end_of_the_input() {
         let listen = |id: u32| scripted_request(id, "subscriptions/listen", &listening_to_tools());
-        let mut transport = ServedLines::new(
-            Scripted::of([
-                listen(1),
-                listen(2),
-                scripted_cancellation(1),
-                scripted_request(3, "tools/list", &with_envelope(json!({}))),
-                listen(4),
-            ]),
-            8,
-        );
+        let lines = Scripted::of([
+            listen(1),
+            listen(2),
+            scripted_cancellation(1),
+            scripted_request(3, "tools/list", &with_envelope(json!({}))),
+            listen(4),
+        ]);
+        let sent = Arc::clone(&lines.sent);
+        let mut transport = ServedLines::new(lines, 8);
 
+        let mut handed = Vec::new();
         for _ in 0..5 {
-            transport
-                .receive()
-                .await
-                .expect("the script has five messages");
+            handed.push(
+                transport
+                    .receive()
+                    .await
+                    .expect("the script has five messages"),
+            );
         }
+        let (second, ordinary, fourth) =
+            (own_id(&handed[1]), own_id(&handed[3]), own_id(&handed[4]));
         let (all, subscriptions) = in_flight(&transport);
         assert_eq!(
             all,
@@ -3394,7 +3640,7 @@ mod tests {
 
         // The server ends subscription 2 itself: it is answered.
         transport
-            .send(scripted_answer(2))
+            .send(scripted_answer(&second))
             .await
             .expect("the script accepts everything");
         assert_eq!(in_flight(&transport).1, [RequestId::Number(4)]);
@@ -3404,13 +3650,23 @@ mod tests {
             .await
             .expect("subscription 4 is still open");
         assert_eq!(
-            serde_json::to_value(&cancellation).expect("a message")["params"]["requestId"],
-            json!(4)
+            cancelled_id(&cancellation),
+            as_json(&fourth),
+            "the SDK is told under the id it knows the subscription by"
         );
         assert!(transport.receive().await.is_none());
         assert!(transport.receive().await.is_none());
-        // The ordinary request is left to be answered.
+        // The ordinary request is left to be answered, and is.
         assert_eq!(in_flight(&transport).0, [RequestId::Number(3)]);
+        transport
+            .send(scripted_answer(&ordinary))
+            .await
+            .expect("the script accepts everything");
+        let ids: Vec<Value> = written(&sent)
+            .iter()
+            .map(|answer| answer["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(2), json!(3)]);
     }
 
     /// The window of a connection, one event at a time. A request holds its
@@ -3434,6 +3690,7 @@ mod tests {
 
         let first = transport.receive().await.expect("request 1");
         let second = transport.receive().await.expect("request 2");
+        let (first_own, second_own) = (own_id(&first), own_id(&second));
         assert!(
             reads_nothing(&mut transport).await,
             "the window is full: request 3 waits"
@@ -3442,7 +3699,7 @@ mod tests {
         // Request 1 is served and answered, but its client has not read the
         // answer: the server still holds it.
         drop(first);
-        let writing = tokio::spawn(transport.send(scripted_answer(1)));
+        let writing = tokio::spawn(transport.send(scripted_answer(&first_own)));
         assert!(reads_nothing(&mut transport).await);
         read.add_permits(1);
         writing
@@ -3450,19 +3707,16 @@ mod tests {
             .expect("the write should not panic")
             .expect("the script accepts everything");
         let third = transport.receive().await.expect("request 3");
-        assert_eq!(scripted_id(&third), json!(3));
+        assert_eq!(client_of(&third), RequestId::Number(3));
 
         // What is not a request is read with the window full: this is the
         // cancellation of request 3. Its handler has not returned yet.
         let cancellation = transport.receive().await.expect("the cancellation");
-        assert_eq!(
-            serde_json::to_value(&cancellation).expect("a message")["params"]["requestId"],
-            json!(3)
-        );
+        assert_eq!(cancelled_id(&cancellation), as_json(&own_id(&third)));
         assert!(reads_nothing(&mut transport).await, "request 4 waits");
         drop(third);
         let fourth = transport.receive().await.expect("request 4");
-        assert_eq!(scripted_id(&fourth), json!(4));
+        assert_eq!(client_of(&fourth), RequestId::Number(4));
 
         // Request 2: its handler returns first, and its answer is written
         // after.
@@ -3470,11 +3724,11 @@ mod tests {
         assert!(reads_nothing(&mut transport).await, "request 5 waits");
         read.add_permits(1);
         transport
-            .send(scripted_answer(2))
+            .send(scripted_answer(&second_own))
             .await
             .expect("the script accepts everything");
         let fifth = transport.receive().await.expect("request 5");
-        assert_eq!(scripted_id(&fifth), json!(5));
+        assert_eq!(client_of(&fifth), RequestId::Number(5));
 
         assert!(transport.receive().await.is_none(), "the end of the input");
     }
@@ -3489,7 +3743,7 @@ mod tests {
             8,
         );
 
-        let _first = transport.receive().await.expect("request 1");
+        let first = transport.receive().await.expect("request 1");
         let _second = transport.receive().await.expect("request 2");
         assert_eq!(
             in_flight(&transport).0,
@@ -3497,7 +3751,7 @@ mod tests {
         );
 
         transport
-            .send(scripted_answer(1))
+            .send(scripted_answer(&own_id(&first)))
             .await
             .expect("the script accepts everything");
         let _again = transport.receive().await.expect("request 1, asked again");
@@ -3508,47 +3762,388 @@ mod tests {
         assert!(transport.receive().await.is_none());
     }
 
-    /// The id of a cancelled request is not free until its handler has
-    /// returned. The SDK forgets a cancelled request at once: a new request
-    /// under its id would be given the answer the cancelled handler still
-    /// writes, and be cancelled by it.
+    /// The SDK is handed each request under an id minted for it: never the
+    /// one its client chose, never the same twice, whatever ids the client
+    /// uses and reuses. Its handler still reads the id the client chose.
     #[tokio::test]
-    async fn a_cancelled_request_keeps_its_id_until_its_handler_has_returned() {
-        let request = |id: u32| scripted_request(id, "tools/list", &with_envelope(json!({})));
+    async fn a_request_reaches_the_sdk_under_an_id_never_used_before() {
+        let request = |id: Value| scripted_request_as(&id, "tools/list", &with_envelope(json!({})));
+        // The last id is one this transport mints: a client gains nothing by
+        // naming it.
+        let minted_first = format!("{OWN_ID_PREFIX}0");
         let mut transport = ServedLines::new(
             Scripted::of([
-                request(1),
-                scripted_cancellation(1),
-                request(1),
-                request(2),
-                request(1),
+                request(json!(7)),
+                request(json!("a")),
+                scripted_cancellation(7),
+                request(json!(7)),
+                request(json!(minted_first)),
             ]),
             8,
         );
 
-        // The message the transport hands out is what the handler holds
-        // until it returns.
-        let cancelled = transport.receive().await.expect("request 1");
-        transport.receive().await.expect("its cancellation");
-        let next = transport.receive().await.expect("request 2");
+        let mut requests = Vec::new();
+        for _ in 0..5 {
+            let message = transport.receive().await.expect("five messages");
+            if matches!(message, JsonRpcMessage::Request(_)) {
+                requests.push(message);
+            }
+        }
+        let own: Vec<RequestId> = requests.iter().map(own_id).collect();
+        assert_eq!(own.len(), 4);
+        for (at, id) in own.iter().enumerate() {
+            assert!(is_own(id), "{id:?}");
+            assert!(!own[..at].contains(id), "{id:?} was given twice");
+        }
+        let chosen: Vec<RequestId> = requests.iter().map(client_of).collect();
         assert_eq!(
-            scripted_id(&next),
-            json!(2),
-            "the handler of request 1 has not returned: its id is not free"
+            chosen,
+            [
+                RequestId::Number(7),
+                RequestId::String("a".into()),
+                RequestId::Number(7),
+                RequestId::String(minted_first.as_str().into()),
+            ]
         );
+    }
+
+    /// What the SDK answers under the id it knows a request by is written
+    /// under the id its client chose, a number or a text, and the request is
+    /// no longer in flight.
+    #[tokio::test]
+    async fn an_answer_is_written_under_the_id_its_client_chose() {
+        let request = |id: Value| scripted_request_as(&id, "tools/list", &with_envelope(json!({})));
+        let lines = Scripted::of([request(json!(5)), request(json!("five"))]);
+        let sent = Arc::clone(&lines.sent);
+        let mut transport = ServedLines::new(lines, 8);
+        let by_number = transport.receive().await.expect("request 5");
+        let by_text = transport.receive().await.expect("request five");
+
+        transport
+            .send(JsonRpcMessage::response(
+                ServerResult::empty(()),
+                own_id(&by_number),
+            ))
+            .await
+            .expect("the script accepts everything");
+        transport
+            .send(scripted_answer(&own_id(&by_text)))
+            .await
+            .expect("the script accepts everything");
+
+        let written = written(&sent);
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(written[0]["id"], json!(5));
+        assert!(written[0]["result"].is_object(), "{}", written[0]);
+        assert_eq!(written[1]["id"], json!("five"));
+        assert_eq!(written[1]["error"]["message"], json!("answered"));
+        assert_eq!(in_flight(&transport).0, Vec::<RequestId>::new());
+
+        // An error that names no request is written as it is.
+        transport
+            .send(JsonRpcMessage::error(
+                ErrorData::invalid_request("no id could be read", None),
+                None,
+            ))
+            .await
+            .expect("the script accepts everything");
+        let last = &self::written(&sent)[2];
+        assert_eq!(last.get("id"), None, "{last}");
+    }
+
+    /// What a cancelled request still writes is not taken for the business
+    /// of a request made under its id since. The SDK forgets a cancelled
+    /// request at once and takes its events in no fixed order: the answer of
+    /// the cancelled handler may reach the transport before the newer
+    /// request is read, or after. In either order it is not written, and it
+    /// leaves the newer request in flight, with its place.
+    #[tokio::test]
+    async fn the_answer_of_a_cancelled_request_reaches_no_request_under_its_id() {
+        for newer_is_read_first in [false, true] {
+            let request = || scripted_request(7, "tools/list", &with_envelope(json!({})));
+            let lines = Scripted::of([request(), scripted_cancellation(7), request()]);
+            let sent = Arc::clone(&lines.sent);
+            let mut transport = ServedLines::new(lines, 2);
+
+            let cancelled = transport.receive().await.expect("request 7");
+            let late = own_id(&cancelled);
+            transport.receive().await.expect("its cancellation");
+            // The cancelled handler returns: its answer is on its way.
+            drop(cancelled);
+
+            let mut asked_again = None;
+            if newer_is_read_first {
+                asked_again = Some(transport.receive().await.expect("request 7, again"));
+            }
+            transport
+                .send(scripted_answer(&late))
+                .await
+                .expect("the script accepts everything");
+            assert_eq!(written(&sent), Vec::<Value>::new(), "the late answer");
+            let asked_again = match asked_again {
+                Some(request) => request,
+                None => transport.receive().await.expect("request 7, again"),
+            };
+            let newer = own_id(&asked_again);
+            assert_ne!(late, newer, "the SDK must be able to tell them apart");
+            assert_eq!(in_flight(&transport).0, [RequestId::Number(7)]);
+            assert_eq!(
+                transport.window.available_permits(),
+                1,
+                "the newer request holds its place"
+            );
+
+            // The late answer once more, now that the newer request is in
+            // flight: this is the order in which the SDK, knowing both under
+            // one id, gave the answer of the first to the second.
+            transport
+                .send(scripted_answer(&late))
+                .await
+                .expect("the script accepts everything");
+            assert_eq!(written(&sent), Vec::<Value>::new(), "the late answer");
+            assert_eq!(in_flight(&transport).0, [RequestId::Number(7)]);
+
+            transport
+                .send(JsonRpcMessage::response(ServerResult::empty(()), newer))
+                .await
+                .expect("the script accepts everything");
+            let written = written(&sent);
+            assert_eq!(written.len(), 1, "{written:?}");
+            assert_eq!(written[0]["id"], json!(7));
+            assert!(written[0]["result"].is_object(), "its own answer");
+            assert_eq!(in_flight(&transport).0, Vec::<RequestId>::new());
+            drop(asked_again);
+            assert_eq!(transport.window.available_permits(), 2);
+        }
+    }
+
+    /// A cancellation reaches the SDK under the id the SDK knows the request
+    /// by, and one that names no request in flight does not reach it: the
+    /// SDK would look it up among the ids minted here.
+    #[tokio::test]
+    async fn a_cancellation_reaches_the_sdk_under_the_id_it_knows_or_not_at_all() {
+        let request = |id: u32| scripted_request(id, "tools/list", &with_envelope(json!({})));
+        let mut transport = ServedLines::new(
+            Scripted::of([
+                request(5),
+                request(6),
+                // The ids minted for the two requests, and an id nobody has.
+                scripted_cancellation_of(&json!(format!("{OWN_ID_PREFIX}0"))),
+                scripted_cancellation_of(&json!(format!("{OWN_ID_PREFIX}1"))),
+                scripted_cancellation(9),
+                scripted_cancellation(5),
+                incoming(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "reason": "names nothing" },
+                })),
+                // The same again: request 5 is no longer in flight.
+                scripted_cancellation(5),
+            ]),
+            8,
+        );
+        let fifth = transport.receive().await.expect("request 5");
+        let sixth = transport.receive().await.expect("request 6");
         assert_eq!(
-            in_flight(&transport).0,
-            [RequestId::Number(1), RequestId::Number(2)]
+            [own_id(&fifth), own_id(&sixth)].map(|own| as_json(&own)),
+            [
+                json!(format!("{OWN_ID_PREFIX}0")),
+                json!(format!("{OWN_ID_PREFIX}1"))
+            ],
+            "the control: the first two cancellations name ids the SDK knows"
         );
 
-        drop(cancelled);
-        let again = transport.receive().await.expect("request 1, asked again");
-        assert_eq!(scripted_id(&again), json!(1));
+        let cancellation = transport.receive().await.expect("the cancellation of 5");
+        assert_eq!(cancelled_id(&cancellation), as_json(&own_id(&fifth)));
+        assert_eq!(in_flight(&transport).0, [RequestId::Number(6)]);
+
+        let naming_nothing = transport
+            .receive()
+            .await
+            .expect("the one that names nothing");
+        assert_eq!(cancelled_id(&naming_nothing), Value::Null);
+        assert!(transport.receive().await.is_none(), "the end of the input");
+        assert_eq!(in_flight(&transport).0, [RequestId::Number(6)]);
+    }
+
+    /// A notification the SDK stamps for a subscription is written while
+    /// that subscription is open, under the id its client chose, and not
+    /// otherwise: not for a subscription that ended, although its client
+    /// opened another under the same id, and not for an ordinary request.
+    /// One that belongs to no subscription is written as it is.
+    #[tokio::test]
+    async fn a_notification_is_written_for_the_subscription_it_belongs_to_while_it_is_open() {
+        let listen =
+            || scripted_request_as(&json!("s"), "subscriptions/listen", &listening_to_tools());
+        let lines = Scripted::of([
+            listen(),
+            scripted_cancellation_of(&json!("s")),
+            listen(),
+            scripted_request(2, "tools/list", &with_envelope(json!({}))),
+        ]);
+        let sent = Arc::clone(&lines.sent);
+        let mut transport = ServedLines::new(lines, 8);
+        let ended = own_id(&transport.receive().await.expect("the first subscription"));
+        transport.receive().await.expect("its cancellation");
+        let open = own_id(&transport.receive().await.expect("the second subscription"));
+        let ordinary = own_id(&transport.receive().await.expect("request 2"));
+
+        let stamped = |own: Option<&RequestId>| {
+            let mut notification = ServerNotification::ToolListChangedNotification(
+                rmcp::model::ToolListChangedNotification::default(),
+            );
+            if let Some(own) = own {
+                notification.get_meta_mut().set_subscription_id(own.clone());
+            }
+            JsonRpcMessage::notification(notification)
+        };
+        for stale in [&ended, &ordinary] {
+            transport
+                .send(stamped(Some(stale)))
+                .await
+                .expect("the script accepts everything");
+        }
+        assert_eq!(written(&sent), Vec::<Value>::new());
+
+        transport
+            .send(stamped(Some(&open)))
+            .await
+            .expect("the script accepts everything");
+        transport
+            .send(stamped(None))
+            .await
+            .expect("the script accepts everything");
+        let written = written(&sent);
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(
+            written[0]["params"]["_meta"][keys::SUBSCRIPTION_ID],
+            json!("s"),
+            "{}",
+            written[0]
+        );
+        assert_eq!(
+            written[1],
+            json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
+        );
         assert_eq!(
             in_flight(&transport).0,
-            [RequestId::Number(2), RequestId::Number(1)],
-            "the cancelled request is forgotten once its handler has returned"
+            [RequestId::String("s".into()), RequestId::Number(2)],
+            "a notification ends nothing"
         );
+    }
+
+    /// The result with which the server ends a subscription names it twice,
+    /// in its id and in its `_meta`: both are the id its client chose.
+    #[tokio::test]
+    async fn the_end_of_a_subscription_names_the_id_its_client_chose() {
+        let lines = Scripted::of([scripted_request_as(
+            &json!("s"),
+            "subscriptions/listen",
+            &listening_to_tools(),
+        )]);
+        let sent = Arc::clone(&lines.sent);
+        let mut transport = ServedLines::new(lines, 8);
+        let open = own_id(&transport.receive().await.expect("the subscription"));
+
+        transport
+            .send(JsonRpcMessage::response(
+                ServerResult::SubscriptionsListenResult(
+                    rmcp::model::SubscriptionsListenResult::complete(open.clone()),
+                ),
+                open,
+            ))
+            .await
+            .expect("the script accepts everything");
+        let written = written(&sent);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0]["id"], json!("s"));
+        assert_eq!(
+            written[0]["result"]["_meta"][keys::SUBSCRIPTION_ID],
+            json!("s"),
+            "{}",
+            written[0]
+        );
+    }
+
+    /// A server of this revision ends a subscription of its client by a
+    /// cancellation that names it. Should the SDK write one, it names the id
+    /// the client chose; one for a subscription that is not open is not
+    /// written; one that names a request the server itself sent is.
+    #[tokio::test]
+    async fn a_cancellation_the_server_writes_names_the_id_its_client_chose() {
+        let lines = Scripted::of([scripted_request_as(
+            &json!("s"),
+            "subscriptions/listen",
+            &listening_to_tools(),
+        )]);
+        let sent = Arc::clone(&lines.sent);
+        let mut transport = ServedLines::new(lines, 8);
+        let open = own_id(&transport.receive().await.expect("the subscription"));
+
+        let cancelling = |named: RequestId| {
+            JsonRpcMessage::notification(ServerNotification::CancelledNotification(
+                CancelledNotification::new(CancelledNotificationParam::new(Some(named), None)),
+            ))
+        };
+        let not_open = RequestId::String(format!("{OWN_ID_PREFIX}99").into());
+        for named in [not_open, open, RequestId::Number(3)] {
+            transport
+                .send(cancelling(named))
+                .await
+                .expect("the script accepts everything");
+        }
+        let named: Vec<Value> = written(&sent)
+            .iter()
+            .map(|cancellation| cancellation["params"]["requestId"].clone())
+            .collect();
+        assert_eq!(named, [json!("s"), json!(3)]);
+    }
+
+    /// The id of a cancelled request is free at once: its client may ask
+    /// again under it while the cancelled handler still runs. Its place is
+    /// not: it is given back when that handler returns.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_request_frees_its_id_at_once_and_its_place_when_its_handler_returns() {
+        let request = || scripted_request(1, "tools/list", &with_envelope(json!({})));
+        let script = || [request(), scripted_cancellation(1), request()];
+
+        // A window of one: the request asked again waits for the place.
+        let mut transport = ServedLines::new(Scripted::of(script()), 1);
+        let cancelled = transport.receive().await.expect("request 1");
+        transport.receive().await.expect("its cancellation");
+        assert_eq!(
+            in_flight(&transport).0,
+            Vec::<RequestId>::new(),
+            "the id is free"
+        );
+        assert!(
+            reads_nothing(&mut transport).await,
+            "the cancelled handler has not returned: it holds the only place"
+        );
+        drop(cancelled);
+        let again = transport.receive().await.expect("request 1, asked again");
+        assert_eq!(client_of(&again), RequestId::Number(1));
+
+        // A window of two: it is handed out while the cancelled handler runs.
+        let mut transport = ServedLines::new(Scripted::of(script()), 2);
+        let cancelled = transport.receive().await.expect("request 1");
+        transport.receive().await.expect("its cancellation");
+        let again = transport.receive().await.expect("request 1, asked again");
+        assert_eq!(client_of(&again), RequestId::Number(1));
+        assert_ne!(own_id(&cancelled), own_id(&again));
+        assert_eq!(transport.window.available_permits(), 0);
+    }
+
+    /// A connection that has given every id it could reads no more: an id is
+    /// never given twice.
+    #[tokio::test]
+    async fn a_connection_out_of_ids_reads_no_more() {
+        let request = |id: u32| scripted_request(id, "tools/list", &with_envelope(json!({})));
+        let mut transport = ServedLines::new(Scripted::of([request(1), request(2)]), 8);
+        transport.minted = u64::MAX;
+
         assert!(transport.receive().await.is_none());
+        assert_eq!(in_flight(&transport).0, Vec::<RequestId>::new());
+        assert_eq!(transport.minted, u64::MAX);
     }
 }

@@ -183,7 +183,13 @@ refused over HTTP. What a client sees change is listed under Changed.
   - A request that reuses the id of a request of the same connection still
     in flight is ignored, and logged: it is not run, and it is not answered,
     as an answer under that id would read as the answer of the first. The
-    id of a cancelled request is free again once its handler has returned.
+    id of a cancelled request is free at once: a request made under it is
+    served, and nothing the cancelled request still writes (its answer, a
+    notification of the subscription it was) is written under that id. The
+    SDK knows each request of a connection by an id the server gives it,
+    never by the one its client chose, and what it writes is given the
+    client's id back on its way out. A cancellation that names no request
+    in flight is dropped where it is read.
   - When the client closes its side, the calls in flight have 5 s to answer
     (2 s in 8.0.0), then they are cancelled; 8.0.0 left them running until
     the process ended. Subscriptions end at once and are not answered.
