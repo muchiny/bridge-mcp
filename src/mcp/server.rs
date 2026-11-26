@@ -976,8 +976,7 @@ impl McpServer {
                 // call because the client's answer was odd would be worse than
                 // the scoping it buys.
                 roots = serde_json::from_value::<RootsListResult>(answer.clone())
-                    .map(|r| r.roots)
-                    .unwrap_or_default();
+                    .map_or_default(|r| r.roots);
             } else {
                 pending.insert(
                     Self::ROOTS_KEY.to_string(),

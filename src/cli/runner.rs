@@ -2420,8 +2420,7 @@ pub async fn run_describe_tool(
             let required: Vec<&str> = input_schema
                 .get("required")
                 .and_then(serde_json::Value::as_array)
-                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect());
 
             for (name, prop) in props {
                 let prop_type = prop.get("type").and_then(|t| t.as_str()).unwrap_or("any");

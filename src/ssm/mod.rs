@@ -210,10 +210,7 @@ impl SsmConnection {
 
             match invocation {
                 Ok(result) => {
-                    let status = result
-                        .status()
-                        .map(|s| s.as_str().to_string())
-                        .unwrap_or_default();
+                    let status = result.status().map_or_default(|s| s.as_str().to_string());
 
                     match status.as_str() {
                         "Success" | "Failed" | "Cancelled" | "TimedOut" => {

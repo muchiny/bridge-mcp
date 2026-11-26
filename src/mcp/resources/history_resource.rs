@@ -119,19 +119,17 @@ impl ResourceHandler for HistoryResourceHandler {
 /// occurrence. URL-decoding is NOT applied — history URIs are internal and
 /// don't carry arbitrary user input.
 fn parse_query(query: Option<&str>) -> HashMap<String, String> {
-    query
-        .map(|q| {
-            q.split('&')
-                .filter(|s| !s.is_empty())
-                .map(|kv| {
-                    kv.split_once('=')
-                        .map_or((kv.to_string(), String::new()), |(k, v)| {
-                            (k.to_string(), v.to_string())
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    query.map_or_default(|q| {
+        q.split('&')
+            .filter(|s| !s.is_empty())
+            .map(|kv| {
+                kv.split_once('=')
+                    .map_or((kv.to_string(), String::new()), |(k, v)| {
+                        (k.to_string(), v.to_string())
+                    })
+            })
+            .collect()
+    })
 }
 
 /// Parse a relative duration string like `1h`, `30m`, `24h`, `2d` into an

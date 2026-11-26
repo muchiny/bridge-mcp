@@ -188,8 +188,7 @@ impl ConnectionPool {
             let mut connections = self.connections.lock().await;
             connections
                 .get_mut(host_name)
-                .map(std::mem::take)
-                .unwrap_or_default()
+                .map_or_default(std::mem::take)
         }; // Lock released here
 
         let mut to_return = Vec::new();

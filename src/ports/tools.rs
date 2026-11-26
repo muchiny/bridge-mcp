@@ -95,7 +95,7 @@ impl MrtrSlot {
     /// How many requests were recorded.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.pending.lock().map(|p| p.len()).unwrap_or_default()
+        self.pending.lock().map_or_default(|p| p.len())
     }
 
     /// Whether nothing was recorded.
@@ -109,8 +109,7 @@ impl MrtrSlot {
     pub fn take(&self) -> serde_json::Map<String, Value> {
         self.pending
             .lock()
-            .map(|mut p| std::mem::take(&mut *p))
-            .unwrap_or_default()
+            .map_or_default(|mut p| std::mem::take(&mut *p))
     }
 }
 

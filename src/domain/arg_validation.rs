@@ -63,8 +63,7 @@ pub fn declared_keys(schema: &serde_json::Value) -> Vec<String> {
     schema
         .get("properties")
         .and_then(serde_json::Value::as_object)
-        .map(|props| props.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|props| props.keys().cloned().collect())
 }
 
 /// Reject any key in `provided` that `known` does not declare.

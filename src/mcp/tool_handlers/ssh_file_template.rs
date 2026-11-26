@@ -99,8 +99,7 @@ impl StandardTool for FileTemplateTool {
         let vars_vec: Vec<(String, String)> = args
             .variables
             .as_ref()
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
+            .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         FileAdvancedCommandBuilder::build_template_command(
             &args.template_path,
             &args.output_path,

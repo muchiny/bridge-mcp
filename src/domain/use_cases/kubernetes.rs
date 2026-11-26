@@ -3815,12 +3815,8 @@ impl KubernetesCommandBuilder {
 
         let prefix = kubectl_detect_prefix(kubectl_bin);
         let ctx_flag = kubectl_context_flag(context);
-        let ns_flag = namespace
-            .map(|ns| format!(" -n {}", shell_escape(ns)))
-            .unwrap_or_default();
-        let addr_flag = address
-            .map(|a| format!(" --address {}", shell_escape(a)))
-            .unwrap_or_default();
+        let ns_flag = namespace.map_or_default(|ns| format!(" -n {}", shell_escape(ns)));
+        let addr_flag = address.map_or_default(|a| format!(" --address {}", shell_escape(a)));
         let ports_esc = shell_escape(ports);
         let target_esc = shell_escape(target);
         let wait_esc = shell_escape(&wait_secs.to_string());
@@ -4065,7 +4061,7 @@ Install Calico/Cilium or k3s --flannel-backend=none for enforcement.'; \
         let ns_val = namespace.unwrap_or("default");
 
         // Build the raw API path: /api/v1/namespaces/<ns>/<resource>/<name>[:<port>]/proxy<path>
-        let port_suffix = port.map(|p| format!(":{p}")).unwrap_or_default();
+        let port_suffix = port.map_or_default(|p| format!(":{p}"));
         let raw_path =
             format!("/api/v1/namespaces/{ns_val}/{resource}/{name}{port_suffix}/proxy{proxy_path}");
         let raw_path_esc = shell_escape(&raw_path);
@@ -4101,9 +4097,7 @@ Install Calico/Cilium or k3s --flannel-backend=none for enforcement.'; \
 
         let prefix = kubectl_detect_prefix(kubectl_bin);
         let ctx_flag = kubectl_context_flag(context);
-        let ns_flag = namespace
-            .map(|ns| format!(" -n {}", shell_escape(ns)))
-            .unwrap_or_default();
+        let ns_flag = namespace.map_or_default(|ns| format!(" -n {}", shell_escape(ns)));
 
         let mut cmd = String::new();
         let _ = write!(
