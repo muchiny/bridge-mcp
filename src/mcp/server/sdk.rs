@@ -140,14 +140,15 @@ const METHODS_WITH_PARAMS: &[&str] = &[
 /// INFO, with the id and the reason of a cancellation; each error it answers
 /// at WARN; each request and each result whole at DEBUG; every message at
 /// TRACE. The arguments of a tool call are command lines, paths and
-/// passwords, and they reach no log of this server (the audit log keeps
-/// their names). So the SDK logs its faults and nothing else: at ERROR it
-/// writes the text of an I/O or serialization error, a size limit, a task
-/// that panicked, never a message.
+/// passwords. Of a request this server logs what its own lines choose to
+/// (the tool, the host, the command), and the SDK must add nothing to it. So
+/// the SDK logs its faults and nothing else: at ERROR it writes the text of
+/// an I/O or serialization error, a size limit, a task that panicked, never
+/// a message.
 ///
 /// [`crate::telemetry`] applies it to every layer, and no `RUST_LOG` lifts
-/// it. The wire tests of this file send a marked request of each kind and
-/// read the log: an SDK that moves its events is noticed there.
+/// it. The wire tests of this file send a marked message for each way of
+/// `SAID` and read the log: an SDK that moves its events is noticed there.
 pub(crate) const LOG_CEILING: (&str, LevelFilter) = ("rmcp", LevelFilter::ERROR);
 
 /// What a request may do besides being answered, and who it comes from. A
@@ -2561,7 +2562,7 @@ mod tests {
 
     /// Each way the text of a client reaches a line the SDK logs, and the
     /// text sent that way.
-    const SAID: [(&str, &str); 6] = [
+    const SAID: [(&str, &str); 7] = [
         ("a line that is not a message", "CANARY-line-51d0"),
         ("the arguments of a call", "CANARY-arguments-8e3b"),
         ("a result that quotes its request", "CANARY-quoted-c410"),
@@ -2571,12 +2572,21 @@ mod tests {
             "CANARY-notification-6f09",
         ),
         ("the reason of a cancellation", "CANARY-reason-d5e2"),
+        ("an error that answers no request", "CANARY-answer-9b1c"),
     ];
 
     /// A connection on which a client says each of [`SAID`], served to its
     /// end.
     async fn say_it_all(server: Arc<McpServer>) {
-        let [line, arguments, quoted, refused, notification, reason] = SAID.map(|(_, said)| said);
+        let [
+            line,
+            arguments,
+            quoted,
+            refused,
+            notification,
+            reason,
+            answer,
+        ] = SAID.map(|(_, said)| said);
         let mut wire = Wire::open(server);
 
         wire.writer
@@ -2629,6 +2639,14 @@ mod tests {
             json!({ "requestId": listening, "reason": reason }),
         )
         .await;
+
+        // This server sends no request: an error from its client answers
+        // none, and the SDK logs it before dropping it.
+        let unasked = json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": answer } });
+        wire.writer
+            .write_all(format!("{unasked}\n").as_bytes())
+            .await
+            .expect("the server should still be reading");
 
         // Lines are taken in the order they are written: once this one is
         // answered, every line before it has been.

@@ -31,7 +31,14 @@
 //! rest. A `RUST_LOG` that names a capped target is accepted, changes
 //! nothing above the ceiling, and is told so once on stderr
 //! (`capped_notice`); `RUST_LOG=debug` or `trace` names no target and is
-//! told nothing.
+//! told nothing. A span of a capped target is capped like its events: below
+//! the ceiling it is not created, so a directive that selects what is logged
+//! by the name of such a span (`[serve_inner]=debug`) selects nothing.
+//!
+//! A `RUST_LOG` that is not a filter (a level that does not exist, a space
+//! after a comma) is refused whole by `tracing-subscriber`: the server then
+//! logs at `info` and says so on stderr (`filter_asked`), where it used to
+//! say nothing.
 //!
 //! There is no setting that lifts the ceiling. The log has readers its
 //! operator does not choose: stderr goes to the MCP client, the export to a
@@ -102,15 +109,13 @@ impl TelemetryConfig {
 /// and are surfaced to the caller so `main()` can fail loudly instead of
 /// silently dropping telemetry.
 pub fn init_telemetry(config: &TelemetryConfig) -> anyhow::Result<()> {
-    if let Some(notice) = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|directives| capped_notice(&directives, CAPPED))
-    {
+    let asked = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let (filter, notice) = filter_asked(asked.as_deref(), CAPPED);
+    if let Some(notice) = notice {
         // Not through `tracing`: there is no subscriber yet, and the filter
         // that names a capped target may well enable nothing else.
         eprintln!("{notice}");
     }
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let ceiling = Ceiling::of_this_server();
     let colored = config.colored_output;
 
@@ -180,14 +185,46 @@ impl<S: Subscriber> Layer<S> for Ceiling {
     // before they are built.
 }
 
+/// What is logged when `RUST_LOG` is unset, or is not a filter.
+const DEFAULT_FILTER: &str = "info";
+
+/// The filter `asked` for (the value of `RUST_LOG`, when it is set), and
+/// what its operator is told on stderr, if anything.
+///
+/// A value that is not a filter is refused whole, as
+/// `EnvFilter::try_from_default_env` refuses it: the filter is then
+/// [`DEFAULT_FILTER`], and the operator is told so, with the reason the
+/// filter gives. A filter that names a capped target is told what it
+/// does not do ([`capped_notice`]); one refused is not, having named
+/// nothing.
+fn filter_asked(
+    asked: Option<&str>,
+    capped: &[(&str, LevelFilter)],
+) -> (EnvFilter, Option<String>) {
+    let Some(directives) = asked else {
+        return (EnvFilter::new(DEFAULT_FILTER), None);
+    };
+    match EnvFilter::try_new(directives) {
+        Ok(filter) => (filter, capped_notice(directives, capped)),
+        Err(refusal) => (
+            EnvFilter::new(DEFAULT_FILTER),
+            Some(format!(
+                "bridge-mcp: RUST_LOG is not a filter ({refusal}): \
+                 logging at `{DEFAULT_FILTER}`"
+            )),
+        ),
+    }
+}
+
 /// What an operator whose `RUST_LOG` names a capped target is told: the
 /// directive is accepted and changes nothing above the ceiling.
 ///
-/// The target of a directive is what stands before its `=` or its `[`; a
-/// bare level (`debug`) names no target.
+/// The target of a directive is what stands before its `=` or its `[`, to
+/// the letter, as the filter reads it; a bare level (`debug`) names no
+/// target.
 fn capped_notice(directives: &str, capped: &[(&str, LevelFilter)]) -> Option<String> {
     directives.split(',').find_map(|directive| {
-        let target = directive.split(['=', '[']).next()?.trim();
+        let target = directive.split(['=', '[']).next()?;
         let (prefix, most) = capped
             .iter()
             .find(|(prefix, _)| target.starts_with(prefix))?;
@@ -755,7 +792,7 @@ mod tests {
             "capped",
             "capped=trace",
             "info,capped::inner=debug",
-            "warn, capped=off",
+            "warn,capped=off",
             "capped[serving]=trace",
         ] {
             let notice = capped_notice(named, TEST_CAPPED).unwrap_or_default();
@@ -772,8 +809,72 @@ mod tests {
             "elsewhere=trace",
             "uncapped=trace",
             "info,elsewhere::capped=debug",
+            // The filter reads a target to the letter, and so does the
+            // notice: ` capped` is another target than `capped`.
+            "warn, capped",
         ] {
             assert_eq!(capped_notice(unnamed, TEST_CAPPED), None, "{unnamed}");
+        }
+    }
+
+    /// What `RUST_LOG` asks for is what is logged, and a `RUST_LOG` that
+    /// names a capped target is told what it does not do.
+    #[test]
+    fn a_filter_asked_for_is_the_filter_and_is_told_what_it_does_not_do() {
+        for (asked, named) in [
+            ("debug", false),
+            ("warn,elsewhere=trace", false),
+            ("warn,capped=trace", true),
+            ("capped[serving]=trace", true),
+        ] {
+            let (filter, notice) = filter_asked(Some(asked), TEST_CAPPED);
+            assert_eq!(
+                filter.to_string(),
+                EnvFilter::new(asked).to_string(),
+                "{asked}"
+            );
+            assert_eq!(
+                notice,
+                capped_notice(asked, TEST_CAPPED),
+                "{asked}: the notice of a filter that was accepted"
+            );
+            assert_eq!(notice.is_some(), named, "{asked}");
+        }
+    }
+
+    /// No `RUST_LOG` is `info`, and nothing is said.
+    #[test]
+    fn no_filter_asked_for_is_info_and_nothing_is_said() {
+        let (filter, notice) = filter_asked(None, TEST_CAPPED);
+        assert_eq!(filter.to_string(), EnvFilter::new("info").to_string());
+        assert_eq!(filter.to_string(), "info");
+        assert_eq!(notice, None);
+    }
+
+    /// A `RUST_LOG` the filter refuses is refused whole: the server logs at
+    /// `info`, says so, and does not say that a directive of that value was
+    /// accepted.
+    #[test]
+    fn a_rust_log_that_is_no_filter_is_said_so_and_info_is_used() {
+        for refused in [
+            // A space after the comma: the directive is ` capped=trace`,
+            // which is none.
+            "elsewhere=debug, capped=trace",
+            "capped=verbose",
+            "elsewhere=debug,capped=loud",
+        ] {
+            assert!(EnvFilter::try_new(refused).is_err(), "{refused}");
+            let (filter, notice) = filter_asked(Some(refused), TEST_CAPPED);
+            assert_eq!(filter.to_string(), "info", "{refused}");
+            let notice = notice.unwrap_or_default();
+            assert!(
+                notice.starts_with("bridge-mcp: RUST_LOG is not a filter (")
+                    && notice.ends_with("): logging at `info`"),
+                "{refused}: {notice}"
+            );
+            assert!(!notice.contains("names"), "{refused}: {notice}");
+            assert!(!notice.contains("elsewhere"), "{refused}: {notice}");
+            assert_eq!(notice.lines().count(), 1, "{refused}: {notice}");
         }
     }
 
