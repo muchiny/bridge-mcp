@@ -187,10 +187,12 @@ fn is_remote_name(name: &str) -> bool {
 /// The result is empty when git would stop with `No directory name could be
 /// guessed`.
 fn git_clone_directory_name(url: &str) -> &str {
-    let mut rest = url.find("://").map_or(url, |i| &url[i + 3..]);
+    let mut rest = url.split_once("://").map_or(url, |(_, after)| after);
     let authority_end = rest.find('/').unwrap_or(rest.len());
-    if let Some(at) = rest[..authority_end].rfind('@') {
-        rest = &rest[at + 1..];
+    if let Some(at) = rest.get(..authority_end).and_then(|a| a.rfind('@'))
+        && let Some(after) = rest.get(at.saturating_add(1)..)
+    {
+        rest = after;
     }
     last_url_component(rest, true)
 }

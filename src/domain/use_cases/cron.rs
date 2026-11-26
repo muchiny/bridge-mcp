@@ -37,7 +37,7 @@ pub fn validate_cron_schedule(schedule: &str) -> Result<()> {
             return Err(BridgeError::CommandDenied {
                 reason: format!(
                     "Invalid cron field {}: '{}' contains invalid characters",
-                    i + 1,
+                    i.saturating_add(1),
                     field
                 ),
             });

@@ -143,7 +143,7 @@ pub fn compute_multi_host_diff(
                     large_output_fallback: false,
                 },
             );
-            matching += 1;
+            matching = matching.saturating_add(1);
             continue;
         }
 
@@ -162,7 +162,7 @@ pub fn compute_multi_host_diff(
         };
 
         if matches {
-            matching += 1;
+            matching = matching.saturating_add(1);
         } else {
             divergent_hosts.push(host.clone());
         }
@@ -180,7 +180,7 @@ pub fn compute_multi_host_diff(
     }
 
     let total = results.len();
-    let divergent = total - matching;
+    let divergent = total.saturating_sub(matching);
 
     Ok(MultiHostDiff {
         baseline_host: baseline_host.to_string(),

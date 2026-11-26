@@ -289,7 +289,7 @@ fn quote_refused_value(value: &str) -> String {
     } else {
         format!(
             "'{shown}' (first {MAX_SHOWN_CHARS} of {} characters)",
-            MAX_SHOWN_CHARS + rest
+            MAX_SHOWN_CHARS.saturating_add(rest)
         )
     }
 }

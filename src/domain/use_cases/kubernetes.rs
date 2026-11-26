@@ -536,13 +536,13 @@ pub fn validate_duration(d: &str) -> Result<()> {
             reason: "duration must not be empty".to_string(),
         });
     }
-    let (digits, suffix) = match d.rfind(|c: char| c.is_ascii_digit()) {
-        Some(pos) => (&d[..=pos], &d[pos + 1..]),
-        None => {
-            return Err(BridgeError::CommandDenied {
-                reason: format!("duration has no numeric prefix: {d}"),
-            });
-        }
+    let split = d
+        .rfind(|c: char| c.is_ascii_digit())
+        .and_then(|pos| d.split_at_checked(pos.saturating_add(1)));
+    let Some((digits, suffix)) = split else {
+        return Err(BridgeError::CommandDenied {
+            reason: format!("duration has no numeric prefix: {d}"),
+        });
     };
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return Err(BridgeError::CommandDenied {
@@ -1243,20 +1243,19 @@ impl KubernetesCommandBuilder {
     /// Returns `BridgeError::CommandDenied` when the value is not a valid
     /// DNS-1123 label.
     pub fn validate_namespace(ns: &str) -> Result<()> {
-        if ns.is_empty() {
+        let bytes = ns.as_bytes();
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
             return Err(BridgeError::CommandDenied {
                 reason: "Namespace cannot be empty".to_string(),
             });
-        }
+        };
         if ns.len() > 63 {
             return Err(BridgeError::CommandDenied {
                 reason: format!("Namespace '{ns}' exceeds 63 chars (DNS-1123 label limit)"),
             });
         }
-        let bytes = ns.as_bytes();
-        let head_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
-        let tail_ok =
-            bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
+        let head_ok = first.is_ascii_lowercase() || first.is_ascii_digit();
+        let tail_ok = last.is_ascii_lowercase() || last.is_ascii_digit();
         let chars_ok = ns
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -2353,9 +2352,7 @@ impl KubernetesCommandBuilder {
             }
             if let Some(sa) = serviceaccount {
                 // Format: ns:name — split on ':', shell-escape each half
-                if let Some(colon_pos) = sa.find(':') {
-                    let sa_ns = &sa[..colon_pos];
-                    let sa_name = &sa[colon_pos + 1..];
+                if let Some((sa_ns, sa_name)) = sa.split_once(':') {
                     let _ = write!(
                         cmd,
                         " --serviceaccount={}:{}",
@@ -4187,28 +4184,23 @@ pub fn validate_storage_size(size: &str) -> Result<()> {
             reason: "storage size must not be empty".to_string(),
         });
     }
-    let bytes = size.as_bytes();
-    let mut i = 0;
     // Must start with at least one digit
-    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+    let digits_end = size.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
         return Err(BridgeError::CommandDenied {
             reason: format!("invalid storage size (must start with digits): {size}"),
         });
     }
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    // Optional suffix
-    if i < bytes.len() {
-        let suffix = &size[i..];
-        if !SUFFIXES.contains(&suffix) {
-            return Err(BridgeError::CommandDenied {
-                reason: format!(
-                    "invalid storage size suffix '{suffix}' in '{size}'; \
-                     expected one of: Ki Mi Gi Ti Pi Ei K M G T P E m"
-                ),
-            });
-        }
+    // Optional suffix: whatever follows the digits (ASCII, so `digits_end` is a
+    // char boundary and `get` always succeeds)
+    let suffix = size.get(digits_end..).unwrap_or_default();
+    if !suffix.is_empty() && !SUFFIXES.contains(&suffix) {
+        return Err(BridgeError::CommandDenied {
+            reason: format!(
+                "invalid storage size suffix '{suffix}' in '{size}'; \
+                 expected one of: Ki Mi Gi Ti Pi Ei K M G T P E m"
+            ),
+        });
     }
     Ok(())
 }

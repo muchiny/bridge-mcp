@@ -95,17 +95,16 @@ fn parse_ldap_uri(uri: &str) -> Option<LdapTarget<'_>> {
     let (scheme, rest) = uri.split_once("://")?;
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if scheme.eq_ignore_ascii_case("ldapi") {
-        let bytes = authority.as_bytes();
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
+        let mut rest = authority.as_bytes();
+        while let Some((&b, tail)) = rest.split_first() {
             if b == b'%' {
-                let hex = bytes.get(i + 1..i + 3)?;
+                let (hex, after) = tail.split_at_checked(2)?;
                 if !hex.iter().all(u8::is_ascii_hexdigit) {
                     return None;
                 }
-                i += 3;
+                rest = after;
             } else if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-                i += 1;
+                rest = tail;
             } else {
                 return None;
             }

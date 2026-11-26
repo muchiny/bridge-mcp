@@ -84,14 +84,14 @@ pub fn parse_cpu(raw: &str) -> Option<CpuMetrics> {
     let cores: u32 = nproc_line.trim().parse().unwrap_or(1);
 
     let parts: Vec<&str> = cpu_line.split_whitespace().collect();
-    if parts.len() < 5 || parts[0] != "cpu" {
+    let ["cpu", user, nice, system, idle, ..] = parts.as_slice() else {
         return None;
-    }
+    };
 
-    let user: f64 = parts[1].parse().ok()?;
-    let nice: f64 = parts[2].parse().ok()?;
-    let system: f64 = parts[3].parse().ok()?;
-    let idle: f64 = parts[4].parse().ok()?;
+    let user: f64 = user.parse().ok()?;
+    let nice: f64 = nice.parse().ok()?;
+    let system: f64 = system.parse().ok()?;
+    let idle: f64 = idle.parse().ok()?;
     let iowait: f64 = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let irq: f64 = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let softirq: f64 = parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -129,16 +129,16 @@ pub fn parse_memory(raw: &str) -> Option<MemoryMetrics> {
         let line = line.trim();
         if line.starts_with("Mem:") {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                mem_total = parts[1].parse().unwrap_or(0);
-                mem_used = parts[2].parse().unwrap_or(0);
+            if let [_, total, used, _, ..] = parts.as_slice() {
+                mem_total = total.parse().unwrap_or(0);
+                mem_used = used.parse().unwrap_or(0);
                 mem_available = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
             }
         } else if line.starts_with("Swap:") {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                swap_total = parts[1].parse().unwrap_or(0);
-                swap_used = parts[2].parse().unwrap_or(0);
+            if let [_, total, used, ..] = parts.as_slice() {
+                swap_total = total.parse().unwrap_or(0);
+                swap_used = used.parse().unwrap_or(0);
             }
         }
     }
@@ -173,11 +173,11 @@ pub fn parse_disk(raw: &str) -> Option<Vec<DiskMetrics>> {
 
     for line in raw.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 {
+        let [filesystem, total, used, available, percent, mount_point, ..] = parts.as_slice()
+        else {
             continue;
-        }
-
-        let filesystem = parts[0];
+        };
+        let filesystem = *filesystem;
         // Skip pseudo-filesystems
         if filesystem == "tmpfs"
             || filesystem == "devtmpfs"
@@ -187,17 +187,17 @@ pub fn parse_disk(raw: &str) -> Option<Vec<DiskMetrics>> {
             continue;
         }
 
-        let Ok(total) = parts[1].parse::<u64>() else {
+        let Ok(total) = total.parse::<u64>() else {
             continue;
         };
-        let used: u64 = parts[2].parse().unwrap_or(0);
-        let available: u64 = parts[3].parse().unwrap_or(0);
-        let percent_str = parts[4].trim_end_matches('%');
+        let used: u64 = used.parse().unwrap_or(0);
+        let available: u64 = available.parse().unwrap_or(0);
+        let percent_str = percent.trim_end_matches('%');
         let usage_percent: f64 = percent_str.parse().unwrap_or(0.0);
 
         disks.push(DiskMetrics {
             filesystem: filesystem.to_string(),
-            mount_point: parts[5].to_string(),
+            mount_point: (*mount_point).to_string(),
             total_bytes: total,
             used_bytes: used,
             available_bytes: available,
@@ -236,12 +236,12 @@ pub fn parse_network(raw: &str) -> Option<Vec<NetworkMetrics>> {
         }
 
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() < 9 {
+        let [rx, _, _, _, _, _, _, _, tx, ..] = parts.as_slice() else {
             continue;
-        }
+        };
 
-        let rx_bytes: u64 = parts[0].parse().unwrap_or(0);
-        let tx_bytes: u64 = parts[8].parse().unwrap_or(0);
+        let rx_bytes: u64 = rx.parse().unwrap_or(0);
+        let tx_bytes: u64 = tx.parse().unwrap_or(0);
 
         interfaces.push(NetworkMetrics {
             interface: iface.to_string(),
@@ -272,13 +272,13 @@ pub fn parse_load(raw: &str) -> Option<LoadMetrics> {
     let uptime_line = lines.next().unwrap_or("0");
 
     let parts: Vec<&str> = loadavg_line.split_whitespace().collect();
-    if parts.len() < 3 {
+    let [first, second, third, ..] = parts.as_slice() else {
         return None;
-    }
+    };
 
-    let load_1min: f64 = parts[0].parse().ok()?;
-    let load_5min: f64 = parts[1].parse().ok()?;
-    let load_15min: f64 = parts[2].parse().ok()?;
+    let load_1min: f64 = first.parse().ok()?;
+    let load_5min: f64 = second.parse().ok()?;
+    let load_15min: f64 = third.parse().ok()?;
 
     let uptime_parts: Vec<&str> = uptime_line.split_whitespace().collect();
     let uptime_seconds = uptime_parts
@@ -606,6 +606,56 @@ Inter-|   Receive                                                |  Transmit
     fn test_parse_load_too_few_fields() {
         let raw = "1.23 0.45\n12345.67\n";
         assert!(parse_load(raw).is_none());
+    }
+
+    #[test]
+    fn test_parse_load_boundary_field_counts() {
+        assert!(parse_load("").is_none());
+        assert!(parse_load("1.0").is_none());
+        let load = parse_load("1.0 2.0 3.0").unwrap();
+        assert!((load.load_15min - 3.0).abs() < f64::EPSILON);
+        assert_eq!(load.uptime_seconds, 0);
+    }
+
+    #[test]
+    fn test_parse_cpu_boundary_field_counts() {
+        assert!(parse_cpu("cpu").is_none());
+        assert!(parse_cpu("cpu 1 2 3").is_none());
+        assert!(parse_cpu("cpu 1 2 3 4").is_some());
+    }
+
+    #[test]
+    fn test_parse_memory_boundary_field_counts() {
+        assert!(parse_memory("Mem:").is_none());
+        assert!(parse_memory("Mem: 100 50").is_none());
+        let mem = parse_memory("Mem: 100 50 10\nSwap: 8").unwrap();
+        assert_eq!(mem.total_bytes, 100);
+        assert_eq!(mem.used_bytes, 50);
+        assert_eq!(mem.available_bytes, 0);
+        assert_eq!(mem.swap_total_bytes, 0);
+        let mem = parse_memory("Mem: 100 50 10\nSwap: 8 4 4").unwrap();
+        assert_eq!(mem.swap_total_bytes, 8);
+        assert_eq!(mem.swap_used_bytes, 4);
+    }
+
+    #[test]
+    fn test_parse_disk_boundary_field_counts() {
+        let five = "Filesystem 1B Used Avail Use% Mounted\n/dev/sda1 100 50 50 50%\n";
+        assert!(parse_disk(five).is_none());
+        let six = "Filesystem 1B Used Avail Use% Mounted\n/dev/sda1 100 50 50 50% /\n";
+        let disks = parse_disk(six).unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].mount_point, "/");
+        assert_eq!(disks[0].total_bytes, 100);
+    }
+
+    #[test]
+    fn test_parse_network_boundary_field_counts() {
+        assert!(parse_network("eth0:").is_none());
+        assert!(parse_network("eth0: 1 2 3 4 5 6 7 8").is_none());
+        let nets = parse_network("eth0: 1 2 3 4 5 6 7 8 9").unwrap();
+        assert_eq!(nets[0].rx_bytes, 1);
+        assert_eq!(nets[0].tx_bytes, 9);
     }
 
     // ============== round2 Tests ==============
