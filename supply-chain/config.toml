@@ -437,7 +437,7 @@ version = "0.5.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-bigint]]
-version = "0.7.10"
+version = "0.7.11"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-common]]
@@ -457,7 +457,7 @@ version = "0.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.ctutils]]
-version = "0.4.7"
+version = "0.4.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek]]
@@ -649,7 +649,7 @@ version = "0.1.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.form_urlencoded]]
-version = "1.2.2"
+version = "1.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.fs_extra]]
@@ -694,10 +694,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.generic-array]]
 version = "0.14.9"
-criteria = "safe-to-deploy"
-
-[[exemptions.generic-array]]
-version = "1.4.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.getrandom]]
@@ -1001,15 +997,15 @@ version = "1.1.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.kube]]
-version = "4.2.0"
+version = "4.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.kube-client]]
-version = "4.2.0"
+version = "4.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.kube-core]]
-version = "4.2.0"
+version = "4.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.lazy_static]]
@@ -1317,7 +1313,7 @@ version = "0.7.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.pkcs1]]
-version = "0.8.0-rc.4"
+version = "0.8.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.pkcs5]]
@@ -1561,11 +1557,11 @@ version = "0.9.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.rsa]]
-version = "0.10.0-rc.18"
+version = "0.10.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh]]
-version = "0.64.1"
+version = "0.65.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh-cryptovec]]
@@ -1845,7 +1841,7 @@ version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ssh-key]]
-version = "0.7.0-rc.11"
+version = "0.7.0-rc.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.stable_deref_trait]]
@@ -2085,15 +2081,11 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.untrusted]]
-version = "0.7.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.untrusted]]
 version = "0.9.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.url]]
-version = "2.5.8"
+version = "2.5.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.urlencoding]]

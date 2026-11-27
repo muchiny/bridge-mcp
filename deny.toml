@@ -26,11 +26,12 @@ version = 2
 # Audit 2026-05-09 (FIND-026): yanked releases break CI so a maintainer
 # pulling a backdoored release does not silently survive.
 yanked = "deny"
-# RUSTSEC-2023-0071: Marvin Attack on RSA - no fix available upstream
-# Transitive dependency from russh -> rsa crate
+# RUSTSEC-2023-0071: Marvin Attack on RSA - no patch on the rsa 0.9 line
+# Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
+# (russh 0.65 uses rsa 0.10.0, which is patched)
 # Safe for local use, timing attack requires network observation
 ignore = [
-    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — transitive from russh, no upstream fix ; revue avant 2027-01-19
+    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — rsa 0.9.10 via jsonwebtoken and psrp-rs, no patch on 0.9 ; revue avant 2027-01-19
     # Timing leaks in crypto-bigint 0.5.5 (secret-dependent branches). Only 0.5.5 is
     # concerned: 0.7.5 -> 0.7.6 (russh) is fixed in Cargo.lock. 0.5.5 comes from
     # jsonwebtoken 11.1.0 -> p256/p384 0.13, and the 0.5 line has no patch (the fix
@@ -39,6 +40,10 @@ ignore = [
     # only, and p256/p384 never handle a secret integer. Remove when jsonwebtoken
     # moves to p256/p384 0.14 (crypto-bigint 0.7).
     "RUSTSEC-2026-0387",   # crypto-bigint 0.5.5 via jsonwebtoken, no patch on 0.5, unreachable (verify-only RSA) ; revue avant 2027-01-24
+    # chrono is unmaintained: an informational notice, no known flaw, no patched
+    # version. bridge-mcp uses it directly, and rmcp 3.11, russh-sftp 3.0, schemars
+    # and russh-util (wasm32 only) pull it too, so leaving it takes all of them.
+    "RUSTSEC-2026-0543",   # chrono unmaintained, informational, no patched version ; revue avant 2027-01-27
     # 2026-10-21: the webpki/rustls 0.21/h2 0.3 entries (RUSTSEC-2026-0098, -0099,
     # -0104, -0258, -0346, -0349, -0382) were removed: `aws-sdk-ssm` now builds with
     # `default-features = false` + `default-https-client`, which drops the legacy
@@ -115,7 +120,6 @@ skip = [
     { crate = "elliptic-curve@0.13.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "ff@0.13.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "fiat-crypto@0.2.9", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "generic-array@0.14.9", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "getrandom@0.2.17", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "getrandom@0.3.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "granit-parser@0.0.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
@@ -149,7 +153,6 @@ skip = [
     { crate = "thiserror@1.0.69", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "thiserror-impl@1.0.69", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "tower-http@0.6.11", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "untrusted@0.7.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "windows-sys@0.52.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "windows-sys@0.60.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "windows-targets@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },

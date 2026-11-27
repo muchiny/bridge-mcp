@@ -687,6 +687,25 @@ refused over HTTP. What a client sees change is listed under Changed.
   filter runs in a process of its own, under a time, CPU, memory and stack
   bound, and ends that process only (see Changed; TM-109 of the threat
   model). Since `jq_filter` exists; `yq_filter` since 1.10.0.
+- **Dependencies with an advisory.** `cargo audit` and `cargo deny` failed on
+  four entries of the lock; three are updated:
+  - russh 0.64.1 to 0.65.4 (RUSTSEC-2026-0495, in its SSH agent server,
+    which the bridge does not use: it is only an agent client). 0.65.1 to
+    0.65.4 also fix the client: the host key must be of an algorithm the
+    bridge asks for, the queue of replies before authentication is bounded,
+    and a channel-open answer is accepted only for an open the bridge sent.
+    Inside russh, rsa 0.10.0-rc.18 becomes 0.10.0, patched for
+    RUSTSEC-2023-0071;
+  - kube and kube-client 4.2.0 to 4.2.1 (RUSTSEC-2026-0600, in the
+    `openssl-tls` connector; the bridge builds kube with `rustls-tls`);
+  - url 2.5.8 to 2.5.9 (RUSTSEC-2026-0592, `Url::origin` on a nested `blob:`
+    URL; the bridge calls it nowhere, its dependencies may).
+
+  chrono has no patched version (RUSTSEC-2026-0543, unmaintained, no known
+  flaw): it is in the ignore lists of `deny.toml` and `.cargo/audit.toml`
+  until 2027-01-27, because rmcp, russh-sftp and schemars use it as well.
+  RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which jsonwebtoken and
+  psrp-rs use (TM-603 of the threat model).
 
 ## [8.0.0] - 2026-11-07
 

@@ -5,14 +5,19 @@
 # Advisories to ignore (no fix available upstream)
 ignore = [
     # Marvin Attack on RSA - timing sidechannel
-    # Transitive dependency: russh -> rsa 0.10.0-rc.12
+    # Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
+    # (russh 0.65 uses rsa 0.10.0, which is patched)
     # Severity: 5.9 (medium) - not critical for CLI tool
-    # No fixed version available
+    # No patch on the rsa 0.9 line
     "RUSTSEC-2023-0071",
     # Timing leaks in crypto-bigint 0.5.5, pulled by jsonwebtoken -> p256/p384 0.13
     # (no patch on the 0.5 line). Unreachable: the bridge only verifies JWTs with RSA
     # public keys. Same list as deny.toml ; revue avant 2027-01-24
     "RUSTSEC-2026-0387",
+    # chrono is unmaintained: an informational notice, no known flaw, no patched
+    # version. Direct dependency, also pulled by rmcp, russh-sftp, schemars and
+    # russh-util. Same list as deny.toml ; revue avant 2027-01-27
+    "RUSTSEC-2026-0543",
     # 2026-10-21: the webpki/rustls 0.21/h2 0.3 entries were removed — aws-sdk-ssm
     # now builds without the legacy rustls connector. Same list as deny.toml.
 ]
