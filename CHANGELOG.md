@@ -306,6 +306,13 @@ refused over HTTP. What a client sees change is listed under Changed.
   `jq_filter`, `columns` or `limit`, or page it with `ssh_output_fetch`;
   move a transfer to a client on stdio or to the CLI. The schemas listed
   over HTTP still declare these arguments. See Security.
+- **Breaking: a `jq_filter` or `yq_filter` reads its input and nothing of the
+  process that runs it.** `env` and `halt` (and `halt_error`, which calls it)
+  answer an error line saying they are not available in a filter of
+  bridge-mcp, where they returned the environment of the bridge and ended
+  its process; `stderr` and `debug` pass their input on and write nothing to
+  the log. Every other filter of jaq runs as before. On every transport and
+  in the CLI. See Security.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
@@ -579,6 +586,19 @@ refused over HTTP. What a client sees change is listed under Changed.
   in the CLI is as before: it follows a symbolic link and replaces an
   existing file, for the user the bridge runs as (TM-103 and TM-501 of the
   threat model). In 8.0.0 and earlier.
+- **A `jq_filter` read the environment of the bridge, and could end its
+  process.** The filter of a tool's output runs inside the bridge with the
+  standard library of jaq: `env` returned the environment of the process,
+  where `MCP_REQUEST_STATE_KEY` (which signs every `requestState`), cloud
+  credentials such as `AZURE_ACCESS_TOKEN` or those of AWS, and
+  `MCP_RECORDING_KEY` may be; `halt` and `halt_error` ended the process at
+  once (`std::process::exit`), with no answer, no drain of the audit log, and
+  every other request of a daemon or HTTP server lost; `stderr` and `debug`
+  wrote the caller's text to the bridge's log. Any caller that can run a tool
+  whose output is JSON, or any tool with `yq_filter`, could do it: over HTTP,
+  a client that is not the user of the bridge. Now a filter reads its input
+  and nothing of the process (see Changed; TM-109 of the threat model).
+  Since `jq_filter` exists.
 
 ## [8.0.0] - 2026-11-07
 

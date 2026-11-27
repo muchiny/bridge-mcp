@@ -640,7 +640,7 @@ tool does not declare is refused — check `describe-tool` first.
 | `save_output` | path | 372 | — | Writes the full, untruncated output to this file **on the machine running bridge-mcp** (mode `0600`, overwritten, `..` refused). Refused over HTTP |
 | `sudo` | bool | 327 | `false` | Runs the command under `sudo -n` (or with the host's `sudo_password` on stdin) |
 | `sudo_user` | string | 327 | `root` | User to sudo to (`[A-Za-z0-9._-]`) |
-| `jq_filter` | jq expression | 141 | — | Filters JSON output on the server, before truncation |
+| `jq_filter` | jq expression | 141 | — | Filters JSON output on the server, before truncation. The filter reads that output and nothing of the bridge process: `env` and `halt` are errors |
 | `yq_filter` | jq expression | 81 | — | Same, on YAML output |
 | `columns` | array of header names | 106 | — | Keeps only these columns of tabular output (case-insensitive) |
 | `limit` | integer ≥ 1 | 173 | — | Caps rows, array items, YAML documents or filter results |
