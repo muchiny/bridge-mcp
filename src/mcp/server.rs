@@ -2094,6 +2094,21 @@ impl McpServer {
             }
         }
 
+        // A request with no session names no file of the machine that runs
+        // the bridge. Read on the rewritten call, like the gate below: the
+        // dispatcher above would otherwise carry a refused call past it.
+        if session.is_none()
+            && let Some(refused) =
+                super::local_paths::refused(&call_params.name, call_params.arguments.as_ref())
+        {
+            warn!(
+                tool = %call_params.name,
+                reason = ?refused,
+                "Refused a call that names a file of this machine and has no session"
+            );
+            return answer::tool_result(&ToolCallResult::error(refused.message(&call_params.name)));
+        }
+
         // Progressive-discovery meta-tools are dispatched before the registry
         // so they can inspect the registry itself. They are read-only and
         // argument-validated locally, so they skip the elicitation gate and
@@ -4465,6 +4480,121 @@ rbac:
 
     fn ls_call(path: &str) -> Value {
         json!({ "name": "ssh_ls", "arguments": { "host": "no-such-host-xyz", "path": path } })
+    }
+
+    /// The text of a tool result, as its client reads it.
+    fn text_of(response: &Answered) -> String {
+        let result = response.result.as_ref().expect("a tool result");
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// A request with no session names no file of the machine that runs the
+    /// bridge, whatever tool of the registry it calls: it is refused before
+    /// its handler is reached, so nothing is run and nothing is written. The
+    /// control is the same call with a session, which reaches its handler.
+    #[tokio::test]
+    async fn no_tool_saves_its_output_for_a_request_with_no_session() {
+        let server = create_test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let call = |name: &str| {
+            json!({
+                "name": name,
+                "arguments": { "host": "no-such-host", "save_output": saved },
+            })
+        };
+
+        let names: Vec<String> = server
+            .registry
+            .list_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.len() > 400, "every group is enabled: {}", names.len());
+        for name in &names {
+            let response = called(server.handle_tools_call(Some(call(name)), None, None).await);
+            let text = text_of(&response);
+            assert_eq!(
+                response.result.as_ref().unwrap()["isError"],
+                json!(true),
+                "{name}"
+            );
+            assert!(
+                text.starts_with(&format!("`{name}` was not run: "))
+                    && text.contains("names a file of the machine that runs the bridge"),
+                "{name}: {text}"
+            );
+        }
+        assert!(!saved.exists(), "nothing is written for a refused call");
+
+        let session = session_of(the_caller());
+        let mut with_a_session = call("ssh_tail");
+        with_a_session["arguments"]["file"] = json!("/var/log/messages");
+        let response = called(
+            server
+                .handle_tools_call(Some(with_a_session), None, Some(&session))
+                .await,
+        );
+        let text = text_of(&response);
+        assert!(
+            !text.contains("was not run") && text.contains("no-such-host"),
+            "with a session the call reaches its handler, which knows no such host: {text}"
+        );
+    }
+
+    /// The dispatcher of the progressive listing carries the call of another
+    /// tool. The refusal reads the call it carries, by name and by position.
+    #[tokio::test]
+    async fn the_dispatcher_carries_no_local_file_past_the_refusal() {
+        let server = create_test_server();
+        for (inner, why) in [
+            (
+                json!({ "name": "ssh_upload", "arguments": {
+                    "host": "no-such-host",
+                    "local_path": "/etc/hostname",
+                    "remote_path": "/tmp/hostname",
+                }}),
+                "`local_path` names a file",
+            ),
+            (
+                json!({ "name": "ssh_tail", "arguments": {
+                    "host": "no-such-host",
+                    "file": "/var/log/messages",
+                    "save_output": "/tmp/saved",
+                }}),
+                "`save_output` names a file",
+            ),
+            (
+                json!({ "name": "ssh_tail", "arguments": ["no-such-host", "/var/log/messages"] }),
+                "are not a JSON object",
+            ),
+        ] {
+            let params = json!({ "name": super::super::meta_tools::CALL_TOOL, "arguments": inner });
+            let response = called(
+                server
+                    .handle_tools_call(Some(params.clone()), None, None)
+                    .await,
+            );
+            let text = text_of(&response);
+            assert!(
+                text.contains("was not run") && text.contains(why),
+                "{params}: {text}"
+            );
+
+            let session = session_of(the_caller());
+            let response = called(
+                server
+                    .handle_tools_call(Some(params.clone()), None, Some(&session))
+                    .await,
+            );
+            assert!(
+                !text_of(&response).contains("was not run"),
+                "with a session the call reaches its tool: {params}"
+            );
+        }
     }
 
     /// THE LIST IS THE CONTRACT. Every handler that calls

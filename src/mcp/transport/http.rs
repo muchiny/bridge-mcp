@@ -1448,6 +1448,81 @@ mod tests {
         );
     }
 
+    /// Over HTTP a call names no file of the machine that runs the bridge:
+    /// `save_output` on any tool, and the tools made for a local file. The
+    /// refusal is a tool result, and the control is the same tool without the
+    /// argument, which is run and fails on a host this server does not know.
+    #[tokio::test]
+    async fn a_call_that_names_a_local_file_is_refused_over_http() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let call = |name: &str, arguments: Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                },
+            })
+            .to_string()
+        };
+        let text_of = |json: &Value| {
+            json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        for (name, arguments, argument) in [
+            (
+                "ssh_tail",
+                serde_json::json!({ "host": "h", "file": "/var/log/messages", "save_output": saved }),
+                "`save_output`",
+            ),
+            (
+                "ssh_download",
+                serde_json::json!({ "host": "h", "remote_path": "/etc/hostname", "local_path": saved }),
+                "`local_path`",
+            ),
+        ] {
+            let response = build_test_router()
+                .oneshot(modern_post(&call(name, arguments)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = json_body(response).await;
+            assert_eq!(json["result"]["isError"], serde_json::json!(true), "{json}");
+            let text = text_of(&json);
+            assert!(
+                text.starts_with(&format!("`{name}` was not run: {argument} names a file")),
+                "{json}"
+            );
+        }
+        assert!(!saved.exists(), "a refused call writes nothing");
+
+        let response = build_test_router()
+            .oneshot(modern_post(&call(
+                "ssh_tail",
+                serde_json::json!({ "host": "no-such-host", "file": "/var/log/messages" }),
+            )))
+            .await
+            .unwrap();
+        let json = json_body(response).await;
+        let text = text_of(&json);
+        assert!(
+            !text.contains("was not run") && text.contains("no-such-host"),
+            "without the argument the tool is run: {json}"
+        );
+    }
+
     /// 2026-07-28, Streamable HTTP: *"The client **MUST** include an `Accept`
     /// header, listing both `application/json` and `text/event-stream` as
     /// supported content types."* The server answers with either, so a client

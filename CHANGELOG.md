@@ -293,6 +293,19 @@ refused over HTTP. What a client sees change is listed under Changed.
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
   need.
+- **Breaking: over HTTP, a call names no file of the machine that runs the
+  bridge.** These are answered with a tool error (`isError`), and nothing is
+  run: `save_output` on any tool, whatever its value but `null`;
+  `ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_recording_replay` and
+  `ssh_recording_verify`, whatever their arguments; `ssh_files_write` when
+  an entry gives a `local_path`; and a call that `mcp_call_tool` carries with
+  its arguments in an array. The error names the tool and the argument. In
+  8.0.0 and earlier the HTTP transport served them like any other. Stdio,
+  the daemon socket and the CLI are unchanged: there the caller is the user
+  the bridge runs as. Migration: over HTTP, shorten an output with
+  `jq_filter`, `columns` or `limit`, or page it with `ssh_output_fetch`;
+  move a transfer to a client on stdio or to the CLI. The schemas listed
+  over HTTP still declare these arguments. See Security.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
@@ -549,6 +562,23 @@ refused over HTTP. What a client sees change is listed under Changed.
   presented by another caller with the same tool and arguments, is answered
   `-32602` and runs nothing. A state issued before the upgrade is refused
   once: the client starts the round trip again.
+- **A caller of the HTTP transport wrote and read files of the machine that
+  runs the bridge.** `save_output` wrote the output of a tool to any path
+  the user of the bridge could write, creating its directories and
+  replacing the file there, and the output of a tool that reads a remote
+  file is whatever that file holds: a shell startup file, an
+  `authorized_keys` or the configuration of the bridge could be replaced by
+  a client meant to reach the configured hosts only. With the
+  `file_transfer` group enabled, `ssh_upload` and `ssh_sync` sent any file
+  that user could read to a host, and `ssh_download` wrote one; with the
+  `recording` group, `ssh_recording_replay` and `ssh_recording_verify` read
+  any path. The caller is a client holding an OAuth token or, with OAuth
+  off, any process of the machine that reaches the loopback port. A request
+  over HTTP now names no file of that machine (see Changed), and the refusal
+  comes before anything of the call runs. `save_output` with a session and
+  in the CLI is as before: it follows a symbolic link and replaces an
+  existing file, for the user the bridge runs as (TM-103 and TM-501 of the
+  threat model). In 8.0.0 and earlier.
 
 ## [8.0.0] - 2026-11-07
 

@@ -2330,6 +2330,70 @@ mod tests {
         assert!(text.contains("cannot be confirmed"), "{reply}");
     }
 
+    /// The other half of [`BridgeHandler::answer_only`]: a request with no
+    /// session names no file of the machine that runs the bridge. The same
+    /// call, from the same client, reaches its tool on a full exchange (which
+    /// fails on a host this server does not know) and is refused on an
+    /// answer-only one, where no tool is called and nothing is written.
+    #[tokio::test]
+    async fn a_call_that_names_a_local_file_reaches_its_tool_on_a_full_exchange_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let call = |name: &str, arguments: Value| {
+            json!({
+                "name": name,
+                "arguments": arguments,
+                "_meta": {
+                    keys::PROTOCOL_VERSION: "2026-07-28",
+                    keys::CLIENT_CAPABILITIES: {},
+                },
+            })
+        };
+        let text_of = |reply: &Value| {
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        for call in [
+            call(
+                "ssh_tail",
+                json!({ "host": "no-such-host", "file": "/var/log/messages", "save_output": saved }),
+            ),
+            call(
+                "ssh_upload",
+                json!({ "host": "no-such-host", "local_path": saved, "remote_path": "/tmp/saved" }),
+            ),
+        ] {
+            let server = shared_server();
+            let mut wire = Wire::open(Arc::clone(&server));
+            let reply = wire.request("tools/call", call.clone()).await;
+            let text = text_of(&reply);
+            assert!(
+                !text.contains("was not run") && text.contains("no-such-host"),
+                "a full exchange hands the call to its tool: {reply}"
+            );
+            let reached = tool_calls(&server);
+
+            let mut wire = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), nobody));
+            let reply = wire.request("tools/call", call.clone()).await;
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+            let text = text_of(&reply);
+            assert!(
+                text.contains("was not run")
+                    && text.contains("names a file of the machine that runs the bridge"),
+                "{reply}"
+            );
+            assert_eq!(
+                tool_calls(&server),
+                reached,
+                "a refused call reaches no tool"
+            );
+        }
+        assert!(!saved.exists(), "a refused call writes nothing");
+    }
+
     /// On a full exchange too, the confirmation is asked only of a client
     /// that says it can show one. An empty `clientCapabilities` is a
     /// declaration of none: the destructive tool is refused, and the refusal

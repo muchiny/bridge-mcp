@@ -320,7 +320,8 @@ Most tools take filters that run on the server, before truncation — see
 characters; Claude clients get 80,000) is cut, and over MCP the result carries
 an `output_id`: `ssh_output_fetch output_id=… offset=…` returns the rest.
 `save_output=/path` writes the full output to a file **on the machine running
-bridge-mcp**.
+bridge-mcp**. Over HTTP it is refused, like every argument that names a file
+of that machine (see [Streamable HTTP](#streamable-http)).
 
 ---
 
@@ -636,7 +637,7 @@ tool does not declare is refused — check `describe-tool` first.
 | `host` | string | 415 of 476 tools | required where declared | Host alias from the config |
 | `timeout_seconds` | integer | 432 | `limits.command_timeout_seconds` | Per-call timeout |
 | `max_output` | integer (characters) | 404 | `limits.max_output_chars` or the client override | Truncation limit for this call; `0` = none |
-| `save_output` | path | 372 | — | Writes the full, untruncated output to this file **on the machine running bridge-mcp** (mode `0600`, overwritten, `..` refused) |
+| `save_output` | path | 372 | — | Writes the full, untruncated output to this file **on the machine running bridge-mcp** (mode `0600`, overwritten, `..` refused). Refused over HTTP |
 | `sudo` | bool | 327 | `false` | Runs the command under `sudo -n` (or with the host's `sudo_password` on stdin) |
 | `sudo_user` | string | 327 | `root` | User to sudo to (`[A-Za-z0-9._-]`) |
 | `jq_filter` | jq expression | 141 | — | Filters JSON output on the server, before truncation |
@@ -1008,6 +1009,13 @@ client for input (which is why a destructive tool is refused here, see
 arrive on the response stream of a `subscriptions/listen` POST, the one
 answer that is a `text/event-stream`. Closing the connection cancels the
 request it carried.
+
+Over HTTP a call names no file of the machine that runs the bridge either.
+`save_output` on any tool, `ssh_upload`, `ssh_download`, `ssh_sync`,
+`ssh_recording_replay`, `ssh_recording_verify` and an entry of
+`ssh_files_write` that gives a `local_path` are answered with a tool error,
+and nothing is run. On stdio, on the daemon socket and in the CLI the caller is
+the user the bridge runs as, and these arguments work as before.
 
 The server holds at most 128 subscriptions open over HTTP, and 16 for one
 caller when OAuth names it. One more is answered `-32600` (status `200`, as

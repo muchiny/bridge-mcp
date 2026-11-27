@@ -5,6 +5,7 @@ pub mod history;
 #[cfg(test)]
 mod injection_sweep;
 mod instructions;
+mod local_paths;
 pub mod logger;
 pub mod meta_tools;
 pub mod notifications;
