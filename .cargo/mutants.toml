@@ -52,12 +52,24 @@ exclude_re = [
     # jq` mutants run.
     "replace DataReductionArgs::wants_tsv -> bool with true",
     "replace DataReductionArgs::wants_tsv -> bool with false",
-    # `Metrics::render_token_summary` guards (`total_calls > 0`,
-    # `before > 0`, `total_kind > 0`) operate on `u64`. The mutation
-    # `> -> <` is equivalent because no `u64` value satisfies `< 0`,
-    # so the guarded block never runs — same observable behavior as
-    # the original on the empty-state path.
-    "replace > with < in Metrics::render_token_summary",
+    # The one revision this server speaks is the SDK's
+    # `ProtocolVersion::default()` (`LATEST`, 2026-07-28 in rmcp 3.11):
+    # a list of that default is the list both functions return. The test
+    # `a_connection_describes_itself_as_its_handler_does` fails the day the
+    # two differ, and these two lines go with it.
+    "supported_protocol_versions -> Cow<'static, \\[ProtocolVersion\\]> with Cow::Borrowed\\(Vec::leak\\(vec!\\[Default::default\\(\\)\\]\\)\\)",
+    "supported_protocol_versions -> Cow<'static, \\[ProtocolVersion\\]> with Cow::Owned\\(Vec::leak\\(vec!\\[Default::default\\(\\)\\]\\)",
+    # The proofs of the kernel (`#[cfg(kani)] mod proofs`) are built by Kani
+    # alone: `cargo test` never compiles them, so a mutant there is never
+    # run and reads as missed. `make kani` is what checks them.
+    "^src/kernel/[a-z_]+\\.rs:.* proofs::",
+    # `OnAStream` hands a notification of its client to `BridgeHandler`,
+    # which overrides none of the SDK's handlers of one (`on_cancelled`,
+    # `on_progress`, `on_initialized`, `on_roots_list_changed`,
+    # `on_custom_notification`): their defaults do nothing, so dropping the
+    # notification changes nothing a test can read. The line goes with the
+    # first of those handlers `BridgeHandler` overrides.
+    "replace <impl Service<RoleServer> for OnAStream>::handle_notification -> Result<\\(\\), ErrorData> with Ok\\(\\(\\)\\)",
     # (2026-07-04) AuditLogger::cleanup_old_files exclusion removed: the
     # retention clock is now an injectable `fn() -> DateTime<Utc>` field, and
     # a fixed-clock + filetime test pins the exact-cutoff boundary.

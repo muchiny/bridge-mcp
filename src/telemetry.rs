@@ -986,6 +986,30 @@ mod tests {
         captured.text()
     }
 
+    /// A text given as a field is written quoted, so that it reads as one
+    /// value whatever it holds; given as the message, it is written bare.
+    #[test]
+    fn a_text_field_is_quoted_and_a_text_message_is_not() {
+        let output = logged(false, || {
+            tracing::info!(host = "two words", message = "said so");
+        });
+        assert!(output.contains(r#"host="two words""#), "{output:?}");
+        assert!(output.contains("said so"), "{output:?}");
+        assert!(!output.contains(r#""said so""#), "{output:?}");
+    }
+
+    /// The guard writes how long it lived on the span it is dropped in.
+    #[test]
+    fn a_span_is_told_how_long_its_guard_lived() {
+        let output = logged(false, || {
+            let span = tracing::info_span!("mcp.request", duration_ms = tracing::field::Empty);
+            let _entered = span.enter();
+            drop(SpanDurationGuard::start());
+            tracing::info!("served");
+        });
+        assert!(output.contains("duration_ms="), "{output:?}");
+    }
+
     #[test]
     fn a_value_cannot_start_a_log_line_of_its_own() {
         let output = logged(false, one_record);

@@ -2757,6 +2757,72 @@ mod tests {
         (server, router)
     }
 
+    /// The body of `response`, as JSON.
+    async fn json_body(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        serde_json::from_slice(&body).expect("a JSON body")
+    }
+
+    /// `/health` answers what a probe reads: `200` and a status.
+    #[tokio::test]
+    async fn health_says_the_server_is_up() {
+        use tower::ServiceExt;
+
+        let response = build_test_router()
+            .oneshot(health_get("/health", &["localhost"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            serde_json::json!({ "status": "ok" })
+        );
+    }
+
+    /// The metadata of the authorization server is served where OAuth is
+    /// on, as the configuration gives it, and is not found where it is off.
+    #[tokio::test]
+    async fn the_authorization_server_metadata_is_served_with_oauth_alone() {
+        use tower::ServiceExt;
+
+        use super::super::oauth::test_tokens;
+
+        const PATH: &str = "/.well-known/oauth-authorization-server";
+        let listens = ListenBound::new(1, 1);
+
+        let (_server, without) = router_under(&listens, false);
+        let response = without
+            .oneshot(health_get(PATH, &["localhost"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let (_server, with) = router_under(&listens, true);
+        let response = with
+            .oneshot(health_get(PATH, &["localhost"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let served = json_body(response).await;
+        let base_url = format!("http://{}", HttpTransportConfig::default().bind);
+        assert_eq!(
+            served,
+            serde_json::to_value(OAuthMetadata::from_config(
+                &test_tokens::config(),
+                &base_url
+            ))
+            .expect("metadata that serialize")
+        );
+        assert!(
+            served["issuer"]
+                .as_str()
+                .is_some_and(|issuer| !issuer.is_empty()),
+            "{served}"
+        );
+    }
+
     /// A `subscriptions/listen` numbered `id`, from the bearer of `token`
     /// when there is one.
     fn listen_request(id: u64, token: Option<&str>) -> axum::http::Request<axum::body::Body> {

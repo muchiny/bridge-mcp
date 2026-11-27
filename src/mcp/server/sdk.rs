@@ -3259,6 +3259,41 @@ mod tests {
         assert_eq!(held.open.len(), 0, "every slot dropped gave its place back");
     }
 
+    /// What a connection on a byte stream tells the SDK of itself is what
+    /// its handler tells: the name and the capabilities of this server, and
+    /// the one revision it speaks, where the SDK's own answer is every
+    /// revision it knows.
+    #[tokio::test]
+    async fn a_connection_describes_itself_as_its_handler_does() {
+        let on_a_stream = OnAStream {
+            handler: BridgeHandler::new(shared_server(), Principal::Stdio),
+            subscriptions: Mutex::default(),
+        };
+        let told = Service::get_info(&on_a_stream);
+        assert_eq!(told, ServerHandler::get_info(&on_a_stream.handler));
+        assert_eq!(told.server_info.name, SERVER_NAME);
+        assert_eq!(told.protocol_version, ProtocolVersion::V_2026_07_28);
+        assert_ne!(
+            told.capabilities,
+            ServerCapabilities::default(),
+            "it declares what it serves"
+        );
+
+        let spoken = [ProtocolVersion::V_2026_07_28];
+        assert_eq!(
+            Service::supported_protocol_versions(&on_a_stream).as_ref(),
+            spoken
+        );
+        assert_eq!(
+            ServerHandler::supported_protocol_versions(&on_a_stream.handler).as_ref(),
+            spoken
+        );
+        // `.cargo/mutants.toml` leaves out the mutants that answer
+        // `[ProtocolVersion::default()]`: they answer this very list for as
+        // long as this holds.
+        assert_eq!(ProtocolVersion::default(), ProtocolVersion::V_2026_07_28);
+    }
+
     /// A count poisoned by a panic still counts: a place is taken and given
     /// back as before.
     #[test]

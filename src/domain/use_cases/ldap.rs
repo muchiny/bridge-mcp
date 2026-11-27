@@ -842,6 +842,16 @@ mod tests {
         }
     }
 
+    /// A URI is read up to its bound, and not one byte past it.
+    #[test]
+    fn a_uri_is_read_up_to_its_bound() {
+        let of_length = |length: usize| format!("ldap://{}", "a".repeat(length - "ldap://".len()));
+        let at_the_bound = of_length(LDAP_URI_MAX_LEN);
+        assert_eq!(at_the_bound.len(), LDAP_URI_MAX_LEN);
+        assert!(LdapCommandBuilder::validate_uri(&at_the_bound).is_ok());
+        assert!(LdapCommandBuilder::validate_uri(&of_length(LDAP_URI_MAX_LEN + 1)).is_err());
+    }
+
     #[test]
     fn test_validate_uri_refuses_everything_else() {
         let too_long = format!("ldap://{}", "a".repeat(LDAP_URI_MAX_LEN));

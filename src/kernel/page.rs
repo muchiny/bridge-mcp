@@ -16,7 +16,7 @@ use std::ops::Range;
 #[must_use]
 pub fn page_window(start: usize, size: usize, len: usize) -> (Range<usize>, Option<usize>) {
     let end = start.saturating_add(size).min(len);
-    let window = if start < len { start..end } else { len..len };
+    let window = start.min(len)..end;
     let next = (end < len).then_some(end);
     (window, next)
 }
