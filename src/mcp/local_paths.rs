@@ -213,9 +213,12 @@ mod tests {
         assert_ne!(named, by_position);
     }
 
-    /// What follows the handlers of a tool file is its tests.
+    /// The production code of a tool file: what comes before its `mod tests`.
+    /// A `#[cfg(test)]` item above that module (a helper of the tests) is
+    /// read with it, so the scan may read more than the production code,
+    /// never less.
     fn production_of(source: &str) -> &str {
-        source.split("#[cfg(test)]").next().unwrap_or(source)
+        source.split("\nmod tests").next().unwrap_or(source)
     }
 
     /// The handler files whose production code makes one of `calls`.
@@ -241,6 +244,13 @@ mod tests {
     const LOCAL_FILE_CALLS: &[&str] = &[
         "std::fs",
         "tokio::fs",
+        "std::{fs",
+        "tokio::{fs",
+        "fs::read",
+        "fs::write",
+        "fs::copy",
+        "fs::rename",
+        "fs::remove",
         "File::open",
         "File::create",
         "OpenOptions",
@@ -300,13 +310,19 @@ mod tests {
         );
     }
 
-    /// The control of the scan above: it tells production from tests, and it
-    /// sees a call it is given.
+    /// The control of the scan above: it tells production from tests, it
+    /// reads the code that follows a helper of the tests, and it sees a call
+    /// it is given.
     #[test]
     fn the_scan_reads_production_code_only() {
         let source = "fn run() { tokio::fs::read(path) }\n#[cfg(test)]\nmod tests { std::fs }";
         assert!(production_of(source).contains("tokio::fs"));
         assert!(!production_of(source).contains("std::fs"));
+        let after_a_helper = "#[cfg(test)]\nfn helper() {}\nfn run() { fs::write(path) }\n\
+                              #[cfg(test)]\nmod tests { std::fs }";
+        assert!(production_of(after_a_helper).contains("fs::write"));
+        assert!(!production_of(after_a_helper).contains("std::fs"));
+        assert!(handlers_that_call(&["fn context_with_target"]).contains("utils"));
         assert!(handlers_that_call(&["fn save_output_to_file"]).contains("utils"));
         assert!(handlers_that_call(&["no handler spells this"]).is_empty());
     }

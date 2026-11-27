@@ -84,6 +84,7 @@ pub mod error;
 pub mod kernel;
 pub mod mcp;
 pub mod metrics;
+mod os;
 pub mod path_utils;
 pub mod ports;
 pub mod security;

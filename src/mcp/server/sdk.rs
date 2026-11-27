@@ -2356,14 +2356,37 @@ mod tests {
                 .to_string()
         };
 
-        for call in [
-            call(
-                "ssh_tail",
-                json!({ "host": "no-such-host", "file": "/var/log/messages", "save_output": saved }),
+        let upload =
+            json!({ "host": "no-such-host", "local_path": saved, "remote_path": "/tmp/s" });
+        // The last one is destructive: on a full exchange its confirmation is
+        // asked first, of a client that declared it can show one. What it
+        // shows is that the rule on local files is not what refuses it.
+        for (call, reaches_the_host) in [
+            (
+                call(
+                    "ssh_tail",
+                    json!({ "host": "no-such-host", "file": "/var/log/messages",
+                            "save_output": saved }),
+                ),
+                true,
             ),
-            call(
-                "ssh_upload",
-                json!({ "host": "no-such-host", "local_path": saved, "remote_path": "/tmp/saved" }),
+            (call("ssh_upload", upload.clone()), true),
+            (
+                call(
+                    crate::mcp::meta_tools::CALL_TOOL,
+                    json!({ "name": "ssh_upload", "arguments": upload }),
+                ),
+                true,
+            ),
+            (
+                call(
+                    "ssh_files_write",
+                    json!({ "host": "no-such-host", "files": [
+                        { "remote_path": "/tmp/a", "content": "a" },
+                        { "remote_path": "/tmp/s", "local_path": saved },
+                    ]}),
+                ),
+                false,
             ),
         ] {
             let server = shared_server();
@@ -2371,9 +2394,15 @@ mod tests {
             let reply = wire.request("tools/call", call.clone()).await;
             let text = text_of(&reply);
             assert!(
-                !text.contains("was not run") && text.contains("no-such-host"),
-                "a full exchange hands the call to its tool: {reply}"
+                !text.contains("names a file of the machine that runs the bridge"),
+                "a full exchange does not refuse a local file: {reply}"
             );
+            if reaches_the_host {
+                assert!(
+                    text.contains("no-such-host"),
+                    "a full exchange hands the call to its tool: {reply}"
+                );
+            }
             let reached = tool_calls(&server);
 
             let mut wire = Wire::serve(BridgeHandler::answer_only(Arc::clone(&server), nobody));

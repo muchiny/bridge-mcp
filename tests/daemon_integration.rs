@@ -185,6 +185,97 @@ fn test_daemon_double_start_is_rejected() {
     assert!(second.is_err(), "second acquire must fail");
 }
 
+/// The binary, end to end: `daemon start` serves, `daemon status` sees it,
+/// and `daemon stop` ends it, by the process the kernel reports on the socket
+/// and the pid file records under its lock. The daemon exits on the signal,
+/// and its socket and pid file are gone afterwards.
+#[test]
+fn daemon_stop_ends_the_daemon_that_daemon_start_started() {
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let config = tmp.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        "hosts:\n  h:\n    hostname: \"192.0.2.1\"\n    user: u\n    auth:\n      type: agent\n\
+         audit:\n  enabled: false\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let socket = tmp.path().join("d.sock");
+    let bridge = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bridge-mcp"));
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .arg("--socket-path")
+            .arg(&socket)
+            .env("HOME", tmp.path())
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env("XDG_RUNTIME_DIR", tmp.path());
+        command
+    };
+
+    let mut daemon = bridge(&["daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the daemon");
+    let accepting = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(wait_until_accepting(&socket));
+    if !accepting {
+        let _ = daemon.kill();
+        panic!("the daemon never accepted on {}", socket.display());
+    }
+
+    let status = bridge(&["daemon", "status"]).output().unwrap();
+    let said = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        said.contains("Daemon is running.") && said.contains(&daemon.id().to_string()),
+        "{said}"
+    );
+
+    let stop = bridge(&["daemon", "stop"]).output().unwrap();
+    assert!(
+        stop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop.stdout).contains("Daemon stopped."));
+
+    // `stop` returned once the lock was released, which the daemon does
+    // last: it has exited, or is about to.
+    let mut exited = None;
+    for _ in 0..50 {
+        exited = daemon.try_wait().unwrap();
+        if exited.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(exited) = exited else {
+        let _ = daemon.kill();
+        panic!("the daemon still runs after `daemon stop`");
+    };
+    assert!(
+        exited.success(),
+        "the daemon unwound on SIGTERM: {exited:?}"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    assert!(
+        !tmp.path().join("d.sock.pid").exists(),
+        "the pid file is removed"
+    );
+
+    let status = bridge(&["daemon", "status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon is not running."));
+}
+
 /// Status reports Stale when the PID file references a dead process.
 #[test]
 fn test_daemon_status_reports_stale_for_dead_pid() {

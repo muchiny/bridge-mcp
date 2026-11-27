@@ -287,9 +287,10 @@ pub enum Commands {
     /// alive across CLI invocations.
     ///
     /// When running, the daemon listens on a Unix socket (default:
-    /// $XDG_RUNTIME_DIR/bridge-mcp.sock). CLI commands detect the
-    /// socket, forward their tool calls to it, and skip the SSH
-    /// handshake on subsequent invocations.
+    /// `$XDG_RUNTIME_DIR/bridge-mcp.sock`, or
+    /// `~/.local/state/bridge-mcp/bridge-mcp.sock`). CLI commands of the
+    /// same user detect the socket, forward their tool calls to it, and
+    /// skip the SSH handshake on subsequent invocations.
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
@@ -337,11 +338,14 @@ pub enum DaemonAction {
     /// Start the daemon in the foreground (blocks until SIGINT or SIGTERM).
     Start {
         /// Override the socket path. Defaults to
-        /// `$XDG_RUNTIME_DIR/bridge-mcp.sock` or `/tmp/bridge-mcp-$UID.sock`.
+        /// `$XDG_RUNTIME_DIR/bridge-mcp.sock` when that directory is yours and
+        /// mode 0700, otherwise `~/.local/state/bridge-mcp/bridge-mcp.sock` in
+        /// a directory of mode 0700. Choose a directory only you can write.
         #[arg(long)]
         socket_path: Option<PathBuf>,
     },
-    /// Stop a running daemon via SIGTERM.
+    /// Stop the daemon listening on the socket (SIGTERM), and wait until it
+    /// has shut down.
     Stop {
         #[arg(long)]
         socket_path: Option<PathBuf>,

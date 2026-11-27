@@ -42,6 +42,13 @@ fn stub_daemon(runtime_dir: &std::path::Path) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
+    // A runtime directory is its user's alone: the CLI passes over one that
+    // others can enter, and a `TempDir` is created `0755`.
+    std::fs::set_permissions(
+        runtime_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let socket = runtime_dir.join("bridge-mcp.sock");
     let listener = UnixListener::bind(&socket).expect("bind the stub daemon socket");
     std::thread::spawn(move || {

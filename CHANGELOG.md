@@ -293,9 +293,41 @@ refused over HTTP. What a client sees change is listed under Changed.
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
   need.
+- **Breaking: the daemon socket and its pid file belong to one user, and the
+  kernel says who.** Without `XDG_RUNTIME_DIR` the default socket is
+  `~/.local/state/bridge-mcp/bridge-mcp.sock` (or under `$XDG_STATE_HOME`), in
+  a directory `daemon start` creates with mode `0700` and refuses when another
+  user owns it or can enter it; it was `/tmp/bridge-mcp.sock`, because the
+  `UID` it read is not exported by shells. An `XDG_RUNTIME_DIR` that another
+  user can enter is passed over the same way, with a warning at `daemon
+  start`: under WSLg it is `/mnt/wslg/runtime-dir`, mode `0777`. That state
+  directory must be on storage of the machine: on a home shared over NFS, set
+  `XDG_RUNTIME_DIR` or pass `--socket-path`. With neither directory there is
+  no default: pass `--socket-path`. `daemon start` refuses to start where
+  something already listens, before it touches the pid file, and replaces at
+  its path only a socket of its own user, whose mode it sets without
+  following a link. The pid file is a lock the daemon holds while it runs
+  (`flock`), mode `0600`, opened without following a symbolic link and
+  refused when it has another name (a hard link); one other users could open
+  is replaced before its lock is asked for. `daemon stop` signals the process
+  the kernel reports on the socket when the pid file records it under that
+  lock, and waits up to ten seconds for it to finish; it no longer runs the
+  `kill` program found through `PATH`. `daemon status` says when something
+  listens on the socket without holding the lock. Migration: stop a daemon of
+  8.0.0 or earlier before upgrading; `daemon stop` prints the pid that listens
+  on its socket, to check with `ps -p <pid>` and stop with `kill <pid>`.
+- **Breaking: `bridge-mcp tool` hands a call only to a daemon of the same
+  user.** A socket served by another user (root included) is sent nothing:
+  the CLI says so on stderr and runs the call itself. Connecting and sending
+  give up after five seconds. The answer is read up to 64 MiB, or eight times
+  `limits.max_output_bytes` when that is more, and must carry the id of the
+  request; past that point every failure is exit 1, never a second run of the
+  call in-process. The limit is the CLI's own: give the CLI and the daemon the
+  same configuration.
 - **Breaking: over HTTP, a call names no file of the machine that runs the
   bridge.** These are answered with a tool error (`isError`), and nothing is
-  run: `save_output` on any tool, whatever its value but `null`;
+  run: `save_output` on any tool, whatever its value but `null` (an empty
+  string included);
   `ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_recording_replay` and
   `ssh_recording_verify`, whatever their arguments; `ssh_files_write` when
   an entry gives a `local_path`; and a call that `mcp_call_tool` carries with
@@ -569,6 +601,20 @@ refused over HTTP. What a client sees change is listed under Changed.
   presented by another caller with the same tool and arguments, is answered
   `-32602` and runs nothing. A state issued before the upgrade is refused
   once: the client starts the round trip again.
+- **Another local user could answer for the daemon, and `daemon stop` could
+  signal a process it did not start.** Without `XDG_RUNTIME_DIR` the socket
+  was `/tmp/bridge-mcp.sock`, a name any user can take first, and the CLI
+  wrote each call (its command, its passwords) to whatever listened there and
+  printed the answer and exit code it got back. The pid file was written with
+  a plain write next to the socket, so a symbolic link planted there redirected
+  the write, and `daemon stop` sent `SIGTERM` to the pid it read, whatever
+  process that was. Now the default socket is in a directory only the user
+  can enter, the CLI checks the user at the other end before it writes, the
+  pid file is never followed to another file, by a symbolic link or a hard
+  link, and `stop` signals only a process that listens on the socket, runs
+  as the user, and holds the daemon's lock (TM-301, TM-307, TM-511 of the
+  threat model). In 8.0.0 and earlier. A daemon started with `--socket-path`
+  in a directory other users can write can still be kept from starting.
 - **A caller of the HTTP transport wrote and read files of the machine that
   runs the bridge.** `save_output` wrote the output of a tool to any path
   the user of the bridge could write, creating its directories and

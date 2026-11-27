@@ -123,6 +123,11 @@ regex = "1"
 aho-corasick = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 dirs = "7"
+# The user a process runs as, a signal to a process, and `O_NOFOLLOW`: what the
+# daemon socket and its pid file ask of the system (`src/os.rs`, the one file
+# that names this crate). The version russh and tokio-serial already bring, so
+# the lock file gains no crate.
+nix = { version = "0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 tokio-socks = "0.5"
 async-trait = "0.1"
 sha2 = "0.11"

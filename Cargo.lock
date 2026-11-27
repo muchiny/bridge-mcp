@@ -858,6 +858,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "mimalloc",
+ "nix 0.31.3",
  "notify",
  "opentelemetry",
  "opentelemetry-otlp",

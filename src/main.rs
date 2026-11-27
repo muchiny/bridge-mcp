@@ -261,18 +261,30 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Start { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::prepare_default_socket()?,
+                };
                 info!(path = %path.display(), "Starting daemon");
                 daemon::run_daemon(config, &path).await?;
             }
             DaemonAction::Stop { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
-                daemon::stop_daemon(&path)?;
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::default_socket_path()?,
+                };
+                daemon::stop_daemon(&path).await?;
                 println!("Daemon stopped.");
             }
             DaemonAction::Status { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
-                match daemon::daemon_status(&path)? {
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::default_socket_path()?,
+                };
+                let status = daemon::daemon_status(&path)?;
+                let unlocked_listener = !matches!(status, daemon::DaemonStatus::Running { .. })
+                    && daemon::something_listens(&path).await;
+                match status {
                     daemon::DaemonStatus::NotRunning => {
                         println!("Daemon is not running.");
                         println!("Socket path: {}", path.display());
@@ -287,6 +299,12 @@ async fn main() -> Result<()> {
                         println!("  Last PID: {pid}");
                         println!("  Socket:   {}", path.display());
                     }
+                }
+                if unlocked_listener {
+                    println!(
+                        "Something listens on this socket without holding the lock: a daemon \
+                         of bridge-mcp 8.0.0 or earlier, or another program."
+                    );
                 }
             }
         },

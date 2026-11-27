@@ -429,6 +429,70 @@ fn architecture_file_counts_sanity_check() {
     );
 }
 
+// ─── System calls ──────────────────────────────────────────────────
+
+/// Whether `line` names the crate `nix`: a path `nix::…` that no letter,
+/// digit or underscore precedes (so `unix::` is not it), outside a comment.
+fn names_nix(line: &str) -> bool {
+    let code = line.trim_start();
+    if code.starts_with("//") {
+        return false;
+    }
+    code.match_indices("nix::").any(|(at, _)| {
+        code.get(..at)
+            .and_then(|before| before.chars().next_back())
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// The `unsafe` of the system calls the daemon needs (who this process
+/// runs as, a signal, an open that does not follow a link) is in `nix`, and
+/// one file of this crate names it: `src/os.rs`. Every other file asks that
+/// one, so what the crate asks of the system is read in one place.
+#[test]
+fn nix_is_named_by_src_os_rs_alone() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut named: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    for file in collect_rs_files(&root.join("src")) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<(usize, String)> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| names_nix(line))
+            .map(|(number, line)| (number + 1, line.trim().to_string()))
+            .collect();
+        if !lines.is_empty() {
+            let relative = file.strip_prefix(root).unwrap().display().to_string();
+            named.insert(relative, lines);
+        }
+    }
+    let os = named.remove("src/os.rs");
+    assert!(
+        os.is_some_and(|lines| lines.len() >= 3),
+        "src/os.rs is where nix is named: the scan found it nowhere"
+    );
+    assert!(
+        named.is_empty(),
+        "nix is named outside src/os.rs:\n{}",
+        format_violations(&named)
+    );
+}
+
+/// The scan reads a path of `nix`, and not a word that ends with the same
+/// letters or a comment about it.
+#[test]
+fn the_nix_scan_reads_a_line_as_the_rule_means_it() {
+    assert!(names_nix("    nix::unistd::geteuid().as_raw()"));
+    assert!(names_nix("    use nix::sys::signal::{Signal, kill};"));
+    assert!(names_nix(
+        "    let flags = (nix::fcntl::OFlag::O_NOFOLLOW).bits();"
+    ));
+    assert!(!names_nix("use std::os::unix::fs::MetadataExt;"));
+    assert!(!names_nix("    let x = my_nix::f();"));
+    assert!(!names_nix("    // nix::unistd::geteuid is the call"));
+    assert!(!names_nix("    /// asks `nix::unistd`"));
+}
+
 // ─── Kernel rules ──────────────────────────────────────────────────
 
 /// The files of the kernel, the module file aside, in a stable order.

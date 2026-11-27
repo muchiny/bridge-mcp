@@ -81,8 +81,8 @@ impl OutputKind {
         match self {
             Self::RawText => {
                 "None (raw text output). Use save_output=/path/to/file to persist \
-                 full untruncated output (refused over Streamable HTTP); truncated \
-                 results return an output_id for pagination via ssh_output_fetch."
+                 full untruncated output; truncated results return an output_id \
+                 for pagination via ssh_output_fetch."
             }
             Self::Tabular => {
                 "Tabular — use columns=[\"A\",\"B\"] to pick fields and limit=N to \
@@ -98,8 +98,8 @@ impl OutputKind {
                 #[cfg(not(feature = "jq"))]
                 {
                     "JSON — use limit=N to cap top-level array elements server-side; \
-                     for the full output use save_output=/path/to/file (refused over \
-                     Streamable HTTP) or paginate via ssh_output_fetch."
+                     for the full output use save_output=/path/to/file (or paginate via \
+                     ssh_output_fetch)."
                 }
             }
             Self::Yaml => {
@@ -111,8 +111,8 @@ impl OutputKind {
                 #[cfg(not(feature = "jq"))]
                 {
                     "YAML — no server-side filter without the 'jq' build feature; use \
-                     save_output=/path/to/file (refused over Streamable HTTP) or \
-                     paginate via ssh_output_fetch for the full output."
+                     save_output=/path/to/file (or paginate via ssh_output_fetch) for \
+                     the full output."
                 }
             }
             Self::Auto => {
@@ -157,8 +157,8 @@ impl OutputKind {
                 #[cfg(not(feature = "jq"))]
                 {
                     "re-run with limit=N to cap top-level array elements, or \
-                     save_output=/path/to/file (refused over Streamable HTTP; \
-                     paginate via ssh_output_fetch) for the full output server-side"
+                     save_output=/path/to/file (paginate via ssh_output_fetch) for \
+                     the full output server-side"
                 }
             }),
             Self::Yaml => Some({
@@ -169,9 +169,9 @@ impl OutputKind {
                 }
                 #[cfg(not(feature = "jq"))]
                 {
-                    "re-run with save_output=/path/to/file (refused over Streamable \
-                     HTTP; paginate via ssh_output_fetch) for the full output \
-                     server-side — yq_filter requires a build with the 'jq' feature"
+                    "re-run with save_output=/path/to/file (paginate via \
+                     ssh_output_fetch) for the full output server-side — yq_filter \
+                     requires a build with the 'jq' feature"
                 }
             }),
             Self::Auto => Some({

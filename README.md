@@ -933,10 +933,26 @@ bridge-mcp daemon status
 bridge-mcp daemon stop
 ```
 
-The socket is `$XDG_RUNTIME_DIR/bridge-mcp.sock`, or `/tmp/bridge-mcp-$UID.sock`
-when `XDG_RUNTIME_DIR` is unset. `bridge-mcp tool` forwards its calls to a
-daemon **at that default path only** — a daemon started with a custom
-`--socket-path` is not used by the CLI. Through the daemon:
+The socket is `$XDG_RUNTIME_DIR/bridge-mcp.sock` when that directory is yours
+and nobody else can enter it (`/run/user/<uid>`, mode `0700`). Otherwise, when
+`XDG_RUNTIME_DIR` is unset or open to others (WSLg's `/mnt/wslg/runtime-dir`
+is `0777`), it is `~/.local/state/bridge-mcp/bridge-mcp.sock`
+(`$XDG_STATE_HOME` when set), in a directory `daemon start` creates with mode
+`0700` and refuses to use if another user owns it or can enter it. That
+directory must be on storage of this machine, not a home shared over NFS. No
+default is under `/tmp`.
+`bridge-mcp tool` forwards its calls to a daemon **at that default path only** —
+a daemon started with a custom `--socket-path` is not used by the CLI — and
+only to a daemon the kernel reports as running under the same user. Anything
+else listening there is not sent a byte: the CLI says so on stderr and runs the
+call itself.
+
+`daemon stop` signals the process the kernel reports as listening on the
+socket, and only when the daemon's pid file records it under a lock that
+daemon holds. It refuses to stop a daemon started by 8.0.0 or earlier, which
+holds no lock, and prints its pid, to check with `ps -p <pid>` and stop with
+`kill <pid>`; `daemon status` says when something listens on the socket
+without holding the lock. Through the daemon:
 
 - truncated output gets an `output_id`, and `ssh_output_fetch` works;
 - exit codes 2, 3 and 4 become 1 ([details](docs/cli-exit-codes.md));
