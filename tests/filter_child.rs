@@ -159,6 +159,17 @@ async fn a_filter_that_recurses_too_deep_is_stopped() {
     still_serves().await;
 }
 
+/// A recursion of 600 levels needs more stack than a thread gets by default
+/// (2 MiB); the filter thread has 32 MiB, and the filter ends.
+#[tokio::test]
+async fn a_recursion_past_a_default_stack_runs() {
+    let filter = "def f($n): if $n == 0 then 0 else 1 + f($n - 1) end; f(600)";
+    assert_eq!(
+        jq(filter, "null", &LimitsConfig::default()).await.unwrap(),
+        "600"
+    );
+}
+
 /// A panic of the engine ends the filter, not the bridge.
 #[tokio::test]
 async fn an_internal_error_of_the_engine_is_stopped() {
@@ -313,6 +324,53 @@ async fn a_running_filter_holds_its_limits_and_ends_with_its_call() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     still_serves().await;
+}
+
+/// The exit code of the child says what it could not do: 65 a request that
+/// does not read, 74 a reply it could not write (`/dev/full`, Linux only).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_exit_code_of_the_child_tells_what_failed() {
+    const REQUEST: &[u8] =
+        br#"{"engine":"jq","format":"json","filter":".a","input":"{\"a\":[1]}","max_output_bytes":64}"#;
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    assert_eq!(child_exit(REQUEST, std::process::Stdio::null()), Some(0));
+    assert_eq!(
+        child_exit(b"not a request", std::process::Stdio::null()),
+        Some(65)
+    );
+    assert_eq!(child_exit(REQUEST, full().into()), Some(74));
+}
+
+/// Run `bridge-mcp filter-child` as the bridge does, on `request`, with its
+/// standard output on `stdout`; its exit code.
+#[cfg(target_os = "linux")]
+fn child_exit(request: &[u8], stdout: std::process::Stdio) -> Option<i32> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bridge-mcp"))
+        .args([
+            "filter-child",
+            "--cpu-seconds",
+            "5",
+            "--data-bytes",
+            "268435456",
+            "--address-space-bytes",
+            "2415919104",
+        ])
+        .env_clear()
+        .env("MIMALLOC_ARENA_RESERVE", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(request).unwrap();
+    child.wait().unwrap().code()
 }
 
 /// Whether the child `pid` has confined itself to the end: its `environ`

@@ -105,7 +105,7 @@ in `src/mcp/server/sdk.rs`.
 | `output_cache_integration.rs` | The output cache and its pagination |
 | `reduction_yaml.rs` | A YAML document is reduced as YAML |
 | `reduction_filters.rs` | A `jq_filter` or `yq_filter` selects from a tool's output, and `limit` caps its results |
-| `filter_child.rs` | A hostile filter (never ending, memory, recursion, an engine panic, an endless output) is stopped by its process, which holds its limits, reads nothing of the bridge and ends with its call |
+| `filter_child.rs` | A hostile filter (never ending, memory, recursion, an engine panic, an endless output) is stopped by its process, which holds its limits, reads nothing of the bridge and ends with its call; a recursion past a default thread stack runs, and the exit code of the child says what it could not do |
 | `builder_syntax.rs` | Every command builder produces valid Bash |
 | `pwsh_parse_oracle.rs` | PowerShell quoting, parsed by the real parser; skipped when `pwsh` is not on `PATH` |
 | `snapshot_commands.rs` | Snapshots of built commands (`tests/snapshots/`, reviewed with `cargo insta review`) |

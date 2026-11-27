@@ -389,7 +389,20 @@ mod tests {
             .unwrap();
         assert!(made.success());
 
-        let file = open_private_file(&path, false).unwrap();
-        assert!(!file.metadata().unwrap().is_file());
+        // An open that held would hold the test too: it runs on a thread of
+        // its own, waited for 5 s at most.
+        let (sent, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(
+                open_private_file(&path, false)
+                    .and_then(|file| file.metadata())
+                    .map(|metadata| metadata.is_file()),
+            );
+        });
+        let is_file = opened
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open did not return within 5 s")
+            .unwrap();
+        assert!(!is_file);
     }
 }

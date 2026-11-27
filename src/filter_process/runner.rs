@@ -513,6 +513,44 @@ mod tests {
             .unwrap()
     }
 
+    /// Wait until `ready` holds, five seconds at most.
+    async fn until(ready: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the awaited state did not come");
+    }
+
+    /// A writer that refuses every write with one kind of error.
+    struct Refusing(std::io::ErrorKind);
+
+    impl AsyncWrite for Refusing {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(self.0.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     /// The reply of a child that exits with 0 is its output, or the
     /// engine's refusal.
     #[tokio::test]
@@ -522,6 +560,43 @@ mod tests {
             run(r#"printf '{"Invalid":"no"}'"#).await,
             Err(Failure::Invalid("no".into()))
         );
+    }
+
+    /// A call gives its share back before it returns, whether its child
+    /// replied or was stopped: the next call never waits for the share of
+    /// one that ended.
+    #[tokio::test]
+    async fn a_call_that_ended_gives_its_share_back_at_once() {
+        for (script, ran) in [
+            (r#"printf '{"Output":"ok"}'"#, Ok("ok".into())),
+            (
+                "while :; do printf 0123456789abcdef; done",
+                Err(Failure::Bound(Bound::OutputTooLarge(77))),
+            ),
+        ] {
+            let runner = shell(script);
+            assert_eq!(runner.run(&REQUEST, &limits(10, 1024)).await, ran);
+            assert_eq!(
+                runner.budget.available_permits(),
+                budget_permits(),
+                "{script}"
+            );
+        }
+    }
+
+    /// A child that ended without reading the request closed the pipe: the
+    /// write fails with a broken pipe, and the status of the child tells
+    /// what happened. Any other error of the write fails the exchange.
+    #[tokio::test]
+    async fn only_a_broken_pipe_is_left_to_the_status_of_the_child() {
+        assert!(matches!(
+            send(Refusing(std::io::ErrorKind::BrokenPipe), vec![1]).await,
+            Ok(())
+        ));
+        assert!(matches!(
+            send(Refusing(std::io::ErrorKind::Other), vec![1]).await,
+            Err(Exchange::Io(e)) if e.kind() == std::io::ErrorKind::Other
+        ));
     }
 
     /// Nothing but exit 0 with one complete reply and nothing after it is a
@@ -550,7 +625,8 @@ mod tests {
 
     /// The signal says which bound: `SIGXCPU` the CPU, `SIGKILL` a kill not
     /// sent by the bridge; after an abort, what the runtime of the child
-    /// wrote. None of that text reaches the error.
+    /// wrote, found in the kept head of its standard error after kilobytes
+    /// of other text. None of that text reaches the error.
     #[tokio::test]
     async fn the_signal_that_ended_a_child_names_the_bound() {
         for (script, bound) in [
@@ -559,6 +635,10 @@ mod tests {
             ("kill -SEGV $$", Bound::Crashed),
             (
                 "printf 'memory allocation of 9 bytes failed\\n' >&2; kill -ABRT $$",
+                Bound::Memory,
+            ),
+            (
+                "printf '%06144d\\n' 0 >&2; printf 'memory allocation of 9 bytes failed\\n' >&2; kill -ABRT $$",
                 Bound::Memory,
             ),
             (
@@ -739,9 +819,7 @@ mod tests {
             let runner = Arc::clone(&runner);
             held.spawn(async move { runner.run(&REQUEST, &limits(30, 1024)).await });
         }
-        while runner.budget.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
+        until(|| runner.budget.available_permits() == 0).await;
         let started = std::time::Instant::now();
         let ran = runner.run(&REQUEST, &limits(1, 1024)).await;
         assert_eq!(ran, Err(Failure::Bound(Bound::Busy)));
@@ -763,9 +841,7 @@ mod tests {
             let runner = Arc::clone(&runner);
             tokio::spawn(async move { runner.run(&REQUEST, &limits(10, 1024)).await })
         };
-        while runner.budget.available_permits() == budget_permits() {
-            tokio::task::yield_now().await;
-        }
+        until(|| runner.budget.available_permits() < budget_permits()).await;
         let whole = FilterLimits {
             share_mib: MEMORY_BUDGET_MIB,
             ..limits(1, 1024)

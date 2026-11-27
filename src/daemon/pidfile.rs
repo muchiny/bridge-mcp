@@ -542,12 +542,21 @@ mod tests {
             .unwrap();
         assert!(made.success());
 
-        let refusals = [
-            PidFile::acquire(&sock).unwrap_err(),
-            PidFile::status(&sock).unwrap_err(),
-        ];
+        // An open that held would hold the test too: the two run on a thread
+        // of their own, waited for 5 s at most.
+        let (sent, refused) = std::sync::mpsc::channel();
+        let asked = sock.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send([
+                PidFile::acquire(&asked).unwrap_err().to_string(),
+                PidFile::status(&asked).unwrap_err().to_string(),
+            ]);
+        });
+        let refusals = refused
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("no refusal within 5 s");
         for error in refusals {
-            assert!(error.to_string().contains("not a regular file"), "{error}");
+            assert!(error.contains("not a regular file"), "{error}");
         }
         PidFile::remove_stale(&sock);
         let left = std::fs::symlink_metadata(&pid_path).unwrap();
