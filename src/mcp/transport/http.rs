@@ -4235,7 +4235,11 @@ mod tests {
         cfg_main.audit.enabled = false;
         let (server, _audit_task) = crate::mcp::McpServer::new(cfg_main);
         let server = std::sync::Arc::new(server);
-        let r = serve(server, cfg, None).await;
+        // A refused bind returns at once. Were it served, the wait ends and
+        // the listener closes with the future.
+        let r = tokio::time::timeout(Duration::from_secs(5), serve(server, cfg, None))
+            .await
+            .expect("a refused bind is not served");
         assert!(r.is_err(), "must refuse 0.0.0.0 bind without OAuth");
         let msg = format!("{}", r.err().unwrap());
         assert!(msg.contains("loopback") || msg.contains("OAuth") || msg.contains("oauth"));
@@ -4261,6 +4265,27 @@ mod tests {
         // If serve returned an Err synchronously the abort wouldn't have helped — and
         // the test would have observed it via JoinHandle. We just confirm we did not
         // get an immediate refuse_unsafe_bind error.
+    }
+
+    /// Without OAuth and without the override, a bind is accepted only when
+    /// its host is written `127.0.0.1`, `::1` or `localhost`, and the
+    /// refusal names the bind.
+    #[test]
+    fn a_bind_that_is_not_loopback_is_refused_without_oauth() {
+        for bind in [
+            "0.0.0.0:3000",
+            "[::]:3000",
+            "192.0.2.1:3000",
+            "bridge.example.com:3000",
+            "127.0.0.2:3000",
+        ] {
+            let cfg = HttpTransportConfig {
+                bind: bind.to_string(),
+                ..Default::default()
+            };
+            let refused = refuse_unsafe_bind(&cfg).expect_err(bind).to_string();
+            assert!(refused.contains(bind), "{refused}");
+        }
     }
 
     #[test]
