@@ -44,16 +44,19 @@ fn confined(fun: Fun<Data>) -> Fun<Data> {
     (name, arity, native)
 }
 
-/// Compile `filter_expr` with the definitions and the confined natives of
-/// jaq.
-fn compile(filter_expr: &str) -> Result<jaq_core::Filter<Data>> {
+/// Compile `filter_expr` with the definitions of jaq and its natives as
+/// `natives` gives them: [`confined`] for a filter of a caller.
+fn compile(
+    filter_expr: &str,
+    natives: fn(Fun<Data>) -> Fun<Data>,
+) -> Result<jaq_core::Filter<Data>> {
     let defs = jaq_core::defs()
         .chain(jaq_std::defs())
         .chain(jaq_json::defs());
     let funs = jaq_core::funs()
         .chain(jaq_std::funs())
         .chain(jaq_json::funs())
-        .map(confined);
+        .map(natives);
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -112,7 +115,7 @@ fn outcome(value: ValX<'_, Val>) -> std::result::Result<Val, String> {
 /// Run `filter_expr` on `input` and render each output with `render`.
 fn run(input: &str, filter_expr: &str, render: fn(&Val) -> String) -> Result<Vec<String>> {
     let input_val = parse_input(input)?;
-    let filter = compile(filter_expr)?;
+    let filter = compile(filter_expr, confined)?;
     let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
     Ok(filter
         .id
@@ -198,14 +201,12 @@ fn json_to_tsv_line(val: &serde_json::Value) -> String {
 }
 
 /// Stringify a scalar JSON value without surrounding quotes.
-/// Nested arrays/objects fall back to compact JSON serialization.
+/// A boolean, a number and a nested array or object are written as compact
+/// JSON, which is how a boolean or a number is written anyway.
 fn json_scalar_to_string(val: &serde_json::Value) -> String {
     match val {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => s.clone(),
-        // Nested structures: use compact JSON to avoid losing data
         _ => serde_json::to_string(val).unwrap_or_default(),
     }
 }
@@ -382,6 +383,40 @@ mod tests {
         "y1",
         "yn",
     ];
+
+    /// `stderr` and `debug` in a filter write nothing to the log of the
+    /// bridge, and the filter still passes its input on. The control runs
+    /// `stderr` with the natives of jaq as they come: its text reaches the
+    /// same log, through the `log` records that `tracing_subscriber` forwards.
+    #[test]
+    fn stderr_and_debug_in_a_filter_write_nothing_to_the_log() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _scope = tracing_subscriber::fmt()
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish()
+            .set_default();
+        let written = || std::fs::read_to_string(log.path()).unwrap();
+
+        for filter in ["stderr", "debug", r#"debug("canary")"#] {
+            let output = apply_jq_filter(r#""canary""#, filter).unwrap();
+            assert_eq!(output, r#""canary""#, "{filter}");
+        }
+        assert!(!written().contains("canary"), "{}", written());
+
+        let filter = compile("stderr", core::convert::identity).unwrap();
+        let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
+        let input = parse_input(r#""canary""#).unwrap();
+        assert_eq!(filter.id.run((ctx, input)).count(), 1);
+        assert!(
+            written().contains("canary"),
+            "the control logs: {}",
+            written()
+        );
+    }
 
     /// The confinement replaces four natives and keeps every other one: the
     /// filters of the standard library still run.
@@ -606,6 +641,13 @@ mod tests {
         // Strings appear without surrounding quotes
         assert_eq!(result, "hello\nworld");
         assert!(!result.contains('"'));
+    }
+
+    #[test]
+    fn test_tsv_booleans_and_numbers_read_as_json() {
+        let input = r"[[true,false,0,-3,2.5,[1,2]]]";
+        let result = apply_jq_filter_tsv(input, ".[]").unwrap();
+        assert_eq!(result, "true\tfalse\t0\t-3\t2.5\t[1,2]");
     }
 
     #[test]

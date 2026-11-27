@@ -320,6 +320,26 @@ fn an_unknown_host_exits_3_not_1_and_not_the_remote_failure_code() {
     );
 }
 
+/// A tool the destructive gate does not stop runs in this process when no
+/// daemon is up, and its unknown host exits 3 as it does for a gated tool.
+#[test]
+fn an_unknown_host_exits_3_from_a_tool_the_gate_does_not_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = empty_config(&dir);
+    let out = run(&cfg, &["tool", "ssh_disk_usage", "host=nope"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nope"),
+        "stderr should name the unknown host"
+    );
+}
+
 #[test]
 fn a_config_that_fails_to_load_exits_5() {
     let dir = tempfile::tempdir().unwrap();

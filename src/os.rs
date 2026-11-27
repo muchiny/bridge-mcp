@@ -35,6 +35,22 @@ pub(crate) fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
     .map_err(std::io::Error::from)
 }
 
+/// Remove the file at `path`, if there is one.
+///
+/// Nothing at `path` is no error: that is what the removal is for, and another
+/// process may have removed the file first.
+///
+/// # Errors
+///
+/// What `unlink(2)` reports otherwise: `EISDIR` for a directory, `EACCES` when
+/// the directory does not let this user remove the file.
+pub(crate) fn remove_if_present(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// Ask process `pid` to stop, with `SIGTERM`.
 ///
 /// Refused for the pids that name more than one process, or the caller:
@@ -114,6 +130,24 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// A file is removed, and nothing at the path is no error. A directory is
+    /// not removed, and the error says why.
+    #[test]
+    fn remove_if_present_removes_a_file_and_accepts_its_absence_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        remove_if_present(&file).unwrap();
+        assert!(std::fs::symlink_metadata(&file).is_err());
+        remove_if_present(&file).unwrap();
+
+        let directory = dir.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        let error = remove_if_present(&directory).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert!(directory.is_dir());
     }
 
     /// A socket and a file at the path get mode `0600`. What a symbolic link

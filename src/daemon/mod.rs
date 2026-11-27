@@ -448,9 +448,16 @@ pub async fn stop_daemon(socket_path: &Path) -> Result<()> {
         .map_err(|e| BridgeError::Config(format!("cannot signal the daemon (PID {pid}): {e}")))?;
     tracing::info!(pid, "Sent SIGTERM to daemon");
 
+    released(pid, || PidFile::status(socket_path)).await
+}
+
+/// Wait until `status` no longer reports the daemon as running: asked every
+/// [`STOP_POLL`], for [`STOP_PATIENCE`] at most after the signal sent to
+/// `pid`.
+async fn released(pid: u32, mut status: impl FnMut() -> Result<DaemonStatus>) -> Result<()> {
     let asked = tokio::time::Instant::now();
     loop {
-        if !matches!(PidFile::status(socket_path)?, DaemonStatus::Running { .. }) {
+        if !matches!(status()?, DaemonStatus::Running { .. }) {
             return Ok(());
         }
         if asked.elapsed() >= STOP_PATIENCE {
@@ -861,6 +868,69 @@ mod tests {
             error.contains(&format!("PID {} listens", std::process::id())),
             "the kernel reports who listens: {error}"
         );
+    }
+
+    /// A stop that signals nothing because the listener holds no lock leaves
+    /// the pid file at the path as it was: a daemon of 8.0.0 holds no lock,
+    /// and its pid file is where its pid is written.
+    #[tokio::test]
+    async fn a_stop_refused_over_a_listener_leaves_its_pid_file() {
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("old.sock");
+        let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let pid_path = pidfile::pid_path_for(&sock);
+        let shown = std::process::id().to_string();
+        std::fs::write(&pid_path, &shown).unwrap();
+
+        let error = stop_daemon(&sock).await.unwrap_err().to_string();
+        assert!(error.contains("was not signalled"), "{error}");
+        assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), shown);
+    }
+
+    /// After the signal, a stop returns as soon as the daemon no longer holds
+    /// its lock, asking every `STOP_POLL`, and reports a daemon that still
+    /// holds it once `STOP_PATIENCE` has passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_until_the_daemon_releases_its_lock() {
+        for (running_polls, then, waited) in [
+            (0_u32, DaemonStatus::NotRunning, Duration::ZERO),
+            (
+                3,
+                DaemonStatus::Stale { pid: 42 },
+                Duration::from_millis(300),
+            ),
+        ] {
+            let mut polls = 0_u32;
+            let start = tokio::time::Instant::now();
+            released(42, || {
+                polls = polls.saturating_add(1);
+                Ok(if polls <= running_polls {
+                    running(42)
+                } else {
+                    then.clone()
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(polls, running_polls.saturating_add(1));
+            assert_eq!(start.elapsed(), waited);
+        }
+
+        let mut polls = 0_u32;
+        let start = tokio::time::Instant::now();
+        let error = released(42, || {
+            polls = polls.saturating_add(1);
+            Ok(running(42))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("(PID 42), which is still shutting down after 10 s"),
+            "{error}"
+        );
+        assert_eq!(start.elapsed(), STOP_PATIENCE);
+        assert_eq!(polls, 101, "one poll at the signal, then one every 100 ms");
     }
 
     /// A daemon does not take the place of something that answers on its

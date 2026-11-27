@@ -49,11 +49,7 @@ fn make_room(path: &Path, me: u32) -> crate::error::Result<()> {
             path.display()
         )));
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(crate::error::BridgeError::Io(e)),
-    }
+    crate::os::remove_if_present(path).map_err(crate::error::BridgeError::Io)
 }
 
 /// Who the peer of `stream` is, if it may be served: a process running as
@@ -327,6 +323,18 @@ mod tests {
 
         make_room(&path, owner).unwrap();
         assert!(!path.exists(), "a socket of this user is removed");
+    }
+
+    /// A path that cannot be looked at is not taken for a free one: here its
+    /// parent is a file.
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_made_room_at() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        let error = make_room(&file.join("under.sock"), crate::os::effective_uid()).unwrap_err();
+        assert!(matches!(error, crate::error::BridgeError::Io(_)), "{error}");
     }
 
     /// The user whose connections are served is the user of this process,

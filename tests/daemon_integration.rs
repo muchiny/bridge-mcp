@@ -276,6 +276,80 @@ fn daemon_stop_ends_the_daemon_that_daemon_start_started() {
     assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon is not running."));
 }
 
+/// Without `--socket-path`, `daemon start` listens in `XDG_RUNTIME_DIR` when
+/// only this user can enter it, and otherwise under the state directory, in
+/// a directory it creates `0700`. `daemon stop` finds it at the same place.
+#[test]
+fn the_default_socket_is_in_a_private_runtime_dir_or_under_the_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for runtime_mode in [0o700, 0o755] {
+        let tmp = TempDir::new().expect("create tempdir");
+        let config = tmp.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            "hosts:\n  h:\n    hostname: \"192.0.2.1\"\n    user: u\n    auth:\n      type: agent\n\
+             audit:\n  enabled: false\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(runtime_mode)).unwrap();
+        let socket = if runtime_mode == 0o700 {
+            runtime.join("bridge-mcp.sock")
+        } else {
+            tmp.path().join(".local/state/bridge-mcp/bridge-mcp.sock")
+        };
+        let bridge = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_bridge-mcp"));
+            command
+                .arg("--config")
+                .arg(&config)
+                .args(args)
+                .env("HOME", tmp.path())
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .env("XDG_RUNTIME_DIR", &runtime);
+            command
+        };
+
+        let mut daemon = bridge(&["daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the daemon");
+        let accepting = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(wait_until_accepting(&socket));
+        if !accepting {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("the daemon never accepted on {}", socket.display());
+        }
+        let modes = (mode(&socket), mode(socket.parent().unwrap()));
+
+        let stop = bridge(&["daemon", "stop"]).output().unwrap();
+        if !stop.status.success() {
+            let _ = daemon.kill();
+        }
+        let exited = daemon.wait().unwrap();
+        assert!(
+            stop.status.success(),
+            "runtime dir {runtime_mode:o}: {}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        assert!(exited.success(), "{exited:?}");
+        assert_eq!(modes, (0o600, 0o700), "runtime dir {runtime_mode:o}");
+        assert!(!socket.exists(), "the socket is removed");
+    }
+}
+
 /// Status reports Stale when the PID file references a dead process.
 #[test]
 fn test_daemon_status_reports_stale_for_dead_pid() {

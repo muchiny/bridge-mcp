@@ -126,6 +126,26 @@ fn held_by_another(ask: impl Fn() -> std::result::Result<(), TryLockError>) -> R
     }
 }
 
+/// Whether the lock `ask` takes is still held by somebody else after
+/// [`LOCK_ATTEMPTS`] asks, with a `pause` between two asks and none before the
+/// first.
+///
+/// `Ok(false)` leaves the lock `ask` took, as [`held_by_another`] does.
+fn still_held(
+    ask: impl Fn() -> std::result::Result<(), TryLockError>,
+    mut pause: impl FnMut(),
+) -> Result<bool> {
+    for attempt in 0..LOCK_ATTEMPTS {
+        if attempt > 0 {
+            pause();
+        }
+        if !held_by_another(&ask)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// RAII guard holding the daemon's lock.
 ///
 /// [`Self::acquire`] takes the lock and writes the pid; dropping the guard
@@ -167,11 +187,7 @@ impl PidFile {
                         path = %path.display(),
                         "Replacing a pid file that other users could open"
                     );
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(BridgeError::Io(e)),
-                    }
+                    crate::os::remove_if_present(&path).map_err(BridgeError::Io)?;
                 }
                 continue;
             }
@@ -206,15 +222,7 @@ impl PidFile {
     /// of a reader's look has passed. `false` leaves this process holding it,
     /// exclusively.
     fn held_after_waiting(file: &File) -> Result<bool> {
-        for attempt in 0..LOCK_ATTEMPTS {
-            if attempt > 0 {
-                std::thread::sleep(LOCK_PAUSE);
-            }
-            if !held_by_another(|| file.try_lock())? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        still_held(|| file.try_lock(), || std::thread::sleep(LOCK_PAUSE))
     }
 
     /// Report whether a daemon holds the lock next to `socket_path`.
@@ -517,6 +525,79 @@ mod tests {
         assert!(PidFile::status(&sock).is_err());
         PidFile::remove_stale(&sock);
         assert!(pid_path.is_dir());
+    }
+
+    /// A FIFO at the path is refused for what it is, not a regular file, by a
+    /// start and by a reader, and is left there.
+    #[test]
+    fn a_fifo_at_the_path_is_refused() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("test.sock");
+        let pid_path = pid_path_for(&sock);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pid_path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let refusals = [
+            PidFile::acquire(&sock).unwrap_err(),
+            PidFile::status(&sock).unwrap_err(),
+        ];
+        for error in refusals {
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
+        PidFile::remove_stale(&sock);
+        let left = std::fs::symlink_metadata(&pid_path).unwrap();
+        assert!(left.file_type().is_fifo());
+    }
+
+    /// A lock asked for `free_from` times in vain, then granted.
+    fn lock_free_from(
+        free_from: usize,
+        asked: &std::cell::Cell<usize>,
+    ) -> impl Fn() -> std::result::Result<(), TryLockError> + '_ {
+        move || {
+            let ask = asked.get();
+            asked.set(ask.saturating_add(1));
+            if ask < free_from {
+                Err(TryLockError::WouldBlock)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// A free lock is taken at the first ask, with no pause. One released
+    /// while it is asked for is taken after one pause for each ask it was
+    /// refused. One held throughout is asked for `LOCK_ATTEMPTS` times, with
+    /// a pause between two.
+    #[test]
+    fn a_held_lock_is_asked_for_again_after_each_pause() {
+        let last = LOCK_ATTEMPTS.saturating_sub(1);
+        for (free_from, held, asks, pauses) in [
+            (0, false, 1, 0),
+            (2, false, 3, 2),
+            (last, false, LOCK_ATTEMPTS, last),
+            (LOCK_ATTEMPTS, true, LOCK_ATTEMPTS, last),
+        ] {
+            let asked = std::cell::Cell::new(0);
+            let mut paused = 0_usize;
+            let found = still_held(lock_free_from(free_from, &asked), || {
+                paused = paused.saturating_add(1);
+            })
+            .unwrap();
+            assert_eq!(
+                (found, asked.get(), paused),
+                (held, asks, pauses),
+                "a lock free from ask {free_from}"
+            );
+        }
+
+        let failing = || Err(TryLockError::Error(std::io::Error::other("no lock here")));
+        assert!(still_held(failing, || {}).is_err());
     }
 
     #[test]

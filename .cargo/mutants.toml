@@ -34,6 +34,11 @@ profile = "mutants"
 #   "replace ... with Ok(false)" produces an identical body.
 examine_re = []
 exclude_re = [
+    # The modes `restrict_to_owner` joins (`S_IRUSR`, `S_IWUSR`) and the flags
+    # `open_private_file` joins (`O_NOFOLLOW`, `O_NONBLOCK`) are distinct
+    # single bits: joined with `^`, they give the value `|` gives.
+    "replace \\| with \\^ in restrict_to_owner",
+    "replace \\| with \\^ in open_private_file",
     "replace ToolHandler::output_kind .* with Default::default\\(\\)",
     "replace StandardTool::scoped_paths -> Vec<&str> with vec!\\[\\]",
     "replace try_apply_yq -> Result<bool> with Ok\\(false\\)",
