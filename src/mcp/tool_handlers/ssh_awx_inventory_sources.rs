@@ -166,7 +166,8 @@ impl ToolHandler for SshAwxInventorySourcesHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

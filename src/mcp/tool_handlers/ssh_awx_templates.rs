@@ -155,7 +155,8 @@ impl ToolHandler for SshAwxTemplatesHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

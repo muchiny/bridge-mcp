@@ -345,6 +345,36 @@ refused over HTTP. What a client sees change is listed under Changed.
   its process; `stderr` and `debug` pass their input on and write nothing to
   the log. Every other filter of jaq runs as before. On every transport and
   in the CLI. See Security.
+- **Breaking: a `jq_filter` or `yq_filter` runs in a process of its own, with
+  bounds.** The bridge starts its own executable as `bridge-mcp filter-child`
+  (hidden, not a stable interface; on Linux `ps -o comm` names it `exe`) for
+  each filter, with an environment that holds nothing of the bridge, and
+  kills it when a bound is reached or the call is dropped. A filter that
+  passes a bound now fails the call with `<argument> stopped: <bound>` (an
+  invalid request), where it ran inside the bridge until it ended: the
+  command timeout, at most 20 seconds; a private memory of 256 MiB plus 32
+  bytes per byte of input and filter; a stack of 32 MiB; 32 MiB of input and
+  filter together. A filter whose outputs pass `limits.max_output_bytes` now
+  fails with a message that says so, where its outputs were all computed and
+  then cut. The children of one bridge hold at most 1280 MiB of memory
+  limits together, and at most four run at once; a call waits up to its time
+  bound for room, then fails with an error of the bridge (not an invalid
+  request), which a client may retry. On Linux each child asks the kernel to
+  pick it first when memory runs out (`oom_score_adj` 1000). Under systemd,
+  where `OOMPolicy=stop` stops a whole service when any of its processes is
+  killed for memory, a unit that runs the bridge should set
+  `OOMPolicy=continue`. A machine where the child cannot start fails the
+  call; nothing runs a filter in the bridge. The memory limits are enforced
+  on Linux; macOS accepts them and does not enforce them, so there only the
+  time and CPU bounds and the kill hold. See Security.
+- **Library API, breaking:** `domain::jq_filter::apply_jq_filter`,
+  `apply_jq_filter_tsv`, `domain::yq_filter::apply_yq_filter` and
+  `apply_yq_filter_tsv` are removed: a filter runs in a filter process only.
+  `mcp::standard_tool::apply_reduction` is `async` and takes the
+  `LimitsConfig` that bounds the filter, and `apply_reduction_recorded` is
+  `async`. A program that embeds the library and runs filters names a
+  `bridge-mcp` executable with `filter_process::use_program` before its
+  first filter.
 - **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
   is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
   its Streamable HTTP server with `http`).
@@ -645,6 +675,18 @@ refused over HTTP. What a client sees change is listed under Changed.
   a client that is not the user of the bridge. Now a filter reads its input
   and nothing of the process (see Changed; TM-109 of the threat model).
   Since `jq_filter` exists.
+- **A `jq_filter` or `yq_filter` could stall or end the bridge.** The same
+  callers could send a filter that never ends (`def f: f; f`), that builds a
+  value larger than the memory of the machine (`reduce range(40) as $i
+  ("x"; . + .)`), that recurses past the stack of its thread (`def f: 1 + f;
+  f`, or a filter text nested 100,000 deep), or that reaches a panic of the
+  engine (`"ab" * 9223372036854775807`). Run on the runtime of the bridge,
+  the first held a thread of the runtime and its memory for good; the others
+  ended the process (a stack overflow aborts, and the release build aborts on
+  a panic), and with it every session of a daemon or HTTP server. Now each
+  filter runs in a process of its own, under a time, CPU, memory and stack
+  bound, and ends that process only (see Changed; TM-109 of the threat
+  model). Since `jq_filter` exists; `yq_filter` since 1.10.0.
 
 ## [8.0.0] - 2026-11-07
 

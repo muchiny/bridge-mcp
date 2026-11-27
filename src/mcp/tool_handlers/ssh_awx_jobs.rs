@@ -175,7 +175,8 @@ impl ToolHandler for SshAwxJobsHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }
@@ -236,17 +237,25 @@ mod tests {
         assert_eq!(rows.as_array().map(Vec::len), Some(2), "{text}");
     }
 
+    /// The event is written before the filter runs, whatever the filter
+    /// gives. The filter here passes the ceiling of a job, so it is refused
+    /// before any process starts: the test binary cannot be a filter process.
     #[cfg(feature = "jq")]
     #[tokio::test]
     async fn the_audit_event_names_jq_filter_and_output_format() {
         let ctx = ctx_answering(r#"[{"id":1},{"id":2}]"#);
-        SshAwxJobsHandler
+        let filter = format!(".[].id{}", " ".repeat(32 * 1024 * 1024));
+        let err = SshAwxJobsHandler
             .execute(
-                Some(json!({"jq_filter": ".[].id", "output_format": "tsv"})),
+                Some(json!({"jq_filter": filter, "output_format": "tsv"})),
                 &ctx,
             )
             .await
-            .expect("the handler must return a result");
+            .expect_err("a filter past the ceiling is refused");
+        assert!(
+            matches!(&err, BridgeError::McpInvalidRequest(m) if m.starts_with("jq_filter stopped:")),
+            "{err}"
+        );
         assert_eq!(
             the_event(&ctx).reduction,
             vec!["jq_filter", "output_format"]

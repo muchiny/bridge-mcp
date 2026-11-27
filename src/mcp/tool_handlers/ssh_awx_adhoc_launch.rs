@@ -275,7 +275,8 @@ impl ToolHandler for SshAwxAdhocLaunchHandler {
             &mut stdout,
             &dr,
             crate::domain::output_kind::OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

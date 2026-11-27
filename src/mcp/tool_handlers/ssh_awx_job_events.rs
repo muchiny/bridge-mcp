@@ -192,7 +192,8 @@ impl ToolHandler for SshAwxJobEventsHandler {
             &mut stdout,
             &dr,
             crate::domain::output_kind::OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

@@ -245,7 +245,8 @@ impl ToolHandler for SshLsHandler {
                     &mut json_output,
                     &dr,
                     crate::domain::output_kind::OutputKind::Json,
-                )?;
+                )
+                .await?;
 
                 Ok(ToolCallResult::text(json_output))
             }

@@ -330,6 +330,28 @@ pub enum Commands {
         #[arg(long, short)]
         progress: bool,
     },
+
+    /// Run one `jq_filter` or `yq_filter` for a bridge, in a process of its
+    /// own: the bridge starts its own executable with this subcommand, writes
+    /// the request on its standard input and reads the reply on its standard
+    /// output (`bridge_mcp::filter_process`). Internal, hidden, not a stable
+    /// interface. The process sets the limits it is given on itself before
+    /// it reads its request.
+    #[cfg(feature = "jq")]
+    #[command(name = "filter-child", hide = true)]
+    FilterChild {
+        /// CPU seconds, then `SIGXCPU`, and `SIGKILL` a second later.
+        #[arg(long)]
+        cpu_seconds: u64,
+
+        /// Private writable memory, in bytes (`RLIMIT_DATA`).
+        #[arg(long)]
+        data_bytes: u64,
+
+        /// Address space, in bytes (`RLIMIT_AS`).
+        #[arg(long)]
+        address_space_bytes: u64,
+    },
 }
 
 /// Sub-actions for the `daemon` command.
@@ -372,6 +394,43 @@ pub enum DaemonOutputFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits the bridge writes on the command line of a filter child are
+    /// the ones the child reads, and the subcommand is not in the help.
+    #[cfg(feature = "jq")]
+    #[test]
+    fn the_limits_of_a_filter_child_read_back_as_written() {
+        use clap::CommandFactory;
+
+        let confinement = crate::filter_process::Confinement {
+            cpu_seconds: 20,
+            data_bytes: 600_000_000,
+            address_space_bytes: 2_700_000_000,
+        };
+        let argv = ["bridge-mcp", "filter-child"]
+            .into_iter()
+            .map(String::from)
+            .chain(confinement.to_argv());
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Some(Commands::FilterChild {
+            cpu_seconds,
+            data_bytes,
+            address_space_bytes,
+        }) = cli.command
+        else {
+            panic!("filter-child must parse");
+        };
+        assert_eq!(
+            crate::filter_process::Confinement {
+                cpu_seconds,
+                data_bytes,
+                address_space_bytes,
+            },
+            confinement
+        );
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("filter-child"), "{help}");
+    }
 
     #[test]
     fn test_no_args_is_serve_mode() {

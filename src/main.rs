@@ -18,14 +18,35 @@ use bridge_mcp::config::{default_config_path, load_config};
 use bridge_mcp::daemon;
 use bridge_mcp::telemetry::{TelemetryConfig, init_telemetry, shutdown_telemetry};
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // A filter child runs one filter and exits: no runtime, no telemetry, no
+    // configuration, nothing of the bridge it serves.
+    #[cfg(feature = "jq")]
+    if let Some(Commands::FilterChild {
+        cpu_seconds,
+        data_bytes,
+        address_space_bytes,
+    }) = cli.command
+    {
+        std::process::exit(bridge_mcp::filter_process::serve_child(
+            bridge_mcp::filter_process::Confinement {
+                cpu_seconds,
+                data_bytes,
+                address_space_bytes,
+            },
+        ));
+    }
+
+    run(cli)
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
-async fn main() -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     // Before any TLS client exists (see the function for why).
     bridge_mcp::install_tls_provider();
-
-    // Parse command line arguments
-    let cli = Cli::parse();
 
     // Determine if we're in MCP mode (no command or serve command)
     #[allow(unused_mut)]
@@ -330,6 +351,10 @@ async fn main() -> Result<()> {
                 progress,
             )
             .await?;
+        }
+        #[cfg(feature = "jq")]
+        Some(Commands::FilterChild { .. }) => {
+            anyhow::bail!("filter-child is served before the runtime starts");
         }
     }
 

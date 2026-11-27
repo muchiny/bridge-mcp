@@ -3,8 +3,10 @@
 //!
 //! The daemon socket and its pid file are served to, and trusted from, one
 //! user: the one this process runs as. The kernel says who that is, not the
-//! environment. This is the one file that names `nix`, the crate that holds
-//! the `unsafe` of these calls (`tests/architecture_rules.rs` checks it).
+//! environment. A filter child sets its own limits before it reads its
+//! request, and the signal that ended it is read here. This is the one file
+//! that names `nix`, the crate that holds the `unsafe` of these calls
+//! (`tests/architecture_rules.rs` checks it).
 
 /// The user this process acts as.
 #[must_use]
@@ -110,11 +112,110 @@ pub(crate) fn open_private_file(
         .open(path)
 }
 
+/// Limit this process for good, before it reads anything it was not
+/// started with: `cpu_seconds` of CPU (the kernel sends `SIGXCPU` then, and
+/// `SIGKILL` a second later), `data_bytes` of private writable memory and
+/// `address_space_bytes` of address space, no core file and 16 open files.
+/// On Linux the process also becomes the first the kernel's out-of-memory
+/// killer picks (`oom_score_adj` 1000, which an unprivileged process may set
+/// on itself), so that a shortage of memory ends it rather than the bridge;
+/// then it is made not dumpable: no core dump reaches a crash collector, and
+/// another process of the user cannot trace it or read its `/proc` files.
+/// The order matters: a process that is not dumpable can no longer write its
+/// own `oom_score_adj`, whose file then belongs to root.
+///
+/// Hard limits are lowered with the soft ones, so the process cannot raise
+/// them again. A hard limit the process already has below the one asked for
+/// is kept. The memory limits are required on Linux and set as far as the
+/// system allows elsewhere; macOS does not enforce them.
+///
+/// # Errors
+///
+/// What `getrlimit(2)`, `setrlimit(2)`, the write of `oom_score_adj` or
+/// `prctl(2)` report.
+#[cfg(feature = "jq")]
+pub(crate) fn confine_process(
+    cpu_seconds: u64,
+    data_bytes: u64,
+    address_space_bytes: u64,
+) -> std::io::Result<()> {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+    let limit = |resource: Resource, soft: u64, hard: u64| -> std::io::Result<()> {
+        let (_, current_hard) = getrlimit(resource)?;
+        let hard = hard.min(current_hard);
+        setrlimit(resource, soft.min(hard), hard).map_err(std::io::Error::from)
+    };
+    limit(Resource::RLIMIT_CORE, 0, 0)?;
+    limit(Resource::RLIMIT_NOFILE, 16, 16)?;
+    limit(
+        Resource::RLIMIT_CPU,
+        cpu_seconds,
+        cpu_seconds.saturating_add(1),
+    )?;
+    for (resource, bytes) in [
+        (Resource::RLIMIT_DATA, data_bytes),
+        (Resource::RLIMIT_AS, address_space_bytes),
+    ] {
+        let set = limit(resource, bytes, bytes);
+        if cfg!(target_os = "linux") {
+            set?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::write("/proc/self/oom_score_adj", "1000")?;
+        nix::sys::prctl::set_dumpable(false)?;
+    }
+    Ok(())
+}
+
+/// What the signal that ended a child says of why it ended.
+#[cfg(feature = "jq")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndSignal {
+    /// `SIGXCPU`: its CPU limit.
+    CpuTime,
+    /// `SIGKILL`: the hard CPU limit, the kernel's out-of-memory killer, or
+    /// someone who sent it.
+    Kill,
+    /// Any other signal: an abort, a segmentation fault, ...
+    Other,
+}
+
+/// Read the raw signal number `signal` that ended a child.
+#[cfg(feature = "jq")]
+pub(crate) fn end_signal(signal: i32) -> EndSignal {
+    use nix::sys::signal::Signal;
+
+    match Signal::try_from(signal) {
+        Ok(Signal::SIGXCPU) => EndSignal::CpuTime,
+        Ok(Signal::SIGKILL) => EndSignal::Kill,
+        _ => EndSignal::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
+
+    /// `SIGXCPU` is the CPU limit, `SIGKILL` a kill; any other signal, and a
+    /// number that names none, is another end.
+    #[cfg(feature = "jq")]
+    #[test]
+    fn the_signal_that_ended_a_child_is_read() {
+        use nix::sys::signal::Signal;
+
+        assert_eq!(end_signal(Signal::SIGXCPU as i32), EndSignal::CpuTime);
+        assert_eq!(end_signal(Signal::SIGKILL as i32), EndSignal::Kill);
+        for other in [Signal::SIGABRT, Signal::SIGSEGV, Signal::SIGTERM] {
+            assert_eq!(end_signal(other as i32), EndSignal::Other, "{other}");
+        }
+        assert_eq!(end_signal(0), EndSignal::Other);
+        assert_eq!(end_signal(-1), EndSignal::Other);
+    }
 
     #[test]
     fn the_effective_uid_is_the_owner_of_a_file_this_process_creates() {

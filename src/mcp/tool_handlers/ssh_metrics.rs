@@ -279,7 +279,7 @@ impl ToolHandler for SshMetricsHandler {
         let mut json_output = ctx.sanitizer.sanitize(&json_output).into_owned();
 
         // Apply server-side data reduction (jq_filter / output_format=tsv / limit)
-        apply_reduction_recorded(ctx, &mut json_output, &dr, OutputKind::Json)?;
+        apply_reduction_recorded(ctx, &mut json_output, &dr, OutputKind::Json).await?;
 
         // Build dashboard app from metrics
         let mut dash = dashboard("System Metrics");

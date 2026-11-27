@@ -81,6 +81,8 @@ pub mod config;
 pub mod daemon;
 pub mod domain;
 pub mod error;
+#[cfg(feature = "jq")]
+pub mod filter_process;
 pub mod kernel;
 pub mod mcp;
 pub mod metrics;

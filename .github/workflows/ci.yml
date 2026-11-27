@@ -339,9 +339,11 @@ jobs:
           # always reported MISSED and can never be killed. That is how
           # `serve -> Ok(())` in transport/http.rs showed up as a survivor even
           # though `serve_refuses_public_bind_without_oauth` asserts on exactly
-          # that return value. `http` is cheap (axum/tower); the heavier
-          # optional features still have this blind spot and need the same
-          # treatment if a diff ever lands in them.
+          # that return value. `http` is cheap (axum/tower), and so is `jq`
+          # (the jaq crates), which gates the engine of a filter and the whole
+          # filter process (`src/filter_process/`, `os::confine_process`); the
+          # heavier optional features still have this blind spot and need the
+          # same treatment if a diff ever lands in them.
           #
           # `--timeout-multiplier` is dead here too: with `--baseline skip`
           # there is no baseline duration to multiply against, so
@@ -373,7 +375,7 @@ jobs:
               --in-diff pr.diff \
               --baseline skip \
               --test-tool nextest \
-              --features http \
+              --features http,jq \
               --timeout 900 \
               -j 2 \
               -vV

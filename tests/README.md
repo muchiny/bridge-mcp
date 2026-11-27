@@ -27,9 +27,11 @@ cargo test --lib <name>            # one unit test, without building the integra
 `make test` is what `make ci` runs. On a machine with little memory prefer the
 two narrow forms: each file of this directory is its own test binary.
 
-Four files need a feature: `http_audit_trail.rs`, `http_middleware.rs` and
-`oauth_keys_loaded.rs` need `http`; `reduction_yaml.rs` needs `jq`. `make test`
-builds with `--all-features`; alone, add `--features http` or `--features jq`.
+Six files need a feature: `http_audit_trail.rs`, `http_middleware.rs` and
+`oauth_keys_loaded.rs` need `http`; `filter_child.rs`, `reduction_filters.rs`
+and `reduction_yaml.rs` need `jq` and `cli`, because a filter runs in the
+`bridge-mcp` executable cargo builds for them. `make test` builds with
+`--all-features`; alone, add `--features http` or `--features jq,cli`.
 
 ## What is here
 
@@ -37,7 +39,7 @@ builds with `--all-features`; alone, add `--features http` or `--features jq`.
 
 | File | What it holds to |
 |---|---|
-| `architecture_rules.rs` | The layering the build enforces: the domain and the ports import no adapter; the SDK is driven by `server/sdk.rs` and `transport/http.rs` only, and its model of the protocol is named by a closed list of files; a file of `src/kernel` names nothing but the standard library and holds a proof |
+| `architecture_rules.rs` | The layering the build enforces: the domain and the ports import no adapter; the SDK is driven by `server/sdk.rs` and `transport/http.rs` only, and its model of the protocol is named by a closed list of files; a file of `src/kernel` names nothing but the standard library and holds a proof; the jq engine is named by `src/domain/jq_filter.rs` and called by the filter process alone, which imports no adapter |
 | `annotation_audit.rs` | Tool annotations and groups: a tool cannot silently lose its `destructive` or `read_only` hint |
 | `discovery_metadata.rs` | The discovery metadata published in the repository matches the code |
 | `tool_filtering.rs` | Enabling and disabling tool groups filters the registry |
@@ -102,6 +104,8 @@ in `src/mcp/server/sdk.rs`.
 | `error_propagation.rs` | An error keeps its kind from the executor to the answer |
 | `output_cache_integration.rs` | The output cache and its pagination |
 | `reduction_yaml.rs` | A YAML document is reduced as YAML |
+| `reduction_filters.rs` | A `jq_filter` or `yq_filter` selects from a tool's output, and `limit` caps its results |
+| `filter_child.rs` | A hostile filter (never ending, memory, recursion, an engine panic, an endless output) is stopped by its process, which holds its limits, reads nothing of the bridge and ends with its call |
 | `builder_syntax.rs` | Every command builder produces valid Bash |
 | `pwsh_parse_oracle.rs` | PowerShell quoting, parsed by the real parser; skipped when `pwsh` is not on `PATH` |
 | `snapshot_commands.rs` | Snapshots of built commands (`tests/snapshots/`, reviewed with `cargo insta review`) |

@@ -413,7 +413,8 @@ impl ToolHandler for SshAwxJobFollowHandler {
             &mut stdout,
             &dr,
             crate::domain::output_kind::OutputKind::Json,
-        )?;
+        )
+        .await?;
 
         let result = ToolCallResult::text(stdout);
         if response.exit_code == 0 {

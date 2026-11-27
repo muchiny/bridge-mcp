@@ -493,6 +493,153 @@ fn the_nix_scan_reads_a_line_as_the_rule_means_it() {
     assert!(!names_nix("    /// asks `nix::unistd`"));
 }
 
+// ─── Filters of a caller ───────────────────────────────────────────
+
+/// Whether `line` names `word` as a whole identifier (no letter, digit or
+/// underscore on either side), outside a comment.
+fn names_identifier(line: &str, word: &str) -> bool {
+    let code = line.trim_start();
+    if code.starts_with("//") {
+        return false;
+    }
+    let part_of_a_word = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        let before = code.get(..at).and_then(|text| text.chars().next_back());
+        let after = code
+            .get(at + word.len()..)
+            .and_then(|text| text.chars().next());
+        !before.is_some_and(part_of_a_word) && !after.is_some_and(part_of_a_word)
+    })
+}
+
+/// The files of `src/` whose code names one of `words`, with those lines.
+fn files_naming(words: &[&str]) -> BTreeMap<String, Vec<(usize, String)>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut named = BTreeMap::new();
+    for file in collect_rs_files(&root.join("src")) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<(usize, String)> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| words.iter().any(|word| names_identifier(line, word)))
+            .map(|(number, line)| (number + 1, line.trim().to_string()))
+            .collect();
+        if !lines.is_empty() {
+            let relative = file.strip_prefix(root).unwrap().display().to_string();
+            named.insert(relative, lines);
+        }
+    }
+    named
+}
+
+/// A caller's filter runs in a filter process only (`src/filter_process/`):
+/// the engine is reached through `filter_json`, `filter_each` and
+/// `filter_yaml`, which the domain files define and the child alone calls.
+/// A call anywhere else would run a filter in the bridge, where a filter
+/// that never ends or overflows its stack takes the whole process.
+#[test]
+fn a_filter_runs_in_the_filter_process_alone() {
+    let mut named = files_naming(&["filter_json", "filter_each", "filter_yaml"]);
+    for file in [
+        "src/domain/jq_filter.rs",
+        "src/domain/yq_filter.rs",
+        "src/filter_process/child.rs",
+    ] {
+        assert!(
+            named.remove(file).is_some(),
+            "the scan found nothing in {file}"
+        );
+    }
+    assert!(
+        named.is_empty(),
+        "the jq engine is called outside the filter process:\n{}",
+        format_violations(&named)
+    );
+}
+
+/// The jq engine is named by one file, the one that confines it.
+#[test]
+fn jaq_is_named_by_the_jq_filter_alone() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut named: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    for file in collect_rs_files(&root.join("src")) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<(usize, String)> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                let code = line.trim_start();
+                !code.starts_with("//") && code.contains("jaq_")
+            })
+            .map(|(number, line)| (number + 1, line.trim().to_string()))
+            .collect();
+        if !lines.is_empty() {
+            let relative = file.strip_prefix(root).unwrap().display().to_string();
+            named.insert(relative, lines);
+        }
+    }
+    assert!(
+        named.remove("src/domain/jq_filter.rs").is_some(),
+        "the scan found jaq nowhere"
+    );
+    assert!(
+        named.is_empty(),
+        "jaq is named outside src/domain/jq_filter.rs:\n{}",
+        format_violations(&named)
+    );
+}
+
+/// The filter process holds nothing of a session: no MCP, no CLI, no SSH,
+/// nothing that reaches a host or a client.
+#[test]
+fn the_filter_process_imports_no_adapter() {
+    let files = collect_rs_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/filter_process"));
+    assert!(
+        files.len() >= 4,
+        "src/filter_process holds {} files",
+        files.len()
+    );
+    let violations = check_forbidden_imports(
+        &files,
+        &[
+            "crate::mcp",
+            "crate::cli",
+            "crate::ssh",
+            "crate::ports",
+            "crate::security",
+            "crate::config::loader",
+        ],
+        &[],
+    );
+    assert!(
+        violations.is_empty(),
+        "src/filter_process imports an adapter:\n{}",
+        format_violations(&violations)
+    );
+}
+
+#[test]
+fn the_identifier_scan_reads_a_line_as_the_rule_means_it() {
+    assert!(names_identifier(
+        "    filter_json(&input, f, format, budget)",
+        "filter_json"
+    ));
+    assert!(names_identifier(
+        "use crate::domain::jq_filter::{OutputBudget, filter_json};",
+        "filter_json"
+    ));
+    assert!(!names_identifier("    my_filter_json(x)", "filter_json"));
+    assert!(!names_identifier("    filter_json_lines(x)", "filter_json"));
+    assert!(!names_identifier(
+        "    // filter_json(x) runs the engine",
+        "filter_json"
+    ));
+    assert!(!names_identifier(
+        "    /// see `filter_json`",
+        "filter_json"
+    ));
+}
+
 // ─── Kernel rules ──────────────────────────────────────────────────
 
 /// The files of the kernel, the module file aside, in a stable order.

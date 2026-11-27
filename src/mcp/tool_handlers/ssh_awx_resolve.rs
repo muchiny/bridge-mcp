@@ -186,7 +186,8 @@ impl ToolHandler for SshAwxResolveHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

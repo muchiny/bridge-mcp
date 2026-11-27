@@ -191,7 +191,8 @@ impl ToolHandler for SshAwxWorkflowLaunchHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }
