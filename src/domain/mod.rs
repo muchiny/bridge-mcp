@@ -16,6 +16,7 @@ pub mod principal;
 pub mod privilege;
 pub mod runbook;
 pub mod task_store;
+pub mod tsv;
 pub mod use_cases;
 pub mod yaml;
 #[cfg(feature = "jq")]

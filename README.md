@@ -644,7 +644,7 @@ tool does not declare is refused — check `describe-tool` first.
 | `yq_filter` | jq expression | 81 | — | Same, on YAML output |
 | `columns` | array of header names | 106 | — | Keeps only these columns of tabular output (case-insensitive) |
 | `limit` | integer ≥ 1 | 173 | — | Caps rows, array items, YAML documents or filter results |
-| `output_format` | `json`, `tsv` | 142 | `json` | `tsv` prints each array the filter returns as a tab-separated row — 60-80% fewer tokens on lists |
+| `output_format` | `json`, `tsv` | 142 | `json` | `tsv` prints each array the filter returns as a tab-separated row — 60-80% fewer tokens on lists. A tab, line feed, carriage return or backslash inside a value is written `\t`, `\n`, `\r` or `\\`, as jq's `@tsv` does |
 
 Which reduction parameters a tool takes depends on its **output kind**, shown by
 `describe-tool` with its reduction strategy:

@@ -1070,9 +1070,8 @@ pub async fn apply_reduction_recorded(
 
 /// `limit` after a jq/yq filter: keep the first `limit` result lines. In
 /// JSON output each result is exactly one line (a compact JSON value), so a
-/// line cap is a result cap. In TSV mode each result is normally one row,
-/// but a cell holding a literal newline splits into extra lines, so the cap
-/// can cut a multi-line result short instead of dropping it whole. Without a
+/// line cap is a result cap. In TSV mode each result is one row too: a line
+/// break inside a value is written `\n` (`crate::domain::tsv`). Without a
 /// filter, `limit` is handled by `try_apply_json_limit`, `try_apply_yaml_limit`
 /// and the tabular path instead.
 ///

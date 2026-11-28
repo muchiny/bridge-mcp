@@ -325,7 +325,9 @@ pub fn inject_reduction_schema(schema: &mut Value, kind: crate::domain::output_k
                     'tsv' joins each result row with tabs (and rows with newlines) for \
                     maximum token efficiency. To use TSV, your filter MUST produce arrays \
                     (e.g., '.[] | [.name, .status]'). Objects work too but the field order \
-                    is alphabetical. Token savings: ~60-80% on tabular data."
+                    is alphabetical. A tab, line feed, carriage return or backslash inside a \
+                    value is written \\t, \\n, \\r or \\\\ (as jq's @tsv does), so a value \
+                    never adds a column or a row. Token savings: ~60-80% on tabular data."
             }),
         );
     }

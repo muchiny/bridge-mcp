@@ -94,6 +94,16 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Changed
 
+- **Breaking: a TSV cell escapes a tab, a line feed, a carriage return and a
+  backslash.** They are written `\t`, `\n`, `\r` and `\\`, the four escapes of
+  jq's `@tsv`; every other character is kept, as jq keeps it. This applies
+  to `output_format=tsv`, to the text of the tools that answer a table, and
+  to `ssh_runbook_list`; the table a tool attaches in `structuredContent`
+  keeps the raw values. A value that holds one of the four changes: `C:\Windows` in a
+  Windows table is now `C:\\Windows`, and a filter that joined its own row
+  with `join("\t")` under `output_format=tsv` now gets one cell, its tab
+  written `\t`. The text of a nested array or object in a cell is escaped
+  the same way, so one rule reads every cell back.
 - **Breaking: on the HTTP transport, a request with no `Origin` header is no
   longer refused.** In 8.0.0 and earlier it got `403 Missing Origin header`, so a
   client that is not a browser had to invent one. The revision asks for a
@@ -706,6 +716,17 @@ refused over HTTP. What a client sees change is listed under Changed.
   until 2027-01-27, because rmcp, russh-sftp and schemars use it as well.
   RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which jsonwebtoken and
   psrp-rs use (TM-603 of the threat model).
+- **A value could forge a column or a row of a TSV result.** The rows of
+  `output_format=tsv`, the text of every tool that answers a table
+  (`columns`, `limit` and the list tools) and `ssh_runbook_list` held each
+  value as it came: a tab in a value added a column, a line feed added a
+  row, so a remote host (a container name, a log field, a `kubectl` label)
+  or a runbook file could make the table the client reads say what it
+  chose. A tab, line feed, carriage return and backslash inside a value are
+  now written `\t`, `\n`, `\r` and `\\`, as jq's `@tsv` writes them, by one
+  writer (`domain::tsv`): an output of N values is N lines with one tab
+  fewer than it has cells (see Changed; TM-416 of the threat model).
+  `output_format=tsv` since 1.10.0, the tables since they exist.
 
 ## [8.0.0] - 2026-11-07
 

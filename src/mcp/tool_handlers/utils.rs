@@ -1,6 +1,7 @@
 //! Utility functions for tool handlers
 
 use crate::config::{Config, HostConfig, LimitsConfig, ShellType};
+use crate::domain::tsv;
 use crate::error::{BridgeError, Result};
 use crate::ssh::{SshClient, TransferMode};
 
@@ -313,10 +314,6 @@ pub struct ParsedTable {
 }
 
 impl ParsedTable {
-    /// Convert to TSV (tab-separated values) for token-efficient LLM consumption.
-    ///
-    /// Returns uppercased header row + tab-separated data rows.
-    /// TSV uses 30-40% fewer tokens than JSON for tabular data (pgEdge benchmark).
     /// Select a subset of columns by name (case-insensitive).
     ///
     /// Columns not found in the table are silently ignored.
@@ -372,29 +369,17 @@ impl ParsedTable {
 
     /// Convert to TSV (tab-separated values) for token-efficient LLM consumption.
     ///
-    /// Returns uppercased header row + tab-separated data rows.
+    /// Returns uppercased header row + tab-separated data rows, each cell
+    /// escaped as jq's `@tsv` does (`crate::domain::tsv`), so that a value
+    /// holding a tab or a line break adds no column and no row.
     /// TSV uses 30-40% fewer tokens than JSON for tabular data (pgEdge benchmark).
     #[must_use]
     pub fn to_tsv(&self) -> String {
-        let mut result = String::new();
-        // Header row (uppercase for readability)
-        for (i, h) in self.headers.iter().enumerate() {
-            if i > 0 {
-                result.push('\t');
-            }
-            result.push_str(&h.to_uppercase());
-        }
-        // Data rows
-        for row in &self.rows {
-            result.push('\n');
-            for (i, val) in row.iter().enumerate() {
-                if i > 0 {
-                    result.push('\t');
-                }
-                result.push_str(val);
-            }
-        }
-        result
+        // Header row (uppercase for readability, then escaped)
+        let mut lines = Vec::with_capacity(self.rows.len().saturating_add(1));
+        lines.push(tsv::row(self.headers.iter().map(|h| h.to_uppercase())));
+        lines.extend(self.rows.iter().map(tsv::row));
+        lines.join("\n")
     }
 }
 
@@ -1392,6 +1377,30 @@ node-1   250m";
         };
         let tsv = table.to_tsv();
         assert_eq!(tsv, "NAME\tVALUE");
+    }
+
+    #[test]
+    fn test_to_tsv_escapes_what_would_add_a_column_or_a_row() {
+        let table = ParsedTable {
+            headers: vec!["name".into(), "path".into()],
+            rows: vec![
+                vec!["ng\tinx".into(), "C:\\Windows".into()],
+                vec!["a\rb".into(), "c\nd".into()],
+            ],
+        };
+        let tsv = table.to_tsv();
+        assert_eq!(tsv, "NAME\tPATH\nng\\tinx\tC:\\\\Windows\na\\rb\tc\\nd");
+        assert_eq!(tsv.lines().count(), 3);
+        assert!(tsv.lines().all(|line| line.matches('\t').count() == 1));
+    }
+
+    #[test]
+    fn test_to_tsv_escapes_the_header_once_it_is_uppercased() {
+        let table = ParsedTable {
+            headers: vec!["a\tb".into()],
+            rows: vec![],
+        };
+        assert_eq!(table.to_tsv(), "A\\tB");
     }
 
     // ============== select_columns Tests ==============

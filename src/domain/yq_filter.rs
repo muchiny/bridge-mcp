@@ -149,6 +149,17 @@ hosts:
         assert_eq!(result, "alpha\tbeta\tgamma");
     }
 
+    /// A YAML value holding a tab or a line feed stays in its cell, and each
+    /// document of a stream is still one line.
+    #[test]
+    fn a_yaml_value_stays_in_its_cell() {
+        let yaml = "note: \"a\\tb\\nc\"\n---\nnote: d\n";
+        assert_eq!(
+            apply_yq_filter_tsv(yaml, "[.note]").unwrap(),
+            "a\\tb\\nc\nd"
+        );
+    }
+
     #[test]
     fn yq_runs_on_every_document_of_a_stream() {
         let yaml = "---\n# Source: a.yaml\nkind: ServiceAccount\nmetadata:\n  name: sa\n---\nkind: Deployment\nmetadata:\n  name: app\n";

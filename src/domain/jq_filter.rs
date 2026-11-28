@@ -16,6 +16,7 @@ use jaq_core::native::Fun;
 use jaq_core::{Compiler, Ctx, Error, Exn, Native, ValX, ValXs, Vars, data};
 use jaq_json::Val;
 
+use crate::domain::tsv;
 use crate::error::{BridgeError, Result};
 
 /// The data a filter runs on here.
@@ -125,10 +126,11 @@ pub(crate) enum Format {
     Json,
     /// One tab-separated row per output (`output_format=tsv`).
     ///
-    /// An array or an object is one row of its elements or values, in the
-    /// order jaq returns them (insertion order for an object); a string
-    /// loses its JSON quotes (`"web01"` is `web01`), null is empty, a
-    /// boolean, a number or a nested value is compact JSON. A token-efficient
+    /// An array or an object is one row of its elements or values (an
+    /// object in key order); a string loses its JSON quotes (`"web01"` is
+    /// `web01`), null is empty, a boolean, a number or a nested value is
+    /// compact JSON. Each cell is escaped as jq's `@tsv` does
+    /// (`crate::domain::tsv`), so an output is one line. A token-efficient
     /// alternative for tabular data: `[{"a":"1","b":"2"}]` (15 chars) gives
     /// `1\t2` (3 chars).
     Tsv,
@@ -261,7 +263,8 @@ pub(crate) fn filter_each(
     Ok(outputs.join("\n"))
 }
 
-/// Convert a single jaq `Val` to one TSV line.
+/// Convert a single jaq `Val` to one TSV line, each cell escaped by
+/// `tsv::row`.
 ///
 /// Arrays/objects → values joined by `\t`. Scalars → unquoted string.
 /// Implementation note: jaq's `Val` does not implement `serde::Serialize`,
@@ -271,25 +274,18 @@ fn val_to_tsv_line(val: &Val) -> String {
     match serde_json::from_str::<serde_json::Value>(&json_str) {
         Ok(json) => json_to_tsv_line(&json),
         // Fallback: jaq's string representation if it's not valid JSON
-        // (shouldn't happen since jaq Val::Display always emits JSON)
-        Err(_) => json_str,
+        // (shouldn't happen since jaq Val::Display always emits JSON),
+        // as one cell.
+        Err(_) => tsv::row([json_str]),
     }
 }
 
 /// Convert a `serde_json::Value` to one TSV line.
 fn json_to_tsv_line(val: &serde_json::Value) -> String {
     match val {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .map(json_scalar_to_string)
-            .collect::<Vec<_>>()
-            .join("\t"),
-        serde_json::Value::Object(obj) => obj
-            .values()
-            .map(json_scalar_to_string)
-            .collect::<Vec<_>>()
-            .join("\t"),
-        _ => json_scalar_to_string(val),
+        serde_json::Value::Array(arr) => tsv::row(arr.iter().map(json_scalar_to_string)),
+        serde_json::Value::Object(obj) => tsv::row(obj.values().map(json_scalar_to_string)),
+        _ => tsv::row([json_scalar_to_string(val)]),
     }
 }
 
@@ -833,6 +829,74 @@ mod tests {
         // Sanity: TSV contains the data
         assert!(tsv_result.contains("web01"));
         assert!(tsv_result.contains("12"));
+    }
+
+    /// A value holding a tab, a line feed, a carriage return or a backslash
+    /// stays in its cell: each output is one line with one tab fewer than it
+    /// has cells, whatever its values hold.
+    #[test]
+    fn a_value_cannot_add_a_column_or_a_row() {
+        assert_eq!(
+            apply_jq_filter_tsv(r#"[["a\tb","c\nd","e\rf","g\\h"]]"#, ".[]").unwrap(),
+            "a\\tb\tc\\nd\te\\rf\tg\\\\h"
+        );
+        assert_eq!(
+            apply_jq_filter_tsv(r#"["x\ny\tz"]"#, ".[]").unwrap(),
+            "x\\ny\\tz"
+        );
+        let rows = apply_jq_filter_tsv(r#"["a\nb","c\td","e\\f"]"#, ".[] | [., .]").unwrap();
+        assert_eq!(rows.lines().count(), 3, "{rows}");
+        assert!(
+            rows.lines().all(|row| row.matches('\t').count() == 1),
+            "{rows}"
+        );
+    }
+
+    /// The values of an object, and the JSON text of a nested value, are
+    /// escaped the same way: one rule reads every cell back.
+    #[test]
+    fn an_object_and_a_nested_value_are_escaped_too() {
+        assert_eq!(
+            apply_jq_filter_tsv(r#"{"a":"1\t2","b":"3\n4"}"#, ".").unwrap(),
+            "1\\t2\t3\\n4"
+        );
+        assert_eq!(
+            apply_jq_filter_tsv(r#"[[["a\tb"]]]"#, ".[]").unwrap(),
+            r#"["a\\tb"]"#
+        );
+    }
+
+    /// A tab the filter writes itself is a value like any other: written
+    /// `\t`, it leaves the row one cell. jaq has no `@tsv`.
+    #[test]
+    fn a_tab_the_filter_writes_is_escaped() {
+        assert_eq!(
+            apply_jq_filter_tsv("[[1,2]]", r#".[] | map(tostring) | join("\t")"#).unwrap(),
+            "1\\t2"
+        );
+        assert!(apply_jq_filter("[[1]]", ".[] | @tsv").is_err());
+    }
+
+    /// The line of an error is JSON text, as jaq writes it: a value that
+    /// holds a tab or a line break leaves it one line with no tab.
+    #[test]
+    fn an_error_line_holds_no_tab_and_no_line_break() {
+        let out = apply_jq_filter_tsv(r#"["a\tb\nc"]"#, ".[] | error").unwrap();
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\t'), "{out}");
+    }
+
+    /// The output budget counts the bytes as written, escapes included: the
+    /// cell `a<tab>b` is written in 4 bytes, so a budget of 4 holds it and a
+    /// budget of 3, the size of the raw cell, does not.
+    #[test]
+    fn the_budget_counts_the_escapes() {
+        let input = r#"["a\tb"]"#;
+        assert_eq!(
+            filter_json(input, ".[]", Format::Tsv, &mut OutputBudget::new(4)).unwrap(),
+            "a\\tb"
+        );
+        assert!(filter_json(input, ".[]", Format::Tsv, &mut OutputBudget::new(3)).is_err());
     }
 
     #[test]

@@ -157,4 +157,5 @@ filter runs BEFORE truncation, so you don't lose data to the cap.
 5. Run `describe-tool` first on unknown tools — the schema tells you which
    reduction params apply and is ~200 tokens
 6. Prefer `output_format=tsv` for list-style JSON — 60-80% fewer tokens than
-   pretty JSON
+   pretty JSON. A tab, line feed, carriage return or backslash inside a value
+   comes back as `\t`, `\n`, `\r` or `\\`, as jq's `@tsv` writes it
