@@ -834,9 +834,13 @@ mod tests {
     }
 
     /// A job whose share is the whole budget waits for every other child.
+    /// The small child holds its share two seconds past the time bound of
+    /// the whole job, whatever the time it takes to start: with as long a
+    /// sleep as that bound, a loaded machine could give the share back just
+    /// before the bound, and the whole job would then run past it.
     #[tokio::test]
     async fn a_job_at_the_ceiling_runs_alone() {
-        let runner = Arc::new(shell(r#"sleep 1; printf '{"Output":"small"}'"#));
+        let runner = Arc::new(shell(r#"sleep 3; printf '{"Output":"small"}'"#));
         let small = {
             let runner = Arc::clone(&runner);
             tokio::spawn(async move { runner.run(&REQUEST, &limits(10, 1024)).await })
