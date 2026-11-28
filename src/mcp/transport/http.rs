@@ -12,7 +12,9 @@
 //! is refused outright over HTTP while
 //! `security.require_elicitation_on_destructive` is on. This is what the
 //! transport did before the SDK served it; the SDK could carry more, and
-//! what to allow from the network is a decision of its own.
+//! what to allow from the network is a decision of its own. With the
+//! setting off, nothing asks and nothing refuses: `serve` does not start
+//! that way unless OAuth is enabled (`refuse_unconfirmed_destructive`).
 //!
 //! THERE IS NO SESSION. 2026-07-28 made MCP stateless: every request carries
 //! its protocol version, client identity and client capabilities in `_meta`,
@@ -528,7 +530,9 @@ fn build_router_inner(
 ///
 /// This binds to the configured address and serves MCP over HTTP.
 /// Refuses to start when binding to a non-loopback address without OAuth
-/// enabled, unless `allow_unsafe_bind` is explicitly set.
+/// enabled, unless `allow_unsafe_bind` is explicitly set, and with
+/// `security.require_elicitation_on_destructive` off and OAuth disabled,
+/// whatever the bind (`refuse_unconfirmed_destructive`).
 ///
 /// When OAuth is enabled, builds a single [`OAuthValidator`] from the
 /// supplied config and installs it as an Axum extension so the middleware
@@ -555,9 +559,10 @@ fn build_router_inner(
 ///
 /// # Errors
 ///
-/// Propagates a refused bind (see `refuse_unsafe_bind`), an OAuth
-/// validator that cannot be built, an I/O error from the TCP bind, and any
-/// error axum reports while serving. The audit writer is drained on every
+/// Propagates a refused bind (see `refuse_unsafe_bind`), a confirmation
+/// policy refused without OAuth (see `refuse_unconfirmed_destructive`), an
+/// OAuth validator that cannot be built, an I/O error from the TCP bind, and
+/// any error axum reports while serving. The audit writer is drained on every
 /// one of those paths that got far enough to spawn it.
 pub async fn serve(
     server: Arc<McpServer>,
@@ -586,9 +591,10 @@ async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    // Before the writer is spawned, so a refused bind leaves nothing to
+    // Before the writer is spawned, so a refused start leaves nothing to
     // drain — `audit_task` is dropped here and the channel closes with it.
     refuse_unsafe_bind(&config)?;
+    refuse_unconfirmed_destructive(&config, server.destructive_confirmation_required().await)?;
 
     let audit_writer = audit_task.map(|task| tokio::spawn(task.run()));
     // A clone kept on purpose: `server` is moved into the router below, and
@@ -705,6 +711,34 @@ fn refuse_unsafe_bind(config: &HttpTransportConfig) -> crate::error::Result<()> 
         )));
     }
     Ok(())
+}
+
+/// Refuse to serve while a destructive tool would run unconfirmed for a
+/// caller nobody authenticated: `security.require_elicitation_on_destructive`
+/// off (`confirmation_required` false) and OAuth disabled.
+///
+/// With the setting on, a destructive tool is refused over HTTP, which
+/// cannot ask; with it off, the tool runs, so only an authenticated caller
+/// may reach it. `allow_unsafe_bind` does not lift the refusal: a proxy that
+/// authenticates in front of the bridge is no caller the bridge can see.
+/// Checked once, at start: `serve` watches no config file, so the setting it
+/// read is the one it serves with.
+fn refuse_unconfirmed_destructive(
+    config: &HttpTransportConfig,
+    confirmation_required: bool,
+) -> crate::error::Result<()> {
+    if confirmation_required || config.oauth.enabled {
+        return Ok(());
+    }
+    Err(crate::error::BridgeError::ConfigInvalid {
+        field: "security.require_elicitation_on_destructive".to_string(),
+        reason: "false is refused while the bridge serves HTTP without OAuth: every caller \
+                 that reaches the bind address would run destructive tools such as ssh_exec \
+                 with no confirmation. Enable OAuth (http.oauth.enabled: true), or set \
+                 security.require_elicitation_on_destructive: true (destructive tools are \
+                 then refused over HTTP)."
+            .to_string(),
+    })
 }
 
 /// The MCP endpoint, served by the SDK.
@@ -4390,6 +4424,101 @@ mod tests {
             ..Default::default()
         };
         assert!(refuse_unsafe_bind(&cfg).is_ok());
+    }
+
+    /// With the setting off and OAuth disabled, a start is refused whatever
+    /// the bind, the override included, and the refusal names the setting
+    /// and the two ways out.
+    #[test]
+    fn a_policy_that_confirms_nothing_is_refused_without_oauth() {
+        for (bind, allow_unsafe_bind) in [
+            ("127.0.0.1:3000", false),
+            ("[::1]:3000", false),
+            ("0.0.0.0:3000", true),
+        ] {
+            let cfg = HttpTransportConfig {
+                bind: bind.to_string(),
+                allow_unsafe_bind,
+                ..Default::default()
+            };
+            let refused = refuse_unconfirmed_destructive(&cfg, false)
+                .expect_err(bind)
+                .to_string();
+            for named in [
+                "security.require_elicitation_on_destructive",
+                "http.oauth.enabled: true",
+                "require_elicitation_on_destructive: true",
+            ] {
+                assert!(refused.contains(named), "{named}: {refused}");
+            }
+        }
+    }
+
+    /// A policy that asks is served, with OAuth or without, and so is a
+    /// policy that asks nothing once OAuth is enabled.
+    #[test]
+    fn a_policy_that_confirms_or_an_authenticated_caller_is_served() {
+        let mut cfg = HttpTransportConfig::default();
+        assert!(refuse_unconfirmed_destructive(&cfg, true).is_ok());
+        cfg.oauth.enabled = true;
+        assert!(refuse_unconfirmed_destructive(&cfg, false).is_ok());
+        assert!(refuse_unconfirmed_destructive(&cfg, true).is_ok());
+    }
+
+    /// `serve` reads the setting from the server and refuses before it
+    /// binds, on a loopback address too.
+    #[tokio::test]
+    async fn serve_refuses_a_policy_that_confirms_nothing_without_oauth() {
+        let cfg = HttpTransportConfig {
+            bind: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
+        let mut cfg_main = crate::config::Config::default();
+        // Config::default() audits to the REAL path
+        // (~/.local/share/bridge-mcp/audit.log).
+        cfg_main.audit.enabled = false;
+        cfg_main.security.require_elicitation_on_destructive = false;
+        let (server, _audit_task) = crate::mcp::McpServer::new(cfg_main);
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve(std::sync::Arc::new(server), cfg, None),
+        )
+        .await
+        .expect("a refused start is not served");
+        let refused = r.expect_err("a policy that confirms nothing").to_string();
+        assert!(
+            refused.contains("security.require_elicitation_on_destructive"),
+            "{refused}"
+        );
+    }
+
+    /// With OAuth enabled, `serve` goes past the refusal with the setting
+    /// off: it fails next, on the validator, which has no key here.
+    #[tokio::test]
+    async fn serve_lets_a_policy_that_confirms_nothing_through_with_oauth() {
+        use super::super::oauth::test_tokens;
+
+        let cfg = HttpTransportConfig {
+            bind: "127.0.0.1:0".to_string(),
+            oauth: test_tokens::config(),
+            ..Default::default()
+        };
+        let mut cfg_main = crate::config::Config::default();
+        cfg_main.audit.enabled = false;
+        cfg_main.security.require_elicitation_on_destructive = false;
+        let (server, _audit_task) = crate::mcp::McpServer::new(cfg_main);
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve(std::sync::Arc::new(server), cfg, None),
+        )
+        .await
+        .expect("a validator with no key is not served");
+        let refused = r.expect_err("a validator with no key").to_string();
+        assert!(refused.contains("static_keys"), "{refused}");
+        assert!(
+            !refused.contains("require_elicitation_on_destructive"),
+            "{refused}"
+        );
     }
 
     #[test]

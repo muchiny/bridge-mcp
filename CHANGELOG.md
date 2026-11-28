@@ -94,6 +94,16 @@ refused over HTTP. What a client sees change is listed under Changed.
 
 ### Changed
 
+- **Breaking: `serve-http` refuses to start with
+  `security.require_elicitation_on_destructive: false` unless
+  `http.oauth.enabled` is true.** Over HTTP a destructive tool cannot be
+  confirmed, so with the setting on it is refused, and with it off it ran
+  for any caller that reached the bind address. The refusal holds on a
+  loopback bind and with `allow_unsafe_bind` or `--insecure-bind`: a proxy
+  that authenticates in front of the bridge is no caller the bridge can
+  see. Migration: enable OAuth in the bridge, or set the setting to true
+  (destructive tools are then refused over HTTP). stdio, the daemon and
+  the CLI are unchanged.
 - **Breaking: a TSV cell escapes a tab, a line feed, a carriage return and a
   backslash.** They are written `\t`, `\n`, `\r` and `\\`, the four escapes of
   jq's `@tsv`; every other character is kept, as jq keeps it. This applies
@@ -727,6 +737,13 @@ refused over HTTP. What a client sees change is listed under Changed.
   writer (`domain::tsv`): an output of N values is N lines with one tab
   fewer than it has cells (see Changed; TM-416 of the threat model).
   `output_format=tsv` since 1.10.0, the tables since they exist.
+- **`serve-http` ran destructive tools for any caller with the confirmation
+  policy off.** With `security.require_elicitation_on_destructive: false`
+  and OAuth disabled, `ssh_exec` and every other destructive tool ran with
+  no confirmation for whoever reached the bind address, a local process on
+  a loopback bind included. `serve-http` now refuses to start in that case
+  (see Changed; TM-214 of the threat model). With OAuth on and the setting
+  off, any holder of a valid token still runs them unconfirmed (TM-203).
 
 ## [8.0.0] - 2026-11-07
 

@@ -869,8 +869,11 @@ impl McpServer {
     /// nothing, and no answer of its own is read.
     ///
     /// This is what makes the HTTP transport refuse destructive tools
-    /// outright: its requests are dispatched with no session. It fails
-    /// closed twice over.
+    /// outright: its requests are dispatched with no session. With
+    /// `security.require_elicitation_on_destructive` off it lets them
+    /// through, which is why `http::serve` does not start that way
+    /// without OAuth (`refuse_unconfirmed_destructive`). It fails closed
+    /// twice over.
     ///
     /// - A state is issued to the caller of a session and to nobody else, so
     ///   one presented here was issued to somebody else, if it was issued at
@@ -895,14 +898,21 @@ impl McpServer {
         ConfirmGate::Proceed { roots: Vec::new() }
     }
 
+    /// Whether the policy asks a caller to confirm a destructive tool
+    /// (`security.require_elicitation_on_destructive`): the gate reads it
+    /// here, and so does `http::serve` before it starts.
+    pub(crate) async fn destructive_confirmation_required(&self) -> bool {
+        self.config
+            .read()
+            .await
+            .security
+            .require_elicitation_on_destructive
+    }
+
     /// Whether `tool_name` runs only once its caller has confirmed it: it is
     /// destructive, and the policy asks for the confirmation.
     async fn requires_confirmation(&self, tool_name: &str) -> bool {
-        let require = {
-            let cfg = self.config.read().await;
-            cfg.security.require_elicitation_on_destructive
-        };
-        require
+        self.destructive_confirmation_required().await
             && super::registry::tool_annotations(tool_name)
                 .destructive_hint
                 .unwrap_or(false)
@@ -3964,6 +3974,18 @@ rbac:
             "got: {}",
             error.message
         );
+    }
+
+    /// The policy the gate reads, and `http::serve` before it starts, is the
+    /// one in the config.
+    #[tokio::test]
+    async fn destructive_confirmation_required_follows_the_config() {
+        for required in [true, false] {
+            let mut config = test_config();
+            config.security.require_elicitation_on_destructive = required;
+            let (server, _audit_task) = McpServer::new(config);
+            assert_eq!(server.destructive_confirmation_required().await, required);
+        }
     }
 
     #[tokio::test]

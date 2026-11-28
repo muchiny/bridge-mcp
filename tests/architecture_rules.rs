@@ -557,6 +557,34 @@ fn a_filter_runs_in_the_filter_process_alone() {
     );
 }
 
+// ─── The config of a running server ────────────────────────────────
+
+/// The config file is watched by `McpServer::serve` alone (stdio and the
+/// daemon), never by the HTTP transport: `http::serve` checks the
+/// confirmation policy once, at start (`refuse_unconfirmed_destructive`),
+/// and a reload could otherwise turn it off under a server that
+/// authenticates nobody. A file that starts a watcher joins this list in
+/// the change that runs that check again on reload.
+#[test]
+fn the_config_is_watched_by_mcp_server_serve_alone() {
+    let mut named = files_naming(&["ConfigWatcher", "spawn_config_watcher"]);
+    for file in [
+        "src/config/mod.rs",
+        "src/config/watcher.rs",
+        "src/mcp/server.rs",
+    ] {
+        assert!(
+            named.remove(file).is_some(),
+            "the scan found nothing in {file}"
+        );
+    }
+    assert!(
+        named.is_empty(),
+        "a config watcher is named outside McpServer::serve:\n{}",
+        format_violations(&named)
+    );
+}
+
 /// The jq engine is named by one file, the one that confines it.
 #[test]
 fn jaq_is_named_by_the_jq_filter_alone() {

@@ -299,7 +299,10 @@ among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
 - **On the CLI**, `bridge-mcp tool` prompts `Proceed? [y/N]` on a terminal.
   Without a terminal (scripts, CI) it refuses with exit code 4 unless you pass
   `--yes`. Every decision is written to the audit log.
-- **Over HTTP** (`serve-http`), destructive tools are refused outright.
+- **Over HTTP** (`serve-http`), destructive tools are refused outright, and
+  `serve-http` refuses to start with `require_elicitation_on_destructive:
+  false` unless `http.oauth.enabled` is true. With OAuth and the setting off,
+  destructive tools run unconfirmed for any holder of a valid token.
 
 `ssh_exec_multi`, `ssh_session_exec` and `ssh_pty_exec` also run commands you
 write but are not annotated destructive, so they are never asked about — the
@@ -311,7 +314,8 @@ asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
 `ssh_service_disable` are refused unless you replace the blacklist.
 
 Setting `require_elicitation_on_destructive: false` turns confirmations off for
-MCP **and** the CLI. Don't, unless every caller is trusted.
+MCP **and** the CLI. Don't, unless every caller is trusted. `serve-http` does
+not start that way without OAuth.
 
 ### Output size
 
@@ -843,7 +847,7 @@ bridge-mcp describe-tool ssh_docker_ps                        # schema, output k
 | Subcommand | What it does |
 |---|---|
 | `serve` | MCP server over stdio. Also what `bridge-mcp` with no subcommand runs |
-| `serve-http` | MCP server over Streamable HTTP (`POST /mcp`). `-b/--bind`, `--insecure-bind` |
+| `serve-http` | MCP server over Streamable HTTP (`POST /mcp`). `-b/--bind`, `--insecure-bind`. Refuses to start with `require_elicitation_on_destructive: false` unless OAuth is enabled |
 | `tool` (alias `t`) | Runs one enabled tool: `<name> [key=value …]` or `--json-args '<json>'` |
 | `describe-tool` (alias `dt`) | One tool's schema, output kind, reduction strategy and annotations |
 | `list-tools` | Enabled tools: `--groups-only`, `-g/--group <g>`, `-s/--search <kw>` |

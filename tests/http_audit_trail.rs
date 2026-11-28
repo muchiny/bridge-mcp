@@ -72,7 +72,9 @@ fn denying_config(path: std::path::PathBuf) -> Config {
             // `ssh_exec` is annotated `destructive`, and over HTTP a
             // destructive tool cannot be confirmed (`BridgeHandler::answer_only`):
             // it is refused outright while this flag is on. Switching the flag
-            // off here keeps these tests about the audit trail alone.
+            // off here keeps these tests about the audit trail alone. `serve`
+            // refuses this config without OAuth (`refuse_unconfirmed_destructive`);
+            // these tests build the router and never call it.
             require_elicitation_on_destructive: false,
             ..SecurityConfig::default()
         },
