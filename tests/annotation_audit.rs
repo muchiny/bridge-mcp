@@ -202,6 +202,13 @@ const BEHAVIORAL_DESTRUCTIVE: &[&str] = &[
     "ssh_crictl_exec",
     "ssh_k8s_exec",
     "ssh_cron_add",
+    // A statement the caller writes, run by the database or the store: any SQL
+    // (DROP, DELETE, and with a superuser role `COPY ... TO PROGRAM`, which runs a
+    // program on the server) or any Redis command (`CONFIG SET`, `FLUSHALL`).
+    "ssh_db_query",
+    "ssh_postgresql_query",
+    "ssh_mysql_query",
+    "ssh_redis_cli",
 ];
 
 #[test]
@@ -323,17 +330,29 @@ fn a_tool_that_runs_a_command_it_is_given_is_destructive() {
 
 /// The names an input schema gives a command the tool runs: a command line
 /// (`command`, `commands`, `script`), the command run after each step
-/// (`health_check`), or its words (`argv`).
-const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] =
-    &["command", "commands", "script", "health_check", "argv"];
+/// (`health_check`), its words (`argv`), or a statement a database runs
+/// (`query`).
+const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] = &[
+    "command",
+    "commands",
+    "script",
+    "health_check",
+    "argv",
+    "query",
+];
 
-/// Tools whose schema gives one of those names to something that is not a
-/// command line of the host, and why they keep their annotation.
-const NOT_A_COMMAND_LINE: &[(&str, &str)] = &[(
-    "ssh_redis_cli",
-    "a Redis command sent to redis-cli, not a shell command; whether a store \
-     command asks first is decided with the SQL tools (TM-101)",
-)];
+/// Tools whose schema gives one of those names to something nothing runs,
+/// and why they keep their annotation.
+const NOT_A_COMMAND_LINE: &[(&str, &str)] = &[
+    (
+        "ssh_pkg_search",
+        "`query` is a package name the package manager searches for",
+    ),
+    (
+        "ssh_win_update_search",
+        "`query` is a keyword searched for in the titles of updates",
+    ),
+];
 
 /// A tool whose input schema takes a command, under one of the names of
 /// [`PROPERTIES_THAT_CARRY_A_COMMAND`], is annotated `destructive`, whether or

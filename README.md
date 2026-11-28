@@ -287,7 +287,7 @@ a tool whose group is off returns "registered but its group … is not enabled".
 
 ### Destructive tools and confirmation
 
-61 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
+65 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
 among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
 `ssh_k8s_delete`, `ssh_helm_rollback`, `ssh_win_service_stop`, … With
 `security.require_elicitation_on_destructive: true` (the default):
@@ -309,13 +309,14 @@ Every tool that runs a command you write is annotated destructive, as
 `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, the container and pod
 `exec` tools (`ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`,
 `ssh_k8s_exec`), `ssh_cron_add`, `ssh_ansible_adhoc` and
-`ssh_awx_adhoc_launch`. A test fails when a tool that hands a command it was
-given to the whitelist, or whose schema takes a `command`, is not. Text of
-another kind that the far end runs is not covered: `ssh_db_query`,
-`ssh_postgresql_query` and `ssh_mysql_query` run the SQL statement you write
-with no prompt, and with a superuser role a statement runs a program on the
-database server (PostgreSQL `COPY ... TO PROGRAM`); the same goes for a Redis
-command, a Kubernetes manifest and a registry value.
+`ssh_awx_adhoc_launch`. So is every tool that sends a statement you write:
+`ssh_db_query`, `ssh_postgresql_query` and `ssh_mysql_query` (an SQL
+statement, which with a superuser role runs a program on the database server,
+PostgreSQL `COPY ... TO PROGRAM`) and `ssh_redis_cli` (a Redis command). A
+`SELECT` asks too. A test fails when a tool that hands a command it was given
+to the whitelist, or whose schema takes a `command` or a `query`, is not.
+Text of another kind that the far end runs is not covered: a Kubernetes
+manifest and a registry value run with no prompt.
 
 The blacklist is checked **after** the confirmation: a blacklisted command
 asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
@@ -1045,9 +1046,8 @@ Over HTTP a call names no file of the machine that runs the bridge either.
 `ssh_files_write` that gives a `local_path` are answered with a tool error,
 and nothing is run. The three tools that open a port, `ssh_tunnel_create`,
 `ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way,
-and the tools that run a command you write, which could start a listener, are
-destructive and so refused as well. An SQL statement run with a superuser
-role can still start a program on a database server (see above).
+and the tools that run a command or a statement you write, which could start
+a listener, are destructive and so refused as well.
 On stdio, on the daemon socket and in the CLI the caller is the user the
 bridge runs as, and these arguments and tools work as before.
 

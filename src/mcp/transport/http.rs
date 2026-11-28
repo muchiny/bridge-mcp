@@ -1488,9 +1488,10 @@ mod tests {
         );
     }
 
-    /// The tools that run a command the caller writes are refused over HTTP
-    /// as `ssh_exec` is: each is annotated destructive (TM-201), and the gate
-    /// refuses before the tool is looked up, whatever its group.
+    /// The tools that run a command or a statement the caller writes are
+    /// refused over HTTP as `ssh_exec` is: each is annotated destructive
+    /// (TM-201), and the gate refuses before the tool is looked up, whatever
+    /// its group or its arguments.
     #[tokio::test]
     async fn the_tools_that_run_a_given_command_are_refused_over_http() {
         use tower::ServiceExt;
@@ -1507,6 +1508,10 @@ mod tests {
             "ssh_crictl_exec",
             "ssh_k8s_exec",
             "ssh_cron_add",
+            "ssh_db_query",
+            "ssh_postgresql_query",
+            "ssh_mysql_query",
+            "ssh_redis_cli",
         ] {
             let request = serde_json::json!({
                 "jsonrpc": "2.0",

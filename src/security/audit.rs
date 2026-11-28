@@ -4312,9 +4312,10 @@ mod tests {
     /// families need the key glued to its delimiter, and the
     /// JSON rendered by `audited_operation` is `{"db_password":"…"}`, which
     /// puts a `"` between `password` and the `:` and a `db_` between the `"`
-    /// and `password`. `ssh_db_query` and `ssh_db_dump` are not destructive,
-    /// so the CLI gate never rendered them: this sink was their first path to
-    /// `audit.log`.
+    /// and `password`. `ssh_db_dump` is not destructive, and `ssh_db_query` was
+    /// not when this was written, so the CLI gate had never rendered them: this
+    /// sink was their first path to `audit.log`. The gate renders
+    /// `ssh_db_query` now, through the same redaction.
     ///
     /// Three properties, because dropping any one of them brings the leak
     /// back by another door: the value is gone, the marker says so, and the

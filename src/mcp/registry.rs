@@ -2964,6 +2964,8 @@ mod tests {
             // They run a command the caller writes, as ssh_exec does (TM-201).
             "ssh_exec_multi",
             "ssh_docker_exec",
+            // It runs the SQL statement the caller writes.
+            "ssh_db_query",
         ];
         for name in &destructive {
             let ann = tool_annotations(name);
@@ -3005,7 +3007,6 @@ mod tests {
             "ssh_helm_install",
             "ssh_terraform_apply",
             "ssh_upload",
-            "ssh_db_query",
             // Cleanup ops: release a resource, non-idempotent, NOT destructive
             // to the host (re-annotated from destructive 2026-07-03).
             "ssh_session_close",

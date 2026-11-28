@@ -44,7 +44,7 @@ pub struct SshDbQueryArgs {
 
 impl_common_args!(SshDbQueryArgs);
 
-#[mcp_standard_tool(name = "ssh_db_query", group = "database", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_db_query", group = "database", annotation = "destructive")]
 pub struct DbQueryTool;
 
 impl StandardTool for DbQueryTool {

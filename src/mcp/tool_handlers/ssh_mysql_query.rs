@@ -29,7 +29,7 @@ pub struct SshMysqlQueryArgs {
 
 impl_common_args!(SshMysqlQueryArgs);
 
-#[mcp_standard_tool(name = "ssh_mysql_query", group = "mysql", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_mysql_query", group = "mysql", annotation = "destructive")]
 pub struct MysqlQueryTool;
 
 impl StandardTool for MysqlQueryTool {
