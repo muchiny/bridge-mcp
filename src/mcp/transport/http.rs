@@ -1512,6 +1512,7 @@ mod tests {
             "ssh_postgresql_query",
             "ssh_mysql_query",
             "ssh_redis_cli",
+            "ssh_ldap_add",
         ] {
             let request = serde_json::json!({
                 "jsonrpc": "2.0",

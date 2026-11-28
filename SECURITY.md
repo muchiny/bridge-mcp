@@ -69,9 +69,9 @@ The whitelist applies to the tools that take a command to run: `ssh_exec`,
 `exec` tools, and the Ansible modules described below. Each of them is
 annotated destructive: it asks for confirmation before it runs, and is
 refused over HTTP. So are the tools that send a statement the caller writes
-to a database or a store (`ssh_db_query`, `ssh_postgresql_query`,
-`ssh_mysql_query`, `ssh_redis_cli`), which the whitelist does not see: they
-are typed tools as described next. The other typed tools
+to a database, a store or a directory (`ssh_db_query`, `ssh_postgresql_query`,
+`ssh_mysql_query`, `ssh_redis_cli`, `ssh_ldap_add`, `ssh_ldap_modify`), which
+the whitelist does not see: they are typed tools as described next. The other typed tools
 build their own command from validated, quoted arguments; in every mode they
 check the blacklist only. `ssh_net_equip_config` is the one tool that sends
 raw request text and is not whitelisted: its `commands` are a device CLI

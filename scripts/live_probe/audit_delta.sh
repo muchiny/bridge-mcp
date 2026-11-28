@@ -128,7 +128,10 @@ if sid:
     elif gated:
         print("C506-mcp-form À CONFIRMER : ssh_session_exec demande confirmation ; relancer avec --confirm")
     else:
-        print(f"C506-mcp-form GATE ABSENT : {json.dumps(gate)[:200]}")
+        # No gate (the confirmation policy is off): the call ran as sent.
+        time.sleep(1)
+        after = sum(1 for _ in open(audit_path))
+        print(f"C506-mcp-form GATE ABSENT delta={after-before} : {json.dumps(gate)[:200]}")
     call(4, "tools/call", {"name": "ssh_session_close", "arguments": {"session_id": sid}})
 else:
     print(f"C506-mcp-form BLOCKED: session_create -> {json.dumps(r1)[:200]}")

@@ -18,7 +18,7 @@ correction is a breaking change on the wire.
 The three transports are now served by the official Rust SDK (`rmcp`), in
 place of the JSON-RPC layer this project wrote: reading and framing of
 messages, the per-request `_meta` envelope, the revision check, the dispatch
-of each method, cancellation. The tools are as in 8.0.0. Fifteen of them,
+of each method, cancellation. The tools are as in 8.0.0. Sixteen of them,
 which run a command or a statement the caller writes, are now annotated
 destructive: they ask for confirmation over stdio, the daemon socket and the
 CLI, and are refused over HTTP. Apart from that confirmation, what a request may do over
@@ -105,8 +105,10 @@ What a client sees change is listed under Changed.
   `ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and
   `ssh_cron_add` run a command written by the caller, as `ssh_exec` does;
   `ssh_db_query`, `ssh_postgresql_query` and `ssh_mysql_query` run the SQL
-  statement the caller writes, and `ssh_redis_cli` the Redis command. All
-  fifteen were annotated as an ordinary write. With
+  statement the caller writes, `ssh_redis_cli` the Redis command, and
+  `ssh_ldap_add` the LDIF, whose `changetype:` line deletes or modifies
+  entries as it does for `ssh_ldap_modify`. All sixteen were annotated as an
+  ordinary write. With
   `security.require_elicitation_on_destructive: true` (the default) they now
   ask for confirmation before they run, a `SELECT` included: over MCP the
   client must declare the `elicitation` capability, on the CLI a terminal
@@ -114,8 +116,8 @@ What a client sees change is listed under Changed.
   `--yes`, and over HTTP (`serve-http`) they are refused outright. A command
   the blacklist refuses asks first and is refused after, as with `ssh_exec`.
   `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are in
-  groups on by default; the groups `database`, `postgresql`, `mysql` and
-  `redis` are off by default. Migration: confirm the call, pass `--yes` in
+  groups on by default; the groups `database`, `postgresql`, `mysql`,
+  `redis` and `ldap` are off by default. Migration: confirm the call, pass `--yes` in
   scripts (one that only reads with `SELECT` too),
   or call them from a stdio MCP client that declares `elicitation`. Through a
   running daemon (`bridge-mcp daemon start`) the CLI cannot confirm, so these
@@ -123,10 +125,10 @@ What a client sees change is listed under Changed.
   script that ran them through the daemon stops it for those calls, and
   `ssh_session_exec`, whose session lives in the daemon when called from the
   CLI, needs a stdio MCP client that declares `elicitation`. The count of
-  tools annotated destructive is now 65 (50 in 8.0.0), and `README.md` states
+  tools annotated destructive is now 66 (50 in 8.0.0), and `README.md` states
   it. A test fails when a tool that submits a command it was given to the
   command policy, or whose schema takes a `command`, `commands`, `script`,
-  `health_check`, `argv` or `query`, is not annotated destructive
+  `health_check`, `argv`, `query` or `ldif`, is not annotated destructive
   (`ssh_pkg_search` and `ssh_win_update_search`, whose `query` is a search
   term, excepted). See Security.
 - **Breaking: `serve-http` refuses to start with
@@ -808,15 +810,16 @@ What a client sees change is listed under Changed.
   no confirmation.** `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
   `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_docker_exec`,
   `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and `ssh_cron_add`,
-  which run a command, and `ssh_db_query`, `ssh_postgresql_query`,
+  which run a command, `ssh_db_query`, `ssh_postgresql_query`,
   `ssh_mysql_query` and `ssh_redis_cli`, which run an SQL statement or a
-  Redis command, were annotated as an ordinary write, so the confirmation
+  Redis command, and `ssh_ldap_add`, whose LDIF may delete or modify entries,
+  were annotated as an ordinary write, so the confirmation
   `ssh_exec` asks for never fired for them: a client steered by text a host
   returned ran through them any command or statement the policy admits, and
   over HTTP so did any caller that reached the bind address, with OAuth off.
   With a superuser role an SQL statement runs a program on the database
-  server (PostgreSQL `COPY ... TO PROGRAM`), and a Redis command rewrites the
-  server's configuration (`CONFIG SET`) or empties it (`FLUSHALL`).
+  server (PostgreSQL `COPY ... TO PROGRAM`), and a Redis command deletes or
+  overwrites keys (`DEL`, `RENAME`, `SET`, `RESTORE`).
   `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are on
   by default. They are now annotated destructive (see Changed; TM-101 and
   TM-201 of the threat model). In 8.0.0 and earlier.

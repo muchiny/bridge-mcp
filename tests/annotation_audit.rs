@@ -170,6 +170,7 @@ const BEHAVIORAL_DESTRUCTIVE: &[&str] = &[
     "ssh_podman_compose",   // `down -v` / `rm -v` delete volumes, `kill`, `down --rmi all`
     "ssh_esxi_snapshot",    // `remove_all` permanently deletes snapshots
     "ssh_ldap_modify",      // LDIF `changetype: delete` removes entries
+    "ssh_ldap_add",         // ldapadd carries out a `changetype: delete` record too
     "ssh_vault_write",      // overwrites a secret (KV v1 has no versioning)
     "ssh_pkg_update",       // full system upgrade can remove/replace packages
     "ssh_k8s_drain", // kubectl drain evicts all pods from a node — irreversible workload disruption
@@ -204,7 +205,8 @@ const BEHAVIORAL_DESTRUCTIVE: &[&str] = &[
     "ssh_cron_add",
     // A statement the caller writes, run by the database or the store: any SQL
     // (DROP, DELETE, and with a superuser role `COPY ... TO PROGRAM`, which runs a
-    // program on the server) or any Redis command (`CONFIG SET`, `FLUSHALL`).
+    // program on the server) or a Redis command the allowlist admits (`DEL`,
+    // `RENAME`, `SET`, `RESTORE`).
     "ssh_db_query",
     "ssh_postgresql_query",
     "ssh_mysql_query",
@@ -330,8 +332,8 @@ fn a_tool_that_runs_a_command_it_is_given_is_destructive() {
 
 /// The names an input schema gives a command the tool runs: a command line
 /// (`command`, `commands`, `script`), the command run after each step
-/// (`health_check`), its words (`argv`), or a statement a database runs
-/// (`query`).
+/// (`health_check`), its words (`argv`), or a statement a database or a
+/// directory runs (`query`, `ldif`).
 const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] = &[
     "command",
     "commands",
@@ -339,6 +341,7 @@ const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] = &[
     "health_check",
     "argv",
     "query",
+    "ldif",
 ];
 
 /// Tools whose schema gives one of those names to something nothing runs,
