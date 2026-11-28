@@ -68,7 +68,7 @@
 /// `ssh_ansible_recap` and `ssh_ansible_run_background` are annotated
 /// `destructive` (rule 2; the last two run a whole playbook, like
 /// `ssh_ansible_playbook`); `ssh_exec_multi` is long only by accident
-/// (rule 1); `ssh_security_audit`, `ssh_incident_triage`, `ssh_k8s_triage` and
+/// (rule 1) and is annotated `destructive` too (rule 2); `ssh_security_audit`, `ssh_incident_triage`, `ssh_k8s_triage` and
 /// `ssh_port_scan` are all plausible read-only candidates held in reserve —
 /// three entries are easier to defend than eight.
 ///

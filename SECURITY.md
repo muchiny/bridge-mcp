@@ -66,7 +66,9 @@ The whitelist applies to the tools that take a command to run: `ssh_exec`,
 `ssh_exec_multi`, `ssh_session_exec` (a command in a persistent session),
 `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_pty_exec`,
 `ssh_cron_add` (its command is run later by cron), the container and pod
-`exec` tools, and the Ansible modules described below. The other typed tools
+`exec` tools, and the Ansible modules described below. Each of them is
+annotated destructive: it asks for confirmation before it runs, and is
+refused over HTTP. The other typed tools
 build their own command from validated, quoted arguments; in every mode they
 check the blacklist only. `ssh_net_equip_config` is the one tool that sends
 raw request text and is not whitelisted: its `commands` are a device CLI

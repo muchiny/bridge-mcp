@@ -40,7 +40,7 @@ pub struct SshDockerExecArgs {
 
 impl_common_args!(SshDockerExecArgs);
 
-#[mcp_standard_tool(name = "ssh_docker_exec", group = "docker", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_docker_exec", group = "docker", annotation = "destructive")]
 pub struct DockerExecTool;
 
 impl StandardTool for DockerExecTool {

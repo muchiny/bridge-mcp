@@ -2038,8 +2038,8 @@ async fn run_tool_via(
     if matches!(decision, GateDecision::NotGated) {
         // Nothing to record before the daemon branch, so this keeps the shape
         // the CLI had before the gate was audited: no audit wiring until the
-        // in-process path actually needs it. It matters because 431 of the 476
-        // tools are not destructive and can never produce a gate line, while
+        // in-process path actually needs it. It matters because most tools are
+        // not destructive and can never produce a gate line, while
         // building the wiring up front cost them 391 ms on the daemon fast
         // path (measured, debug: 74 ms -> 465 ms) — a path that exists to save
         // a ~95 ms handshake. 85% of that is two `Sanitizer`s at 70 patterns.
@@ -2050,7 +2050,7 @@ async fn run_tool_via(
     // the daemon branch because the decision above has to be recorded and
     // `AuditLogger::log` ends in `let _ = sender.send(event)` — the writer
     // task dies with the process, so every path has to reach `finish_audit`.
-    // Only the 45 destructive tools pay for this.
+    // Only the destructive tools pay for this.
     let (wiring, audit_task) = create_audit_wiring(&config);
     let audit_writer = audit_task.map(|task| tokio::spawn(task.run()));
     let outcome = run_gated_tool(&run, tool_name, args, decision, &wiring).await;

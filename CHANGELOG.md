@@ -19,7 +19,9 @@ The three transports are now served by the official Rust SDK (`rmcp`), in
 place of the JSON-RPC layer this project wrote: reading and framing of
 messages, the per-request `_meta` envelope, the revision check, the dispatch
 of each method, cancellation. The tools and the security policy are as in
-8.0.0, and a destructive tool is still refused over HTTP. What a request may
+8.0.0, except that eleven tools that run a command the caller writes are
+annotated destructive, and a destructive tool is still refused over HTTP.
+What a request may
 do over stdio and the daemon socket is unchanged; over HTTP it no longer
 names a file of the bridge machine or opens a port, and `serve-http` no
 longer starts with the confirmation of destructive tools off and OAuth
@@ -97,6 +99,23 @@ disabled. What a client sees change is listed under Changed.
 
 ### Changed
 
+- **Breaking: the tools that run a command the caller writes are annotated
+  destructive.** `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
+  `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_docker_exec`,
+  `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and `ssh_cron_add` run
+  a command written by the caller, as `ssh_exec` does, and were annotated as
+  an ordinary write. With `security.require_elicitation_on_destructive: true`
+  (the default) they now ask for confirmation before they run: over MCP the
+  client must declare the `elicitation` capability, on the CLI a terminal
+  prompts and a script without a terminal gets exit 4 unless it passes
+  `--yes`, and over HTTP (`serve-http`) they are refused outright. A command
+  the blacklist refuses asks first and is refused after, as with `ssh_exec`.
+  `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are in
+  groups on by default. Migration: confirm the call, pass `--yes` in scripts,
+  or call them from a stdio MCP client that declares `elicitation`. The count
+  of tools annotated destructive is now 61 (50 in 8.0.0), and `README.md`
+  states it. A test fails when a handler that submits a command it was given
+  to the command policy is not annotated destructive. See Security.
 - **Breaking: `serve-http` refuses to start with
   `security.require_elicitation_on_destructive: false` unless
   `http.oauth.enabled` is true.** Over HTTP a destructive tool cannot be
@@ -370,8 +389,9 @@ disabled. What a client sees change is listed under Changed.
   holds no tunnel of another. Stdio, the daemon socket and the CLI are
   unchanged. Migration: open a tunnel or a port-forward from a client on
   stdio or from the CLI. tools/list over HTTP still lists the three tools.
-  A command run by `ssh_exec_multi`, `ssh_session_exec` or `ssh_pty_exec`
-  can still listen on a host (TM-201). See Security.
+  The tools that run a command the caller writes, a command that could
+  listen, are destructive and so refused over HTTP as well (see above). See
+  Security.
 - **Breaking: a `jq_filter` or `yq_filter` reads its input and nothing of the
   process that runs it.** `env` and `halt` (and `halt_error`, which calls it)
   answer an error line saying they are not available in a filter of
@@ -703,9 +723,9 @@ disabled. What a client sees change is listed under Changed.
   `ssh_traefik_introspect` ran a `kubectl port-forward` on the host, the
   bridge machine itself when a host entry names it. A request over HTTP
   is now refused these three tools (see Changed; TM-104 and TM-804 of the
-  threat model); a command of the exec tools that are not annotated
-  destructive can still listen (TM-201). With a session, a tunnel still
-  checks no destination. In 8.0.0 and earlier.
+  threat model), and the tools that run a command the caller writes, which
+  could start a listener, are refused as destructive (TM-201). With a
+  session, a tunnel still checks no destination. In 8.0.0 and earlier.
 - **A `jq_filter` read the environment of the bridge, and could end its
   process.** The filter of a tool's output runs inside the bridge with the
   standard library of jaq: `env` returned the environment of the process,
@@ -771,6 +791,17 @@ disabled. What a client sees change is listed under Changed.
   a loopback bind included. `serve-http` now refuses to start in that case
   (see Changed; TM-214 of the threat model). With OAuth on and the setting
   off, any holder of a valid token still runs them unconfirmed (TM-203).
+- **The tools that run a command the caller writes ran with no
+  confirmation.** `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
+  `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_docker_exec`,
+  `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and `ssh_cron_add`
+  were annotated as an ordinary write, so the confirmation `ssh_exec` asks
+  for never fired for them: a client steered by text a host returned ran
+  through them any command the policy admits, and over HTTP so did any
+  caller that reached the bind address, with OAuth off. `ssh_exec_multi`
+  (group `core`) and `ssh_session_exec` (`sessions`) are on by default. They
+  are now annotated destructive (see Changed; TM-101 and TM-201 of the threat
+  model). In 8.0.0 and earlier.
 
 ## [8.0.0] - 2026-11-07
 

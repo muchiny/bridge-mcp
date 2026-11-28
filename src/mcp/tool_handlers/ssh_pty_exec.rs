@@ -39,7 +39,7 @@ pub struct SshPtyExecArgs {
 
 impl_common_args!(SshPtyExecArgs);
 
-#[mcp_standard_tool(name = "ssh_pty_exec", group = "pty", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_pty_exec", group = "pty", annotation = "destructive")]
 pub struct PtyExecTool;
 
 impl StandardTool for PtyExecTool {

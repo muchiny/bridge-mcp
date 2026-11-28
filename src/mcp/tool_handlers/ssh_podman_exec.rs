@@ -33,7 +33,7 @@ pub struct SshPodmanExecArgs {
 
 impl_common_args!(SshPodmanExecArgs);
 
-#[mcp_standard_tool(name = "ssh_podman_exec", group = "podman", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_podman_exec", group = "podman", annotation = "destructive")]
 pub struct PodmanExecTool;
 
 impl StandardTool for PodmanExecTool {

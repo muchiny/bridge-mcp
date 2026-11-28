@@ -59,7 +59,7 @@ echo "--- C506 : session exec réussi (trou connu : jamais journalisé) ---"
 # l'échec), PUIS dans un seul process MCP long-vécu (seule forme correcte).
 before506cli=$(wc -l < "$A")
 sid_cli=$(RUST_LOG=error "$BIN" tool ssh_session_create --json-args '{"host":"raspberry"}' </dev/null 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
-RUST_LOG=error "$BIN" tool ssh_session_exec --json-args "{\"session_id\":\"$sid_cli\",\"command\":\"echo audit-c506-cli\"}" </dev/null >/tmp/c506cli.out 2>&1
+RUST_LOG=error "$BIN" --yes tool ssh_session_exec --json-args "{\"session_id\":\"$sid_cli\",\"command\":\"echo audit-c506-cli\"}" </dev/null >/tmp/c506cli.out 2>&1
 sleep 1
 after506cli=$(wc -l < "$A")
 echo "C506-cli-form (WRONG, kept for the record) session_id=$sid_cli delta=$((after506cli-before506cli)) out=$(cat /tmp/c506cli.out | tr '\n' ' ' | cut -c1-120)"
@@ -127,7 +127,7 @@ echo "C507 rc=$rc507 delta=$((after507-before507)) out=${out507:0:200}"
 
 echo "--- C508 : ssh_fleet_diff (orchestration) sur une entrée refusée ---"
 before508=$(wc -l < "$A")
-out508=$(RUST_LOG=error "$BIN" tool ssh_fleet_diff --json-args '{"host":"raspberry","command":"echo shutdown"}' </dev/null 2>&1)
+out508=$(RUST_LOG=error "$BIN" --yes tool ssh_fleet_diff --json-args '{"host":"raspberry","command":"echo shutdown"}' </dev/null 2>&1)
 rc508=$?
 sleep 1
 after508=$(wc -l < "$A")

@@ -1488,6 +1488,63 @@ mod tests {
         );
     }
 
+    /// The tools that run a command the caller writes are refused over HTTP
+    /// as `ssh_exec` is: each is annotated destructive (TM-201), and the gate
+    /// refuses before the tool is looked up, whatever its group.
+    #[tokio::test]
+    async fn the_tools_that_run_a_given_command_are_refused_over_http() {
+        use tower::ServiceExt;
+
+        for tool in [
+            "ssh_exec_multi",
+            "ssh_session_exec",
+            "ssh_pty_exec",
+            "ssh_canary_exec",
+            "ssh_rolling_exec",
+            "ssh_fleet_diff",
+            "ssh_docker_exec",
+            "ssh_podman_exec",
+            "ssh_crictl_exec",
+            "ssh_k8s_exec",
+            "ssh_cron_add",
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": { "host": "h", "command": "id" },
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} },
+                    },
+                },
+            });
+            let response = build_test_router()
+                .oneshot(modern_post(&request.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{tool}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                json["result"]["isError"],
+                serde_json::json!(true),
+                "{tool}: {json}"
+            );
+            assert!(
+                json["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cannot be confirmed"),
+                "{tool}: {json}"
+            );
+        }
+    }
+
     /// Over HTTP a call names no file of the machine that runs the bridge:
     /// `save_output` on any tool, and the tools made for a local file. The
     /// refusal is a tool result, and the control is the same tool without the

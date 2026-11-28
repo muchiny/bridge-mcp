@@ -100,7 +100,7 @@ struct MultiExecResult {
 }
 
 /// SSH Exec Multi tool handler
-#[mcp_tool(name = "ssh_exec_multi", group = "core", annotation = "mutating")]
+#[mcp_tool(name = "ssh_exec_multi", group = "core", annotation = "destructive")]
 pub struct SshExecMultiHandler;
 
 impl SshExecMultiHandler {

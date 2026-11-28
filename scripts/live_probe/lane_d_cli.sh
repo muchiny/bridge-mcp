@@ -55,7 +55,7 @@ if run_lane p6b; then
   echo "=== P6b — concurrency (CLI half) ==="
   start=$(date +%s)
   for i in $(seq 6); do
-    ( RUST_LOG=error "$BIN" tool ssh_pty_exec host="$HOST" command="sleep 6" >/dev/null 2>&1 ) &
+    ( RUST_LOG=error "$BIN" --yes tool ssh_pty_exec host="$HOST" command="sleep 6" >/dev/null 2>&1 ) &
   done
   wait
   elapsed=$(( $(date +%s) - start ))

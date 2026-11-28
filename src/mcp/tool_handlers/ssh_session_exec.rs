@@ -31,7 +31,11 @@ struct SshSessionExecArgs {
 }
 
 /// SSH Session Exec tool handler
-#[mcp_tool(name = "ssh_session_exec", group = "sessions", annotation = "mutating")]
+#[mcp_tool(
+    name = "ssh_session_exec",
+    group = "sessions",
+    annotation = "destructive"
+)]
 pub struct SshSessionExecHandler;
 
 impl SshSessionExecHandler {

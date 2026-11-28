@@ -287,7 +287,7 @@ a tool whose group is off returns "registered but its group … is not enabled".
 
 ### Destructive tools and confirmation
 
-50 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
+61 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
 among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
 `ssh_k8s_delete`, `ssh_helm_rollback`, `ssh_win_service_stop`, … With
 `security.require_elicitation_on_destructive: true` (the default):
@@ -304,9 +304,13 @@ among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
   false` unless `http.oauth.enabled` is true. With OAuth and the setting off,
   destructive tools run unconfirmed for any holder of a valid token.
 
-`ssh_exec_multi`, `ssh_session_exec` and `ssh_pty_exec` also run commands you
-write but are not annotated destructive, so they are never asked about — the
-whitelist is their only gate.
+Every tool that runs a command you write is annotated destructive, as
+`ssh_exec` is: `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
+`ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, the container and pod
+`exec` tools (`ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`,
+`ssh_k8s_exec`), `ssh_cron_add`, `ssh_ansible_adhoc` and
+`ssh_awx_adhoc_launch`. A test fails when a tool that hands a command it was
+given to the whitelist is not.
 
 The blacklist is checked **after** the confirmation: a blacklisted command
 asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
@@ -1035,9 +1039,9 @@ Over HTTP a call names no file of the machine that runs the bridge either.
 `ssh_recording_replay`, `ssh_recording_verify` and an entry of
 `ssh_files_write` that gives a `local_path` are answered with a tool error,
 and nothing is run. The three tools that open a port, `ssh_tunnel_create`,
-`ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way;
-a command run by `ssh_exec_multi`, `ssh_session_exec` or `ssh_pty_exec` can
-still listen on a host, the bridge machine when a host entry names it.
+`ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way,
+and the tools that run a command you write, which could start a listener, are
+destructive and so refused as well.
 On stdio, on the daemon socket and in the CLI the caller is the user the
 bridge runs as, and these arguments and tools work as before.
 
