@@ -1557,6 +1557,63 @@ mod tests {
         );
     }
 
+    /// Over HTTP a call opens no port: the tunnel and the two
+    /// `kubectl port-forward` tools are refused whatever their arguments, with
+    /// a tool error that names the argument.
+    #[tokio::test]
+    async fn a_call_that_opens_a_port_is_refused_over_http() {
+        use tower::ServiceExt;
+
+        let call = |name: &str, arguments: Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                },
+            })
+            .to_string()
+        };
+        for (name, arguments, argument) in [
+            (
+                "ssh_tunnel_create",
+                serde_json::json!({ "host": "h", "local_port": 18022, "remote_port": 22 }),
+                "`local_port`",
+            ),
+            (
+                "ssh_k8s_port_forward",
+                serde_json::json!({ "host": "h", "target": "svc/x", "ports": "18080:80" }),
+                "`ports`",
+            ),
+            (
+                "ssh_traefik_introspect",
+                serde_json::json!({ "host": "h" }),
+                "`api_port`",
+            ),
+        ] {
+            let response = build_test_router()
+                .oneshot(modern_post(&call(name, arguments)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = json_body(response).await;
+            assert_eq!(json["result"]["isError"], serde_json::json!(true), "{json}");
+            let text = json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.starts_with(&format!("`{name}` was not run: {argument} opens a port")),
+                "{json}"
+            );
+        }
+    }
+
     /// 2026-07-28, Streamable HTTP: *"The client **MUST** include an `Accept`
     /// header, listing both `application/json` and `text/event-stream` as
     /// supported content types."* The server answers with either, so a client

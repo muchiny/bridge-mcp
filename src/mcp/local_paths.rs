@@ -12,9 +12,16 @@
 //! no file of this machine. [`refused`] is that rule, and
 //! `McpServer::handle_tools_call` applies it before anything of the call runs.
 //!
+//! A tool call also opens a port. `ssh_tunnel_create` listens on this
+//! machine; `ssh_k8s_port_forward` and `ssh_traefik_introspect` run a
+//! `kubectl port-forward` that listens on the host for at most 30 seconds,
+//! and the host is this machine when a host entry names it. A request with
+//! no session runs none of them, under the same rule.
+//!
 //! The rule is a list. The tests of this module read the handlers and the
-//! schemas for a local file the list does not account for: they catch a tool
-//! added under the names and the calls they know, and nothing else.
+//! schemas for a local file or a port the list does not account for: they
+//! catch a tool added under the names and the calls they know, and nothing
+//! else.
 
 use serde_json::Value;
 
@@ -31,6 +38,13 @@ const LOCAL_FILE_TOOLS: &[(&str, &str)] = &[
     ("ssh_upload", "`local_path`"),
 ];
 
+/// The tools that open a port, each with the argument that names it.
+pub(crate) const LOCAL_PORT_TOOLS: &[(&str, &str)] = &[
+    ("ssh_k8s_port_forward", "`ports`"),
+    ("ssh_traefik_introspect", "`api_port`"),
+    ("ssh_tunnel_create", "`local_port`"),
+];
+
 /// The tool whose entries each give their content or the local file to send.
 const FILES_WRITE: &str = "ssh_files_write";
 
@@ -43,12 +57,21 @@ pub(crate) enum Refused {
     /// arguments in order, `save_output` among them, where this module reads
     /// them by name.
     ByPosition,
+    /// The argument that names the port the tool opens.
+    Binds(&'static str),
 }
 
 impl Refused {
     /// What the caller of `tool` is answered.
     pub(crate) fn message(self, tool: &str) -> String {
         let why = match self {
+            Self::Binds(argument) => {
+                return format!(
+                    "`{tool}` was not run: {argument} opens a port, and a request with no \
+                     session (the Streamable HTTP transport) opens none. Call it over \
+                     stdio, the daemon socket or the CLI."
+                );
+            }
             Self::Names(argument) => {
                 format!("{argument} names a file of the machine that runs the bridge")
             }
@@ -66,13 +89,16 @@ impl Refused {
 }
 
 /// Whether the call of `tool` with `arguments` names a file of the machine
-/// that runs the bridge, and by what.
+/// that runs the bridge or opens a port, and by what.
 ///
 /// `tool` is the name the registry is asked for and `arguments` the value the
 /// handler parses: what this function reads is what the handler reads.
 pub(crate) fn refused(tool: &str, arguments: Option<&Value>) -> Option<Refused> {
     if let Some((_, argument)) = LOCAL_FILE_TOOLS.iter().find(|(name, _)| *name == tool) {
         return Some(Refused::Names(argument));
+    }
+    if let Some((_, argument)) = LOCAL_PORT_TOOLS.iter().find(|(name, _)| *name == tool) {
+        return Some(Refused::Binds(argument));
     }
     let arguments = match arguments {
         None | Some(Value::Null) => return None,
@@ -166,6 +192,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_opens_a_port_is_refused_whatever_its_arguments() {
+        for (tool, argument) in LOCAL_PORT_TOOLS {
+            for arguments in [
+                None,
+                Some(json!({})),
+                Some(json!(["h", 8080])),
+                Some(json!({ "host": "h", "save_output": "/tmp/x" })),
+            ] {
+                assert_eq!(
+                    refused(tool, arguments.as_ref()),
+                    Some(Refused::Binds(argument)),
+                    "{tool}"
+                );
+            }
+        }
+        // Listing and closing the tunnels of this process opens nothing.
+        for tool in ["ssh_tunnel_list", "ssh_tunnel_close"] {
+            assert_eq!(refused(tool, Some(&json!({ "host": "h" }))), None, "{tool}");
+        }
+    }
+
+    #[test]
     fn files_write_is_refused_for_a_local_file_and_served_for_content() {
         let content_only = json!({ "host": "h", "files": [
             { "remote_path": "/etc/a", "content": "a" },
@@ -211,6 +259,16 @@ mod tests {
             "{by_position}"
         );
         assert_ne!(named, by_position);
+        let binds = Refused::Binds("`local_port`").message("ssh_tunnel_create");
+        assert!(
+            binds.starts_with("`ssh_tunnel_create` was not run: `local_port` opens a port"),
+            "{binds}"
+        );
+        assert!(binds.contains("Streamable HTTP"), "{binds}");
+        assert!(
+            !binds.contains("names a file") && !binds.contains("jq_filter"),
+            "{binds}"
+        );
     }
 
     /// The production code of a tool file: what comes before its `mod tests`.
@@ -310,7 +368,61 @@ mod tests {
         );
     }
 
-    /// The control of the scan above: it tells production from tests, it
+    /// Every call by which a handler opens a port, as the handlers spell them
+    /// today: a listener of this machine, or the builder of a
+    /// `kubectl port-forward`.
+    const LOCAL_PORT_CALLS: &[&str] = &[
+        "TcpListener",
+        "UdpSocket",
+        "UnixListener",
+        "build_port_forward_command",
+        "build_traefik_introspect_command",
+    ];
+
+    /// THE LIST IS THE CONTRACT, for ports too. A handler that opens one by
+    /// a call of `LOCAL_PORT_CALLS` is one this module refuses by name: the
+    /// scan knows those spellings and no other.
+    #[test]
+    fn a_handler_that_opens_a_port_is_one_this_module_refuses() {
+        let by_name: BTreeSet<String> = LOCAL_PORT_TOOLS
+            .iter()
+            .map(|(tool, _)| (*tool).to_string())
+            .collect();
+        assert_eq!(
+            handlers_that_call(LOCAL_PORT_CALLS),
+            by_name,
+            "a handler opens a port that a request with no session may still open: refuse it \
+             in `local_paths`"
+        );
+    }
+
+    /// A tool whose schema declares a `local_port` is refused by name.
+    #[test]
+    fn a_schema_that_declares_a_local_port_belongs_to_a_refused_tool() {
+        let registry = crate::mcp::registry::create_all_enabled_registry();
+        let declaring: BTreeSet<String> = registry
+            .list_tools()
+            .into_iter()
+            .filter(|tool| {
+                tool.input_schema
+                    .pointer("/properties/local_port")
+                    .is_some()
+            })
+            .map(|tool| tool.name)
+            .collect();
+        assert!(
+            declaring.contains("ssh_tunnel_create"),
+            "the scan sees no local_port: {declaring:?}"
+        );
+        for tool in &declaring {
+            assert!(
+                LOCAL_PORT_TOOLS.iter().any(|(name, _)| name == tool),
+                "{tool} declares a local_port and is not refused"
+            );
+        }
+    }
+
+    /// The control of the scans above: it tells production from tests, it
     /// reads the code that follows a helper of the tests, and it sees a call
     /// it is given.
     #[test]

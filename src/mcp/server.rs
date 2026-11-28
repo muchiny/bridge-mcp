@@ -2105,8 +2105,9 @@ impl McpServer {
         }
 
         // A request with no session names no file of the machine that runs
-        // the bridge. Read on the rewritten call, like the gate below: the
-        // dispatcher above would otherwise carry a refused call past it.
+        // the bridge and opens no port. Read on the rewritten call, like the
+        // gate below: the dispatcher above would otherwise carry a refused
+        // call past it.
         if session.is_none()
             && let Some(refused) =
                 super::local_paths::refused(&call_params.name, call_params.arguments.as_ref())
@@ -2114,7 +2115,8 @@ impl McpServer {
             warn!(
                 tool = %call_params.name,
                 reason = ?refused,
-                "Refused a call that names a file of this machine and has no session"
+                "Refused a call that names a file of this machine or opens a port, and \
+                 has no session"
             );
             return answer::tool_result(&ToolCallResult::error(refused.message(&call_params.name)));
         }
@@ -4515,8 +4517,9 @@ rbac:
 
     /// A request with no session names no file of the machine that runs the
     /// bridge, whatever tool of the registry it calls: it is refused before
-    /// its handler is reached, so nothing is run and nothing is written. The
-    /// control is the same call with a session, which reaches its handler.
+    /// its handler is reached, so nothing is run and nothing is written. A
+    /// tool that opens a port is refused for that first. The control is the
+    /// same call with a session, which reaches its handler.
     #[tokio::test]
     async fn no_tool_saves_its_output_for_a_request_with_no_session() {
         let server = create_test_server();
@@ -4544,11 +4547,21 @@ rbac:
                 json!(true),
                 "{name}"
             );
+            let why = if super::super::local_paths::LOCAL_PORT_TOOLS
+                .iter()
+                .any(|(tool, _)| *tool == name.as_str())
+            {
+                "opens a port"
+            } else {
+                "names a file of the machine that runs the bridge"
+            };
             assert!(
-                text.starts_with(&format!("`{name}` was not run: "))
-                    && text.contains("names a file of the machine that runs the bridge"),
+                text.starts_with(&format!("`{name}` was not run: ")) && text.contains(why),
                 "{name}: {text}"
             );
+        }
+        for (tool, _) in super::super::local_paths::LOCAL_PORT_TOOLS {
+            assert!(names.iter().any(|name| name == tool), "{tool} is listed");
         }
         assert!(!saved.exists(), "nothing is written for a refused call");
 
@@ -4568,7 +4581,8 @@ rbac:
     }
 
     /// The dispatcher of the progressive listing carries the call of another
-    /// tool. The refusal reads the call it carries, by name and by position.
+    /// tool. The refusal reads the call it carries, by name and by position,
+    /// for a local file and for a port.
     #[tokio::test]
     async fn the_dispatcher_carries_no_local_file_past_the_refusal() {
         let server = create_test_server();
@@ -4592,6 +4606,14 @@ rbac:
             (
                 json!({ "name": "ssh_tail", "arguments": ["no-such-host", "/var/log/messages"] }),
                 "are not a JSON object",
+            ),
+            (
+                json!({ "name": "ssh_tunnel_create", "arguments": {
+                    "host": "no-such-host",
+                    "local_port": 18022,
+                    "remote_port": 22,
+                }}),
+                "`local_port` opens a port",
             ),
         ] {
             let params = json!({ "name": super::super::meta_tools::CALL_TOOL, "arguments": inner });

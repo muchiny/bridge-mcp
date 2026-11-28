@@ -358,6 +358,15 @@ refused over HTTP. What a client sees change is listed under Changed.
   `jq_filter`, `columns` or `limit`, or page it with `ssh_output_fetch`;
   move a transfer to a client on stdio or to the CLI. The schemas listed
   over HTTP still declare these arguments. See Security.
+- **Breaking: over HTTP, a call opens no port.** `ssh_tunnel_create`,
+  `ssh_k8s_port_forward` and `ssh_traefik_introspect` are answered with a
+  tool error that names the argument of the port (`local_port`, `ports`,
+  `api_port`), whatever their arguments, and nothing is run.
+  `ssh_tunnel_list` and `ssh_tunnel_close` are served: the HTTP process
+  holds no tunnel of another. Stdio, the daemon socket and the CLI are
+  unchanged. Migration: open a tunnel or a port-forward from a client on
+  stdio or from the CLI. tools/list over HTTP still lists the three tools.
+  See Security.
 - **Breaking: a `jq_filter` or `yq_filter` reads its input and nothing of the
   process that runs it.** `env` and `halt` (and `halt_error`, which calls it)
   answer an error line saying they are not available in a filter of
@@ -682,6 +691,15 @@ refused over HTTP. What a client sees change is listed under Changed.
   in the CLI is as before: it follows a symbolic link and replaces an
   existing file, for the user the bridge runs as (TM-103 and TM-501 of the
   threat model). In 8.0.0 and earlier.
+- **A request over HTTP could open a port.** With the `tunnels` group
+  enabled, `ssh_tunnel_create` opened a listener on 127.0.0.1 of the
+  bridge machine, for any destination the SSH host reaches and for every
+  local user; with `kubernetes`, `ssh_k8s_port_forward` and
+  `ssh_traefik_introspect` ran a `kubectl port-forward` on the host, the
+  bridge machine itself when a host entry names it. A request over HTTP
+  now opens none (see Changed; TM-104 and TM-804 of the threat model).
+  With a session, a tunnel still checks no destination. In 8.0.0 and
+  earlier.
 - **A `jq_filter` read the environment of the bridge, and could end its
   process.** The filter of a tool's output runs inside the bridge with the
   standard library of jaq: `env` returned the environment of the process,

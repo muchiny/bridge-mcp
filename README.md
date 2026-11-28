@@ -1034,8 +1034,10 @@ Over HTTP a call names no file of the machine that runs the bridge either.
 `save_output` on any tool, `ssh_upload`, `ssh_download`, `ssh_sync`,
 `ssh_recording_replay`, `ssh_recording_verify` and an entry of
 `ssh_files_write` that gives a `local_path` are answered with a tool error,
-and nothing is run. On stdio, on the daemon socket and in the CLI the caller is
-the user the bridge runs as, and these arguments work as before.
+and nothing is run. Nor does it open a port: `ssh_tunnel_create`,
+`ssh_k8s_port_forward` and `ssh_traefik_introspect` are refused the same way.
+On stdio, on the daemon socket and in the CLI the caller is the user the
+bridge runs as, and these arguments and tools work as before.
 
 The server holds at most 128 subscriptions open over HTTP, and 16 for one
 caller when OAuth names it. One more is answered `-32600` (status `200`, as
