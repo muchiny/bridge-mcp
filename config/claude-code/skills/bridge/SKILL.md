@@ -155,7 +155,8 @@ filter runs BEFORE truncation, so you don't lose data to the cap.
 3. Use `--dry-run` before destructive operations. A destructive tool, which
    includes every tool that runs a command you write (`ssh_exec`,
    `ssh_exec_multi`, `ssh_session_exec`, ...), exits 4 without a terminal
-   unless `--yes` is passed
+   unless `--yes` is passed, and is refused through a running daemon even
+   with `--yes`
 4. Report results clearly with host name and command executed
 5. Run `describe-tool` first on unknown tools — the schema tells you which
    reduction params apply and is ~200 tokens

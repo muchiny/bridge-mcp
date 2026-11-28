@@ -18,14 +18,14 @@ correction is a breaking change on the wire.
 The three transports are now served by the official Rust SDK (`rmcp`), in
 place of the JSON-RPC layer this project wrote: reading and framing of
 messages, the per-request `_meta` envelope, the revision check, the dispatch
-of each method, cancellation. The tools and the security policy are as in
-8.0.0, except that eleven tools that run a command the caller writes are
-annotated destructive, and a destructive tool is still refused over HTTP.
-What a request may
-do over stdio and the daemon socket is unchanged; over HTTP it no longer
-names a file of the bridge machine or opens a port, and `serve-http` no
-longer starts with the confirmation of destructive tools off and OAuth
-disabled. What a client sees change is listed under Changed.
+of each method, cancellation. The tools are as in 8.0.0. Eleven of them,
+which run a command the caller writes, are now annotated destructive: they
+ask for confirmation over stdio, the daemon socket and the CLI, and are
+refused over HTTP. Apart from that confirmation, what a request may do over
+stdio and the daemon socket is unchanged; over HTTP it no longer names a
+file of the bridge machine or opens a port, and `serve-http` no longer
+starts with the confirmation of destructive tools off and OAuth disabled.
+What a client sees change is listed under Changed.
 
 ### Added
 
@@ -112,10 +112,17 @@ disabled. What a client sees change is listed under Changed.
   the blacklist refuses asks first and is refused after, as with `ssh_exec`.
   `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are in
   groups on by default. Migration: confirm the call, pass `--yes` in scripts,
-  or call them from a stdio MCP client that declares `elicitation`. The count
-  of tools annotated destructive is now 61 (50 in 8.0.0), and `README.md`
-  states it. A test fails when a handler that submits a command it was given
-  to the command policy is not annotated destructive. See Security.
+  or call them from a stdio MCP client that declares `elicitation`. Through a
+  running daemon (`bridge-mcp daemon start`) the CLI cannot confirm, so these
+  tools are refused there even with `--yes`, as every destructive tool is: a
+  script that ran them through the daemon stops it for those calls, and
+  `ssh_session_exec`, whose session lives in the daemon when called from the
+  CLI, needs a stdio MCP client that declares `elicitation`. The count of
+  tools annotated destructive is now 61 (50 in 8.0.0), and `README.md` states
+  it. A test fails when a tool that submits a command it was given to the
+  command policy, or whose schema takes a `command`, `commands`, `script`,
+  `health_check` or `argv`, is not annotated destructive (`ssh_redis_cli`,
+  whose command is a Redis command, excepted). See Security.
 - **Breaking: `serve-http` refuses to start with
   `security.require_elicitation_on_destructive: false` unless
   `http.oauth.enabled` is true.** Over HTTP a destructive tool cannot be
@@ -801,7 +808,10 @@ disabled. What a client sees change is listed under Changed.
   caller that reached the bind address, with OAuth off. `ssh_exec_multi`
   (group `core`) and `ssh_session_exec` (`sessions`) are on by default. They
   are now annotated destructive (see Changed; TM-101 and TM-201 of the threat
-  model). In 8.0.0 and earlier.
+  model). The database query tools keep their annotation: they run the SQL
+  statement the caller writes with no prompt, and with a superuser role a
+  statement runs a program on the database server (TM-101). In 8.0.0 and
+  earlier.
 
 ## [8.0.0] - 2026-11-07
 

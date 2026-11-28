@@ -83,5 +83,6 @@ Execute the tool:
 3. Use `--dry-run` before destructive operations. A destructive tool, which
    includes every tool that runs a command you write (`ssh_exec`,
    `ssh_exec_multi`, `ssh_session_exec`, ...), exits 4 without a terminal
-   unless `--yes` is passed
+   unless `--yes` is passed, and is refused through a running daemon even
+   with `--yes`
 4. Use `jq_filter` or `columns` params to reduce output tokens

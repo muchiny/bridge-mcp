@@ -45,7 +45,10 @@ bridge-mcp tool ssh_service_status host=HOST service=SERVICE --json
 
 ### Canary Deploy
 
-Deploy to a single canary host first, verify, then decide:
+Deploy to a single canary host first, verify, then decide. `ssh_canary_exec`
+and `ssh_rolling_exec` are destructive: without a terminal they exit 4, so
+pass `--yes` only once the user has confirmed the deploy, and stop a running
+daemon first (it refuses them even with `--yes`).
 
 ```bash
 # Execute on canary

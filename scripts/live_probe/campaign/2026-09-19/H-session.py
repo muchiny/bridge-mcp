@@ -36,9 +36,10 @@ timed-out command cannot be interrupted and an open-ended one (`sleep 300`)
 would leave the drain unable to complete. Both sessions are closed in `finally`.
 
 `clientCapabilities` is `{}` on purpose: this probe has no channel to answer an
-elicitation. None of the session tools is annotated destructive, so no gate
-fires; a destructive tool would be refused fail-closed, which is the honest
-outcome for a client that cannot answer.
+elicitation. When it ran, no session tool was annotated destructive, so no
+gate fired. ssh_session_exec is destructive now: this probe's calls
+to it are now refused fail-closed, the honest outcome for a client that
+cannot answer, and the probe no longer measures the session.
 
 Usage: H-session.py BIN [--host raspberry]
 Exit code = number of FAILs.

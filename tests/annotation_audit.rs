@@ -267,9 +267,11 @@ fn declared_tools(code: &str) -> Vec<String> {
 
 /// A tool whose handler submits a command it was given to the command policy
 /// runs what its caller wrote, as `ssh_exec` does, so it is annotated
-/// `destructive` and asks before it runs. A handler that starts to take a
-/// command fails here until its annotation says so; the list above does not
-/// have to know it.
+/// `destructive` and asks before it runs. A handler that hands the policy a
+/// command it was given fails here until its annotation says so; the list
+/// above does not have to know it. A handler that forgets the validator is
+/// not seen here: [`a_tool_whose_schema_takes_a_command_is_destructive`] sees
+/// it when its schema names the command as the other tools do.
 #[test]
 fn a_tool_that_runs_a_command_it_is_given_is_destructive() {
     use std::collections::HashMap;
@@ -316,6 +318,76 @@ fn a_tool_that_runs_a_command_it_is_given_is_destructive() {
     assert!(
         violations.is_empty(),
         "a tool that runs a command it is given must be annotated `destructive`: {violations:#?}"
+    );
+}
+
+/// The names an input schema gives a command the tool runs: a command line
+/// (`command`, `commands`, `script`), the command run after each step
+/// (`health_check`), or its words (`argv`).
+const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] =
+    &["command", "commands", "script", "health_check", "argv"];
+
+/// Tools whose schema gives one of those names to something that is not a
+/// command line of the host, and why they keep their annotation.
+const NOT_A_COMMAND_LINE: &[(&str, &str)] = &[(
+    "ssh_redis_cli",
+    "a Redis command sent to redis-cli, not a shell command; whether a store \
+     command asks first is decided with the SQL tools (TM-101)",
+)];
+
+/// A tool whose input schema takes a command, under one of the names of
+/// [`PROPERTIES_THAT_CARRY_A_COMMAND`], is annotated `destructive`, whether or
+/// not its handler submits that command to the policy: a handler that splices
+/// it into its command line and forgets the validator fails here. A command
+/// given under another name is seen by neither rule (TM-101).
+#[test]
+fn a_tool_whose_schema_takes_a_command_is_destructive() {
+    let mut violations = Vec::new();
+    let mut carriers = Vec::new();
+    for entry in inventory::iter::<ToolRegistryEntry>() {
+        let schema: serde_json::Value =
+            serde_json::from_str((entry.factory)().schema().input_schema)
+                .expect("every input schema is JSON");
+        let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let named: Vec<&str> = PROPERTIES_THAT_CARRY_A_COMMAND
+            .iter()
+            .copied()
+            .filter(|property| properties.contains_key(*property))
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        carriers.push(entry.name);
+        let excepted = NOT_A_COMMAND_LINE
+            .iter()
+            .any(|(name, _)| *name == entry.name);
+        if entry.annotation_kind != ToolAnnotationKind::Destructive && !excepted {
+            violations.push(format!(
+                "{}: {:?}, takes {named:?} (expected Destructive)",
+                entry.name, entry.annotation_kind
+            ));
+        }
+    }
+    for (name, _) in NOT_A_COMMAND_LINE {
+        assert!(
+            carriers.contains(name),
+            "{name} is in NOT_A_COMMAND_LINE but its schema takes no command: remove it"
+        );
+    }
+    assert!(
+        carriers.contains(&"ssh_exec"),
+        "the scan no longer sees ssh_exec's `command`: PROPERTIES_THAT_CARRY_A_COMMAND \
+         is out of date (found {carriers:?})"
+    );
+    assert!(
+        violations.is_empty(),
+        "a tool whose schema takes a command must be annotated `destructive`, or be \
+         listed in NOT_A_COMMAND_LINE with its reason: {violations:#?}"
     );
 }
 

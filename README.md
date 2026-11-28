@@ -310,7 +310,12 @@ Every tool that runs a command you write is annotated destructive, as
 `exec` tools (`ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`,
 `ssh_k8s_exec`), `ssh_cron_add`, `ssh_ansible_adhoc` and
 `ssh_awx_adhoc_launch`. A test fails when a tool that hands a command it was
-given to the whitelist is not.
+given to the whitelist, or whose schema takes a `command`, is not. Text of
+another kind that the far end runs is not covered: `ssh_db_query`,
+`ssh_postgresql_query` and `ssh_mysql_query` run the SQL statement you write
+with no prompt, and with a superuser role a statement runs a program on the
+database server (PostgreSQL `COPY ... TO PROGRAM`); the same goes for a Redis
+command, a Kubernetes manifest and a registry value.
 
 The blacklist is checked **after** the confirmation: a blacklisted command
 asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
@@ -1041,7 +1046,8 @@ Over HTTP a call names no file of the machine that runs the bridge either.
 and nothing is run. The three tools that open a port, `ssh_tunnel_create`,
 `ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way,
 and the tools that run a command you write, which could start a listener, are
-destructive and so refused as well.
+destructive and so refused as well. An SQL statement run with a superuser
+role can still start a program on a database server (see above).
 On stdio, on the daemon socket and in the CLI the caller is the user the
 bridge runs as, and these arguments and tools work as before.
 
