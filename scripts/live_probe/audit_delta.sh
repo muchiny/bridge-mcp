@@ -5,7 +5,15 @@
 # aucun point d'accroche par cas où intercaler un `wc -l`. Le delta d'audit
 # n'est donc mesurable qu'à ce prix : un script shell autonome, strictement
 # séquentiel (un seul processus écrivant à la fois sur le journal).
+#
+# Usage : audit_delta.sh [--confirm]
+# Les cas CLI passent `--yes`, sauf C503 qui mesure le refus sans lui. Le cas
+# C506 en MCP n'exécute `ssh_session_exec`, destructif, qu'avec --confirm :
+# le script répond alors à sa confirmation comme le E08 de mcp_probe.py ;
+# sans --confirm il vérifie que la confirmation est demandée et s'arrête là.
 set -u
+CONFIRM=0
+[ "${1:-}" = "--confirm" ] && CONFIRM=1
 W=/home/muchini/bmcp-test-0909
 D=$W/.superpowers/campaign/2026-09-09
 BIN=$W/target/release/bridge-mcp
@@ -65,12 +73,12 @@ after506cli=$(wc -l < "$A")
 echo "C506-cli-form (WRONG, kept for the record) session_id=$sid_cli delta=$((after506cli-before506cli)) out=$(cat /tmp/c506cli.out | tr '\n' ' ' | cut -c1-120)"
 
 before506=$(wc -l < "$A")
-python3 - "$BIN" "$A" <<'PY'
+python3 - "$BIN" "$A" "$CONFIRM" <<'PY'
 import json, subprocess, sys, time
-binary, audit_path = sys.argv[1], sys.argv[2]
+binary, audit_path, confirm = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "audit-delta-c506", "version": "1"},
-        "io.modelcontextprotocol/clientCapabilities": {}}
+        "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}
 p = subprocess.Popen([binary, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL, text=True, bufsize=1,
                       env={**__import__("os").environ, "RUST_LOG": "error"})
@@ -102,12 +110,26 @@ except Exception:
     pass
 print(f"MCP_SESSION_ID={sid}", file=sys.stderr)
 if sid:
+    # ssh_session_exec is destructive: its gate answers first. The answer
+    # repeats the same name and arguments, as E08 of mcp_probe.py does.
+    exec_args = {"session_id": sid, "command": "echo audit-c506-mcp"}
     before = sum(1 for _ in open(audit_path))
-    r2 = call(2, "tools/call", {"name": "ssh_session_exec", "arguments": {"session_id": sid, "command": "echo audit-c506-mcp"}})
-    time.sleep(1)
-    after = sum(1 for _ in open(audit_path))
-    print(f"C506-mcp-form delta={after-before} text={text_of(r2)!r}")
-    call(3, "tools/call", {"name": "ssh_session_close", "arguments": {"session_id": sid}})
+    gate = call(2, "tools/call", {"name": "ssh_session_exec", "arguments": exec_args})
+    gated = gate.get("result", {}).get("resultType") == "input_required"
+    if confirm and gated:
+        r2 = call(3, "tools/call", {
+            "name": "ssh_session_exec", "arguments": exec_args,
+            "requestState": gate["result"].get("requestState"),
+            "inputResponses": {"confirm_destructive": {"action": "accept", "content": {"confirm": True}}},
+        })
+        time.sleep(1)
+        after = sum(1 for _ in open(audit_path))
+        print(f"C506-mcp-form delta={after-before} text={text_of(r2)!r}")
+    elif gated:
+        print("C506-mcp-form À CONFIRMER : ssh_session_exec demande confirmation ; relancer avec --confirm")
+    else:
+        print(f"C506-mcp-form GATE ABSENT : {json.dumps(gate)[:200]}")
+    call(4, "tools/call", {"name": "ssh_session_close", "arguments": {"session_id": sid}})
 else:
     print(f"C506-mcp-form BLOCKED: session_create -> {json.dumps(r1)[:200]}")
 p.stdin.close()

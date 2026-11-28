@@ -10,7 +10,12 @@ Everything destructive/mutating is confined to $SBX (a subdirectory of the
 shared campaign sandbox) or is a read against the host. See task-6-brief.md
 for the case table this implements verbatim.
 
-Usage: lane_d_proto.py BIN [--host raspberry] [--sbx /tmp/bridge-test-0909/lane-d]
+`ssh_session_exec` and `ssh_pty_exec` are destructive: they ask for
+confirmation before they run. With --confirm the probe answers each of their
+gates as mcp_probe.py's E08 does. Without it nothing runs through a gate:
+P1-19 checks that the gate asked, and P4 and P6a check it once and stop.
+
+Usage: lane_d_proto.py BIN [--host raspberry] [--sbx /tmp/bridge-test-0909/lane-d] [--confirm]
 """
 import argparse
 import json
@@ -36,11 +41,13 @@ LOG = []  # (case_id, verdict, detail) tuples, for the JSON side-channel
 
 
 class Server:
-    def __init__(self, binary):
+    def __init__(self, binary, confirm=False):
         env = dict(os.environ, RUST_LOG="error")
         self.p = subprocess.Popen([binary, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
         self.n = 0
+        # Whether destructive_tool answers a gate (--confirm).
+        self.confirm = confirm
         self.watchdog = threading.Timer(600, self.p.kill)
         self.watchdog.daemon = True
         self.watchdog.start()
@@ -147,6 +154,26 @@ class Server:
     def tool(self, name, arguments, meta=True):
         return self.call("tools/call", {"name": name, "arguments": arguments}, meta=meta)
 
+    def destructive_tool(self, name, arguments, meta=True):
+        """Calls a destructive tool. With --confirm its gate is answered and
+        the answer to the confirmed call returned; otherwise the gate's own
+        answer is returned and nothing runs."""
+        gate = self.tool(name, arguments, meta=meta)
+        if not (self.confirm and is_gated(gate)):
+            return gate
+        return self.call("tools/call", confirmation(name, arguments, gate), meta=meta)
+
+    def confirmed_batch(self, name, arguments, n):
+        """Sends `n` calls of a destructive tool, answers each gate, then sends
+        the `n` confirmed calls back to back without waiting, and returns their
+        ids. The gates are answered first so that the confirmed calls are in
+        flight together. Needs --confirm."""
+        gates = [self.call_async("tools/call", {"name": name, "arguments": arguments})
+                 for _ in range(n)]
+        answers = [self.wait_async(mid)[0] for mid in gates]
+        return [self.call_async("tools/call", confirmation(name, arguments, gate))
+                for gate in answers]
+
     def close(self):
         self.watchdog.cancel()
         try:
@@ -157,6 +184,27 @@ class Server:
             self.p.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.p.kill()
+
+
+def is_gated(msg):
+    """True when the server answered a tools/call with the confirmation of a
+    destructive tool instead of running it."""
+    return msg.get("result", {}).get("resultType") == "input_required"
+
+
+def confirmation(name, arguments, gate):
+    """The params that answer the gate of a destructive call, as mcp_probe.py's
+    E08 sends them: the same name and arguments (the signed state binds them,
+    key order included), the gate's requestState, and an accepted
+    `confirm_destructive`."""
+    return {
+        "name": name,
+        "arguments": arguments,
+        "requestState": gate.get("result", {}).get("requestState"),
+        "inputResponses": {
+            "confirm_destructive": {"action": "accept", "content": {"confirm": True}}
+        },
+    }
 
 
 def text_of(msg):
@@ -274,9 +322,12 @@ def run_p1(s, H):
     note("P1-18", f"missing required 'resource' -> error={e.get('error')} result_isError={e.get('result',{}).get('isError')} text={text_of(e)[:150]}")
     check("P1-18", is_err, f"missing-required-arg is an error of some kind -> {e.get('error') or text_of(e)[:150]}")
 
-    e = s.tool("ssh_session_exec", {"session_id": "x", "command": "true", "host": H})
-    msg = e.get("error", {}).get("message", "") or text_of(e)
-    check("P1-19", "unknown field `host`" in msg and "expected one of `session_id`" in msg, f"undeclared host -> {msg[:200]}")
+    e = s.destructive_tool("ssh_session_exec", {"session_id": "x", "command": "true", "host": H})
+    if s.confirm:
+        msg = e.get("error", {}).get("message", "") or text_of(e)
+        check("P1-19", "unknown field `host`" in msg and "expected one of `session_id`" in msg, f"undeclared host -> {msg[:200]}")
+    else:
+        check("P1-19", is_gated(e), "ssh_session_exec asks first; --confirm checks that it refuses an undeclared host")
 
     removed = ["ping", "logging/setLevel", "notifications/roots/list_changed", "resources/subscribe",
                "resources/unsubscribe", "tasks/list", "tasks/result", "completions/complete"]
@@ -540,8 +591,14 @@ def run_p4(s, H, sbx):
         note("P4-BLOCK", "session_create failed, skipping rest of P4")
         return 0
 
+    if not s.confirm:
+        gate = s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": "true"})
+        check("P4-GATE", is_gated(gate), "ssh_session_exec asks first; P4-02..P4-26 run with --confirm")
+        s.tool("ssh_session_close", {"session_id": sid})
+        return 0
+
     def sess_exec(cmd, **kw):
-        return s.tool("ssh_session_exec", {"session_id": sid, "command": marked(cmd), **kw})
+        return s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": marked(cmd), **kw})
 
     # DISCOVERED DEFECT (found live, not in the 2026-09-06 report): a command
     # whose own stdout has no trailing newline loses ALL of its output.
@@ -559,7 +616,7 @@ def run_p4(s, H, sbx):
     # the write in P4-12 appends \n to the file so `cat`'s own output isn't
     # itself unterminated. The raw bug is demonstrated separately below
     # (P4-NL) with a minimal, marker-free repro.
-    raw_nl = s.tool("ssh_session_exec", {"session_id": sid, "command": "printf lane-d-no-nl"})
+    raw_nl = s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": "printf lane-d-no-nl"})
     raw_nl_out = sess_output(raw_nl)
     check("P4-NL", raw_nl_out == "", f"DISCOVERED DEFECT: command output with no trailing newline is dropped entirely -> printf (no \\n) output={raw_nl_out!r} (expected 'lane-d-no-nl') see src/ssh/session.rs:533-556")
 
@@ -596,7 +653,7 @@ def run_p4(s, H, sbx):
     check("P4-07", sid2 is not None and sid2 != sid, f"second session id -> {sid2} vs {sid}")
 
     def sess2_exec(cmd, **kw):
-        return s.tool("ssh_session_exec", {"session_id": sid2, "command": marked(cmd), **kw})
+        return s.destructive_tool("ssh_session_exec", {"session_id": sid2, "command": marked(cmd), **kw})
 
     if sid2:
         v = sess_output(sess2_exec('echo "${LANE_D:-vide}"')).strip()
@@ -616,15 +673,15 @@ def run_p4(s, H, sbx):
     catout = sess_output(sess_exec(f"cat {sbx}/lane-d-session.txt"))
     check("P4-12", catout == "lane-d", f"real write persists across session -> {catout!r}")
 
-    idun = sess_output(s.tool("ssh_session_exec", {"session_id": sid, "command": marked("id -un"), "sudo": True}))
+    idun = sess_output(s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": marked("id -un"), "sudo": True}))
     check("P4-15", idun.strip() == "root", f"sudo works in session -> {idun!r}")
 
-    rm_probe = s.tool("ssh_session_exec", {"session_id": sid, "command": marked(f"rm -rf {sbx}/blacklist-probe")})
+    rm_probe = s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": marked(f"rm -rf {sbx}/blacklist-probe")})
     is_err = rm_probe.get("error") is not None or rm_probe.get("result", {}).get("isError")
     err_text = rm_probe.get("error", {}).get("message", "") or text_of(rm_probe)
     check("P4-16", is_err and ("blacklist" in err_text.lower() or "denied" in err_text.lower()), f"blacklist applies in session -> {err_text[:150]}")
 
-    bad = s.tool("ssh_session_exec", {"session_id": "inexistant", "command": marked("true")})
+    bad = s.destructive_tool("ssh_session_exec", {"session_id": "inexistant", "command": marked("true")})
     is_err = bad.get("error") is not None or bad.get("result", {}).get("isError")
     bt = bad.get("error", {}).get("message", "") or text_of(bad)
     check("P4-17", is_err and "inexistant" in bt, f"unknown session id -> {bt[:150]}")
@@ -677,7 +734,7 @@ def run_p4(s, H, sbx):
         sid3 = None
 
     def sess3_exec(cmd, **kw):
-        return s.tool("ssh_session_exec", {"session_id": sid3, "command": marked(cmd), **kw})
+        return s.destructive_tool("ssh_session_exec", {"session_id": sid3, "command": marked(cmd), **kw})
 
     t0 = time.monotonic()
     to = sess3_exec("sleep 20", timeout_seconds=3)
@@ -703,7 +760,7 @@ def run_p4(s, H, sbx):
     cl1r = cl1.get("result", {})
     check("P4-21", bool(sid2) and cl1r.get("resultType") != "input_required" and not cl1r.get("isError"), f"session_close (S2) -> {json.dumps(cl1)[:200]}")
 
-    after = s.tool("ssh_session_exec", {"session_id": sid, "command": marked("true")})
+    after = s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": marked("true")})
     is_err = after.get("error") is not None or after.get("result", {}).get("isError")
     check("P4-22", is_err, f"exec on S1 after it self-destructed via exit -> isError={is_err} (session is genuinely gone, not merely delisted)")
 
@@ -724,7 +781,7 @@ def run_p4(s, H, sbx):
     check("P4-23", len(lst_final) == 0 and "Total active sessions: 0" in h_final,
           f"no orphan sessions -> list={lst_final} health_has_zero={'Total active sessions: 0' in h_final}")
 
-    pty = text_of(s.tool("ssh_pty_exec", {"host": H, "command": "echo pty-ok", "rows": 24, "cols": 80}))
+    pty = text_of(s.destructive_tool("ssh_pty_exec", {"host": H, "command": "echo pty-ok", "rows": 24, "cols": 80}))
     check("P4-24", "pty-ok" in pty and "\r\n" in pty, f"pty_exec CRLF -> {pty!r}")
 
     a = text_of(s.tool("ssh_pty_interact", {"host": H, "input": "lane-d-echo", "session_id": "peu-importe"}))
@@ -733,7 +790,7 @@ def run_p4(s, H, sbx):
 
     rz = s.tool("ssh_pty_resize", {"host": H, "rows": 40, "cols": 120})
     rz_ok = not rz.get("result", {}).get("isError") and rz.get("error") is None
-    sz = text_of(s.tool("ssh_pty_exec", {"host": H, "command": "stty size"}))
+    sz = text_of(s.destructive_tool("ssh_pty_exec", {"host": H, "command": "stty size"}))
     check("P4-26", rz_ok and "40 120" not in sz, f"pty_resize succeeds={rz_ok} but stty size on a fresh pty -> {sz!r} (no persisting PTY object)")
 
     return n_sess_exec
@@ -802,10 +859,12 @@ def run_p5(s, H):
 
 def run_p6a(s, H):
     print("\n=== P6a — concurrency (MCP half) ===")
-    ids = []
-    for i in range(6):
-        mid = s.call_async("tools/call", {"name": "ssh_pty_exec", "arguments": {"host": H, "command": "sleep 6"}})
-        ids.append(mid)
+    sleep_args = {"host": H, "command": "sleep 6"}
+    if not s.confirm:
+        gate = s.destructive_tool("ssh_pty_exec", sleep_args)
+        check("P6-GATE", is_gated(gate), "ssh_pty_exec asks first; P6-01..P6-05 run with --confirm")
+        return
+    ids = s.confirmed_batch("ssh_pty_exec", sleep_args, 6)
     t_start = time.monotonic()
     times = []
     errs = []
@@ -831,10 +890,7 @@ def run_p6a(s, H):
     # message stuck in the read loop, so the probe -- sent as the very next
     # message -- is the next thing the loop reads and can dispatch
     # immediately if truly exempt.
-    ids2 = []
-    for i in range(5):
-        mid = s.call_async("tools/call", {"name": "ssh_pty_exec", "arguments": {"host": H, "command": "sleep 6"}})
-        ids2.append(mid)
+    ids2 = s.confirmed_batch("ssh_pty_exec", sleep_args, 5)
     time.sleep(0.3)  # let the read loop actually acquire all 5 permits
     t0 = time.monotonic()
     exempt_mid = s.call_async("tasks/get", {"taskId": "probe"}, meta=META_TASKS)
@@ -897,12 +953,14 @@ def main():
     ap.add_argument("--sbx", default="/tmp/bridge-test-0909/lane-d")
     ap.add_argument("--only", default="", help="comma list of p1,p2,p3,p4,p5,p6a to restrict which sub-lanes run")
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--confirm", action="store_true",
+                    help="answer the gate of ssh_session_exec and ssh_pty_exec (P1-19, P4, P6a)")
     a = ap.parse_args()
     H = a.host
     sbx = a.sbx
     only = set(a.only.split(",")) if a.only else {"p1", "p2", "p3", "p4", "p5", "p6a"}
 
-    s = Server(a.binary)
+    s = Server(a.binary, confirm=a.confirm)
     n_sess_exec = 0
     try:
         if "p1" in only:

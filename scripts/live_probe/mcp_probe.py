@@ -6,14 +6,16 @@ cannot be exercised by a harness that spawns a server per case. Checks E01-E16
 (with sub-ids) print PASS/FAIL and the decisive fragment; the exit code is the
 number of FAILs.
 
-Read-only on the host except: E08 (`ssh_exec echo mrtr-ok`, executed only with
---confirm and only after the MRTR gate grants it), E14 (a session that runs
-`cd /tmp` then `pwd`, closed afterwards), E15 (a local tunnel on port 18022,
-closed afterwards) and E16 (`ssh_pty_exec echo pty-ok`). Nothing is written.
+Read-only on the host except: E08 (`ssh_exec echo mrtr-ok`), E14 (a session
+that runs `cd /tmp` then `pwd`, closed afterwards), E15 (a local tunnel on
+port 18022, closed afterwards) and E16 (`ssh_pty_exec echo pty-ok`). Nothing
+is written. `ssh_exec`, `ssh_session_exec` and `ssh_pty_exec` are destructive:
+their commands run only with --confirm and only after the gate grants them.
 
 Usage: mcp_probe.py BIN [--host raspberry] [--confirm]
 Without --confirm the gate is observed but never answered, so nothing runs
-through it. See the CONFIRM comment at E08 for the wire shape and its source."""
+through it: E08a, E14b and E16 then check that the gate asked. See the CONFIRM
+comment at E08 for the wire shape and its source."""
 import argparse
 import json
 import os
@@ -65,6 +67,15 @@ class Server:
     def tool(self, name, arguments):
         return self.call("tools/call", {"name": name, "arguments": arguments})
 
+    def destructive_tool(self, name, arguments, confirm):
+        """Calls a destructive tool. With `confirm` its gate is answered and
+        the answer to the confirmed call returned; otherwise the gate's own
+        answer is returned and nothing runs."""
+        gate = self.tool(name, arguments)
+        if not (confirm and is_gated(gate)):
+            return gate
+        return self.call("tools/call", confirmation(name, arguments, gate))
+
     def close(self):
         self.watchdog.cancel()
         self.p.stdin.close()
@@ -72,6 +83,27 @@ class Server:
             self.p.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.p.kill()
+
+
+def is_gated(msg):
+    """True when the server answered a tools/call with the confirmation of a
+    destructive tool instead of running it."""
+    return msg.get("result", {}).get("resultType") == "input_required"
+
+
+def confirmation(name, arguments, gate):
+    """The params that answer the gate of a destructive call, as E08 sends
+    them: the same name and arguments (the signed state binds them, key
+    order included), the gate's requestState, and an accepted
+    `confirm_destructive`."""
+    return {
+        "name": name,
+        "arguments": arguments,
+        "requestState": gate.get("result", {}).get("requestState"),
+        "inputResponses": {
+            "confirm_destructive": {"action": "accept", "content": {"confirm": True}}
+        },
+    }
 
 
 def text_of(msg):
@@ -145,15 +177,7 @@ def main():
         check("E08b", bool(gr.get("requestState")) and "confirm_destructive" in gr.get("inputRequests", {}),
               "gate payload carries requestState={} inputRequests keys={}".format(
                   bool(gr.get("requestState")), sorted(gr.get("inputRequests", {}))))
-        confirm_params = {
-            "name": "ssh_exec",
-            "arguments": GATE_ARGS,
-            "requestState": gr.get("requestState"),
-            "inputResponses": {
-                "confirm_destructive": {"action": "accept", "content": {"confirm": True}}
-            },
-        }
-        m2 = s.call("tools/call", confirm_params)
+        m2 = s.call("tools/call", confirmation("ssh_exec", GATE_ARGS, g))
         check("E08c", "mrtr-ok" in text_of(m2), text_of(m2) or json.dumps(m2)[:300])
 
     g2 = s.tool("mcp_call_tool", {"name": "ssh_exec", "arguments": {"host": H, "command": "true"}})
@@ -202,9 +226,13 @@ def main():
         # No `host` here: the session already carries it, and the tool declares
         # only session_id/command/timeout_seconds/max_output/sudo/sudo_user/
         # save_output — an undeclared `host` is rejected.
-        s.tool("ssh_session_exec", {"session_id": sid, "command": "cd /tmp"})
-        pwd = text_of(s.tool("ssh_session_exec", {"session_id": sid, "command": "pwd"}))
-        check("E14b", "/tmp" in pwd, f"session cwd retained -> {pwd}")
+        s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": "cd /tmp"}, a.confirm)
+        m = s.destructive_tool("ssh_session_exec", {"session_id": sid, "command": "pwd"}, a.confirm)
+        if a.confirm:
+            pwd = text_of(m)
+            check("E14b", "/tmp" in pwd, f"session cwd retained -> {pwd}")
+        else:
+            check("E14b", is_gated(m), "ssh_session_exec asks first; --confirm checks the cwd")
         lst = text_of(s.tool("ssh_session_list", {}))
         check("E14c", sid in lst, f"session_list -> {lst[:120]}")
         cl = s.tool("ssh_session_close", {"session_id": sid})
@@ -227,8 +255,12 @@ def main():
         cl = s.tool("ssh_tunnel_close", {"tunnel_id": tid})
         check("E15d", not cl.get("result", {}).get("isError"), f"tunnel_close -> {json.dumps(cl)[:120]}")
 
-    t = text_of(s.tool("ssh_pty_exec", {"host": H, "command": "echo pty-ok", "rows": 24, "cols": 80}))
-    check("E16", "pty-ok" in t, t)
+    m = s.destructive_tool("ssh_pty_exec", {"host": H, "command": "echo pty-ok", "rows": 24, "cols": 80}, a.confirm)
+    if a.confirm:
+        t = text_of(m)
+        check("E16", "pty-ok" in t, t)
+    else:
+        check("E16", is_gated(m), "ssh_pty_exec asks first; --confirm checks its output")
 
     s.close()
     print(f"\n{FAILS} FAIL(s)")
