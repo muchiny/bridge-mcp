@@ -7,7 +7,8 @@ ignore = [
     # Marvin Attack on RSA - timing sidechannel
     # Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
     # (russh 0.65 uses rsa 0.10.0, which is patched)
-    # Severity: 5.9 (medium) - not critical for CLI tool
+    # jsonwebtoken only verifies; psrp-rs decrypts once with each single-use key
+    # pair, so a PSRP server times one decryption per key (see deny.toml)
     # No patch on the rsa 0.9 line
     "RUSTSEC-2023-0071",
     # Timing leaks in crypto-bigint 0.5.5, pulled by jsonwebtoken -> p256/p384 0.13

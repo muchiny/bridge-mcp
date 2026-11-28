@@ -1394,6 +1394,15 @@ node-1   250m";
         assert!(tsv.lines().all(|line| line.matches('\t').count() == 1));
     }
 
+    /// A table read from a command's text: a backslash inside a
+    /// space-aligned cell is escaped in the TSV text of the tool.
+    #[test]
+    fn test_a_table_read_from_a_command_is_escaped_in_its_tsv() {
+        let output = "NAME    PATH\nweb     C:\\Windows\n";
+        let table = parse_columnar_output(output).expect("a table");
+        assert_eq!(table.to_tsv(), "NAME\tPATH\nweb\tC:\\\\Windows");
+    }
+
     #[test]
     fn test_to_tsv_escapes_the_header_once_it_is_uppercased() {
         let table = ParsedTable {

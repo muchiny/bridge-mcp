@@ -336,6 +336,10 @@ fn forbidden(message: &str) -> Response {
 /// with HTTP 503 to every protected request, surfacing the
 /// misconfiguration loudly instead of silently rejecting tokens with
 /// "Unknown JWT signing key" (FIND-006).
+///
+/// It applies neither `refuse_unsafe_bind` nor
+/// `refuse_unconfirmed_destructive`: [`serve`] checks the config before it
+/// serves, and is the entry point of the binary.
 pub fn build_router(server: Arc<McpServer>, config: HttpTransportConfig) -> Router {
     build_router_inner(
         server,
@@ -349,6 +353,8 @@ pub fn build_router(server: Arc<McpServer>, config: HttpTransportConfig) -> Rout
 /// Build the axum Router with a pre-built [`OAuthValidator`] installed
 /// as a request extension. Used by [`serve`] after the validator has
 /// been constructed at boot via [`super::oauth::build_validator_from_runtime`].
+/// Like [`build_router`], it checks neither the bind nor the confirmation
+/// policy: [`serve`] does.
 pub fn build_router_with_validator(
     server: Arc<McpServer>,
     config: HttpTransportConfig,
@@ -657,8 +663,8 @@ where
     //
     // **The HTTP teardown is NOT `McpServer::serve`'s**, and the difference
     // is wider than this line: nothing in this file closes a resource pool
-    // or starts the per-server cleanup loops, so a session or tunnel opened
-    // over HTTP is destroyed only by process exit, with no line at all.
+    // or starts the per-server cleanup loops, so an SSH session opened over
+    // HTTP is destroyed only by process exit, with no line at all.
     // This emission covers the commands that were running; it does not
     // cover that.
     //
@@ -4523,11 +4529,14 @@ mod tests {
     }
 
     /// `serve` reads the setting from the server and refuses before it
-    /// binds, on a loopback address too.
+    /// binds, on a loopback address too: the port it is given is held
+    /// here, so a refusal that came after the bind would be an
+    /// `AddrInUse`, not the setting.
     #[tokio::test]
     async fn serve_refuses_a_policy_that_confirms_nothing_without_oauth() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let cfg = HttpTransportConfig {
-            bind: "127.0.0.1:0".to_string(),
+            bind: held.local_addr().unwrap().to_string(),
             ..Default::default()
         };
         let mut cfg_main = crate::config::Config::default();

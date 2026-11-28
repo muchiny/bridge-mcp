@@ -1034,8 +1034,10 @@ Over HTTP a call names no file of the machine that runs the bridge either.
 `save_output` on any tool, `ssh_upload`, `ssh_download`, `ssh_sync`,
 `ssh_recording_replay`, `ssh_recording_verify` and an entry of
 `ssh_files_write` that gives a `local_path` are answered with a tool error,
-and nothing is run. Nor does it open a port: `ssh_tunnel_create`,
-`ssh_k8s_port_forward` and `ssh_traefik_introspect` are refused the same way.
+and nothing is run. The three tools that open a port, `ssh_tunnel_create`,
+`ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way;
+a command run by `ssh_exec_multi`, `ssh_session_exec` or `ssh_pty_exec` can
+still listen on a host, the bridge machine when a host entry names it.
 On stdio, on the daemon socket and in the CLI the caller is the user the
 bridge runs as, and these arguments and tools work as before.
 

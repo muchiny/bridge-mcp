@@ -559,8 +559,9 @@ fn a_filter_runs_in_the_filter_process_alone() {
 
 // ─── The config of a running server ────────────────────────────────
 
-/// The config file is watched by `McpServer::serve` alone (stdio and the
-/// daemon), never by the HTTP transport: `http::serve` checks the
+/// The config file is watched by `McpServer::serve` alone, for the stdio
+/// server (the daemon gives it no path), never by the HTTP transport:
+/// `http::serve` checks the
 /// confirmation policy once, at start (`refuse_unconfirmed_destructive`),
 /// and a reload could otherwise turn it off under a server that
 /// authenticates nobody. A file that starts a watcher joins this list in

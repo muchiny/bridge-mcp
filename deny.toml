@@ -28,10 +28,14 @@ version = 2
 yanked = "deny"
 # RUSTSEC-2023-0071: Marvin Attack on RSA - no patch on the rsa 0.9 line
 # Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
-# (russh 0.65 uses rsa 0.10.0, which is patched)
-# Safe for local use, timing attack requires network observation
+# (russh 0.65 uses rsa 0.10.0, which is patched). jsonwebtoken only verifies
+# signatures with a public key. psrp-rs decrypts the EncryptedSessionKey a PSRP
+# server sends (PKCS#1 v1.5) once per key pair it generates, the pair being
+# single use (runspace/pool.rs), so a server times one decryption per key
+# where the attack needs many against one key. Re-check if psrp-rs keeps a key
+# pair longer; remove once psrp-rs and jsonwebtoken are on a patched rsa.
 ignore = [
-    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — rsa 0.9.10 via jsonwebtoken and psrp-rs, no patch on 0.9 ; revue avant 2027-01-19
+    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — rsa 0.9.10 via jsonwebtoken (verify) and psrp-rs (one decryption per key), no patch on 0.9 ; revue avant 2027-01-19
     # Timing leaks in crypto-bigint 0.5.5 (secret-dependent branches). Only 0.5.5 is
     # concerned: 0.7.5 -> 0.7.6 (russh) is fixed in Cargo.lock. 0.5.5 comes from
     # jsonwebtoken 11.1.0 -> p256/p384 0.13, and the 0.5 line has no patch (the fix

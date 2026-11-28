@@ -18,9 +18,12 @@ correction is a breaking change on the wire.
 The three transports are now served by the official Rust SDK (`rmcp`), in
 place of the JSON-RPC layer this project wrote: reading and framing of
 messages, the per-request `_meta` envelope, the revision check, the dispatch
-of each method, cancellation. The tools, the security policy and what each
-transport lets a request do are as in 8.0.0, and a destructive tool is still
-refused over HTTP. What a client sees change is listed under Changed.
+of each method, cancellation. The tools and the security policy are as in
+8.0.0, and a destructive tool is still refused over HTTP. What a request may
+do over stdio and the daemon socket is unchanged; over HTTP it no longer
+names a file of the bridge machine or opens a port, and `serve-http` no
+longer starts with the confirmation of destructive tools off and OAuth
+disabled. What a client sees change is listed under Changed.
 
 ### Added
 
@@ -358,15 +361,17 @@ refused over HTTP. What a client sees change is listed under Changed.
   `jq_filter`, `columns` or `limit`, or page it with `ssh_output_fetch`;
   move a transfer to a client on stdio or to the CLI. The schemas listed
   over HTTP still declare these arguments. See Security.
-- **Breaking: over HTTP, a call opens no port.** `ssh_tunnel_create`,
-  `ssh_k8s_port_forward` and `ssh_traefik_introspect` are answered with a
-  tool error that names the argument of the port (`local_port`, `ports`,
-  `api_port`), whatever their arguments, and nothing is run.
+- **Breaking: over HTTP, the tools that open a port are refused.**
+  `ssh_tunnel_create`, `ssh_k8s_port_forward` and `ssh_traefik_introspect` are
+  answered with a tool error that names the argument of the port
+  (`local_port`, `ports`, `api_port`), whatever their arguments, and nothing
+  is run.
   `ssh_tunnel_list` and `ssh_tunnel_close` are served: the HTTP process
   holds no tunnel of another. Stdio, the daemon socket and the CLI are
   unchanged. Migration: open a tunnel or a port-forward from a client on
   stdio or from the CLI. tools/list over HTTP still lists the three tools.
-  See Security.
+  A command run by `ssh_exec_multi`, `ssh_session_exec` or `ssh_pty_exec`
+  can still listen on a host (TM-201). See Security.
 - **Breaking: a `jq_filter` or `yq_filter` reads its input and nothing of the
   process that runs it.** `env` and `halt` (and `halt_error`, which calls it)
   answer an error line saying they are not available in a filter of
@@ -697,9 +702,10 @@ refused over HTTP. What a client sees change is listed under Changed.
   local user; with `kubernetes`, `ssh_k8s_port_forward` and
   `ssh_traefik_introspect` ran a `kubectl port-forward` on the host, the
   bridge machine itself when a host entry names it. A request over HTTP
-  now opens none (see Changed; TM-104 and TM-804 of the threat model).
-  With a session, a tunnel still checks no destination. In 8.0.0 and
-  earlier.
+  is now refused these three tools (see Changed; TM-104 and TM-804 of the
+  threat model); a command of the exec tools that are not annotated
+  destructive can still listen (TM-201). With a session, a tunnel still
+  checks no destination. In 8.0.0 and earlier.
 - **A `jq_filter` read the environment of the bridge, and could end its
   process.** The filter of a tool's output runs inside the bridge with the
   standard library of jaq: `env` returned the environment of the process,
@@ -745,15 +751,18 @@ refused over HTTP. What a client sees change is listed under Changed.
   RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which jsonwebtoken and
   psrp-rs use (TM-603 of the threat model).
 - **A value could forge a column or a row of a TSV result.** The rows of
-  `output_format=tsv`, the text of every tool that answers a table
-  (`columns`, `limit` and the list tools) and `ssh_runbook_list` held each
-  value as it came: a tab in a value added a column, a line feed added a
-  row, so a remote host (a container name, a log field, a `kubectl` label)
-  or a runbook file could make the table the client reads say what it
-  chose. A tab, line feed, carriage return and backslash inside a value are
+  `output_format=tsv` and `ssh_runbook_list`, and the cells of the tables
+  that tools build from a command's text (`columns`, `limit` and the list
+  tools), held each value as it came: a tab in a value added a column, a
+  line feed added a row, so a remote host (a container name, a log field, a
+  `kubectl` label) or a runbook file could make the table the client reads
+  say what it chose. A tab, line feed, carriage return and backslash inside a value are
   now written `\t`, `\n`, `\r` and `\\`, as jq's `@tsv` writes them, by one
   writer (`domain::tsv`): an output of N values is N lines with one tab
-  fewer than it has cells (see Changed; TM-416 of the threat model).
+  fewer than it has cells (see Changed; TM-416 of the threat model). A
+  table read from a command's text is still cut into rows at each line
+  feed, and into columns at each tab when its header holds one, before
+  the writer sees a cell: the escaping covers what is inside a cell.
   `output_format=tsv` since 1.10.0, the tables since they exist.
 - **`serve-http` ran destructive tools for any caller with the confirmation
   policy off.** With `security.require_elicitation_on_destructive: false`
