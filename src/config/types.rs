@@ -1467,18 +1467,18 @@ fn default_ssh_config_path() -> String {
 /// Tool group activation configuration
 ///
 /// Allows enabling or disabling groups of tools to reduce the MCP context
-/// sent to the LLM. By default, all groups are enabled.
+/// sent to the LLM. By default only the groups in [`MINIMAL_DEFAULT_GROUPS`]
+/// are enabled (see [`Self::groups`]).
 ///
-/// Available groups (74 groups, 337 tools):
+/// Available groups (77 groups, 476 tools):
 ///
-/// Linux groups (59):
+/// Linux groups (62):
 /// - `core`: `ssh_exec`, `ssh_exec_multi`, `ssh_status`, `ssh_health`, `ssh_history`,
 ///   `ssh_output_fetch`
 /// - `file_transfer`: `ssh_upload`, `ssh_download`, `ssh_sync`
 /// - `file_ops`: `ssh_file_read`, `ssh_file_write`, `ssh_files_write`, `ssh_file_chmod`,
 ///   `ssh_file_chown`, `ssh_file_stat`, `ssh_file_diff`, `ssh_file_patch`, `ssh_file_template`
-/// - `sessions`: `ssh_session_create`, `ssh_session_exec`, `ssh_session_list`,
-///   `ssh_session_close`
+/// - `sessions`: `ssh_session_create`, `ssh_session_exec`, `ssh_session_list`, `ssh_session_close`
 /// - `directory`: `ssh_ls`, `ssh_find`
 /// - `monitoring`: `ssh_metrics`, `ssh_metrics_multi`, `ssh_tail`, `ssh_disk_usage`
 /// - `tunnels`: `ssh_tunnel_create`, `ssh_tunnel_list`, `ssh_tunnel_close`
@@ -1488,8 +1488,8 @@ fn default_ssh_config_path() -> String {
 /// - `systemd`: `ssh_service_status`, `ssh_service_start`, `ssh_service_stop`,
 ///   `ssh_service_restart`, `ssh_service_list`, `ssh_service_logs`, `ssh_service_enable`,
 ///   `ssh_service_disable`, `ssh_service_daemon_reload`
-/// - `systemd_timers`: `ssh_timer_list`, `ssh_timer_info`, `ssh_timer_enable`,
-///   `ssh_timer_disable`, `ssh_timer_trigger`
+/// - `systemd_timers`: `ssh_timer_list`, `ssh_timer_info`, `ssh_timer_enable`, `ssh_timer_disable`,
+///   `ssh_timer_trigger`
 /// - `firewall`: `ssh_firewall_status`, `ssh_firewall_list`, `ssh_firewall_allow`,
 ///   `ssh_firewall_deny`
 /// - `package`: `ssh_pkg_list`, `ssh_pkg_search`, `ssh_pkg_install`, `ssh_pkg_update`,
@@ -1497,19 +1497,19 @@ fn default_ssh_config_path() -> String {
 /// - `cron`: `ssh_cron_list`, `ssh_cron_add`, `ssh_cron_remove`
 /// - `user_management`: `ssh_user_list`, `ssh_user_info`, `ssh_user_add`, `ssh_user_modify`,
 ///   `ssh_user_delete`, `ssh_group_list`, `ssh_group_add`, `ssh_group_delete`
-/// - `storage`: `ssh_storage_lsblk`, `ssh_storage_df`, `ssh_storage_mount`,
-///   `ssh_storage_umount`, `ssh_storage_lvm`, `ssh_storage_fdisk`, `ssh_storage_fstab`
+/// - `storage`: `ssh_storage_lsblk`, `ssh_storage_df`, `ssh_storage_mount`, `ssh_storage_umount`,
+///   `ssh_storage_lvm`, `ssh_storage_fdisk`, `ssh_storage_fstab`
 /// - `journald`: `ssh_journal_query`, `ssh_journal_follow`, `ssh_journal_boots`,
 ///   `ssh_journal_disk_usage`
-/// - `security_modules`: `ssh_selinux_status`, `ssh_selinux_booleans`,
-///   `ssh_apparmor_status`, `ssh_apparmor_profiles`, `ssh_security_audit`
-/// - `backup`: `ssh_backup_create`, `ssh_backup_list`, `ssh_backup_restore`,
-///   `ssh_backup_snapshot`, `ssh_backup_verify`, `ssh_backup_schedule`
+/// - `security_modules`: `ssh_selinux_status`, `ssh_selinux_booleans`, `ssh_apparmor_status`,
+///   `ssh_apparmor_profiles`, `ssh_security_audit`
+/// - `backup`: `ssh_backup_create`, `ssh_backup_list`, `ssh_backup_restore`, `ssh_backup_snapshot`,
+///   `ssh_backup_verify`, `ssh_backup_schedule`
 /// - `network_equipment`: `ssh_net_equip_show_run`, `ssh_net_equip_show_interfaces`,
 ///   `ssh_net_equip_show_routes`, `ssh_net_equip_show_arp`, `ssh_net_equip_show_version`,
 ///   `ssh_net_equip_show_vlans`, `ssh_net_equip_config`, `ssh_net_equip_save`
-/// - `ldap`: `ssh_ldap_search`, `ssh_ldap_user_info`, `ssh_ldap_group_members`,
-///   `ssh_ldap_add`, `ssh_ldap_modify`
+/// - `ldap`: `ssh_ldap_search`, `ssh_ldap_user_info`, `ssh_ldap_group_members`, `ssh_ldap_add`,
+///   `ssh_ldap_modify`
 /// - `database`: `ssh_db_query`, `ssh_db_dump`, `ssh_db_restore`
 /// - `redis`: `ssh_redis_info`, `ssh_redis_cli`, `ssh_redis_keys`
 /// - `postgresql`: `ssh_postgresql_query`, `ssh_postgresql_status`
@@ -1523,7 +1523,25 @@ fn default_ssh_config_path() -> String {
 /// - `kubernetes`: `ssh_k8s_get`, `ssh_k8s_logs`, `ssh_k8s_describe`, `ssh_k8s_apply`,
 ///   `ssh_k8s_delete`, `ssh_k8s_rollout`, `ssh_k8s_scale`, `ssh_k8s_exec`, `ssh_k8s_top`,
 ///   `ssh_helm_list`, `ssh_helm_status`, `ssh_helm_upgrade`, `ssh_helm_install`,
-///   `ssh_helm_rollback`, `ssh_helm_history`, `ssh_helm_uninstall`
+///   `ssh_helm_rollback`, `ssh_helm_history`, `ssh_helm_uninstall`, `ssh_helm_dependency`,
+///   `ssh_helm_diff`, `ssh_helm_get`, `ssh_helm_lint`, `ssh_helm_plugin_list`, `ssh_helm_pull`,
+///   `ssh_helm_repo_add`, `ssh_helm_repo_list`, `ssh_helm_repo_remove`, `ssh_helm_repo_update`,
+///   `ssh_helm_search_repo`, `ssh_helm_show`, `ssh_helm_template`, `ssh_helm_test`,
+///   `ssh_k3s_addon_manifests`, `ssh_k3s_servicelb_status`, `ssh_k8s_api_resources`,
+///   `ssh_k8s_api_versions`, `ssh_k8s_auth_can_i`, `ssh_k8s_auth_reconcile`, `ssh_k8s_auth_whoami`,
+///   `ssh_k8s_cluster_info`, `ssh_k8s_connectivity_test`, `ssh_k8s_cordon`, `ssh_k8s_crashloops`,
+///   `ssh_k8s_create_configmap`, `ssh_k8s_create_secret`, `ssh_k8s_create_token`, `ssh_k8s_diff`,
+///   `ssh_k8s_dns_check`, `ssh_k8s_drain`, `ssh_k8s_endpoints`, `ssh_k8s_events`,
+///   `ssh_k8s_get_raw`, `ssh_k8s_healthz`, `ssh_k8s_ingress_describe`,
+///   `ssh_k8s_kubeconfig_generate`, `ssh_k8s_localpath_gc`, `ssh_k8s_localpath_inspect`,
+///   `ssh_k8s_metrics_server_check`, `ssh_k8s_networkpolicy`, `ssh_k8s_node_capacity`,
+///   `ssh_k8s_node_conditions`, `ssh_k8s_node_status`, `ssh_k8s_patch`, `ssh_k8s_pending`,
+///   `ssh_k8s_pod_health`, `ssh_k8s_port_forward`, `ssh_k8s_proxy_get`, `ssh_k8s_pvc_status`,
+///   `ssh_k8s_pvc_usage`, `ssh_k8s_rbac_create`, `ssh_k8s_rbac_diagnose`, `ssh_k8s_secret_decode`,
+///   `ssh_k8s_secret_export`, `ssh_k8s_secret_keys`, `ssh_k8s_service_describe`, `ssh_k8s_set`,
+///   `ssh_k8s_triage`, `ssh_k8s_uncordon`, `ssh_k8s_version`, `ssh_k8s_volume_expand`,
+///   `ssh_k8s_wait`, `ssh_k8s_watch`, `ssh_k8s_who_can`, `ssh_traefik_ingressroute`,
+///   `ssh_traefik_introspect`
 /// - `esxi`: `ssh_esxi_vm_list`, `ssh_esxi_vm_info`, `ssh_esxi_vm_power`, `ssh_esxi_snapshot`,
 ///   `ssh_esxi_host_info`, `ssh_esxi_datastore_list`, `ssh_esxi_network_list`
 /// - `nginx`: `ssh_nginx_status`, `ssh_nginx_test`, `ssh_nginx_reload`, `ssh_nginx_list_sites`
@@ -1532,11 +1550,19 @@ fn default_ssh_config_path() -> String {
 /// - `ansible`: `ssh_ansible_playbook`, `ssh_ansible_inventory`, `ssh_ansible_adhoc`,
 ///   `ssh_ansible_config`, `ssh_ansible_facts`, `ssh_ansible_lint`, `ssh_ansible_recap`,
 ///   `ssh_ansible_events`, `ssh_ansible_run_background`
-/// - `awx`: `ssh_awx_status`, `ssh_awx_templates`, `ssh_awx_template_detail`,
-///   `ssh_awx_job_launch`, `ssh_awx_job_status`, `ssh_awx_job_events`,
-///   `ssh_awx_job_summary`, `ssh_awx_job_stdout`, `ssh_awx_job_cancel`,
-///   `ssh_awx_inventories`, `ssh_awx_inventory_hosts`, `ssh_awx_project_sync`,
-///   `ssh_awx_job_follow`
+/// - `awx`: `ssh_awx_status`, `ssh_awx_templates`, `ssh_awx_template_detail`, `ssh_awx_job_launch`,
+///   `ssh_awx_job_status`, `ssh_awx_job_events`, `ssh_awx_job_summary`, `ssh_awx_job_stdout`,
+///   `ssh_awx_job_cancel`, `ssh_awx_inventories`, `ssh_awx_inventory_hosts`,
+///   `ssh_awx_project_sync`, `ssh_awx_job_follow`, `ssh_awx_activity`, `ssh_awx_adhoc_launch`,
+///   `ssh_awx_approval_approve`, `ssh_awx_approval_deny`, `ssh_awx_approval_detail`,
+///   `ssh_awx_approvals`, `ssh_awx_bulk_launch`, `ssh_awx_credentials`, `ssh_awx_host_create`,
+///   `ssh_awx_host_update`, `ssh_awx_inventory_groups`, `ssh_awx_inventory_source_sync`,
+///   `ssh_awx_inventory_sources`, `ssh_awx_job_event_detail`, `ssh_awx_job_relaunch`,
+///   `ssh_awx_jobs`, `ssh_awx_project_update_status`, `ssh_awx_project_update_stdout`,
+///   `ssh_awx_projects`, `ssh_awx_resolve`, `ssh_awx_schedule_set`, `ssh_awx_schedules`,
+///   `ssh_awx_workflow_approvals`, `ssh_awx_workflow_cancel`, `ssh_awx_workflow_failed_nodes`,
+///   `ssh_awx_workflow_launch`, `ssh_awx_workflow_nodes`, `ssh_awx_workflow_relaunch`,
+///   `ssh_awx_workflow_status`, `ssh_awx_workflow_templates`
 /// - `terraform`: `ssh_terraform_init`, `ssh_terraform_plan`, `ssh_terraform_apply`,
 ///   `ssh_terraform_state`, `ssh_terraform_output`
 /// - `vault`: `ssh_vault_status`, `ssh_vault_read`, `ssh_vault_list`, `ssh_vault_write`
@@ -1568,13 +1594,19 @@ fn default_ssh_config_path() -> String {
 /// - `templates`: `ssh_template_list`, `ssh_template_show`, `ssh_template_apply`,
 ///   `ssh_template_validate`, `ssh_template_diff`
 /// - `pty`: `ssh_pty_exec`, `ssh_pty_interact`, `ssh_pty_resize`
+/// - `cri`: `ssh_crictl_exec`, `ssh_crictl_images`, `ssh_crictl_info`, `ssh_crictl_inspect`,
+///   `ssh_crictl_logs`, `ssh_crictl_pods`, `ssh_crictl_ps`, `ssh_crictl_rmi`, `ssh_crictl_stats`
+/// - `k3s`: `ssh_k3s_cert_rotate`, `ssh_k3s_check_config`, `ssh_k3s_config_get`,
+///   `ssh_k3s_ctr_images`, `ssh_k3s_etcd_snapshot_list`, `ssh_k3s_etcd_snapshot_restore`,
+///   `ssh_k3s_etcd_snapshot_save`, `ssh_k3s_etcd_status`, `ssh_k3s_killall`,
+///   `ssh_k3s_kubeconfig_get`, `ssh_k3s_status`, `ssh_k3s_uninstall`, `ssh_k3s_upgrade`
 ///
 /// Windows groups (13):
-/// - `windows_services`: `ssh_win_service_status`, `ssh_win_service_start`,
-///   `ssh_win_service_stop`, `ssh_win_service_restart`, `ssh_win_service_list`,
-///   `ssh_win_service_enable`, `ssh_win_service_disable`, `ssh_win_service_config`
-/// - `windows_events`: `ssh_win_event_logs`, `ssh_win_event_query`,
-///   `ssh_win_event_sources`, `ssh_win_event_tail`, `ssh_win_event_export`
+/// - `windows_services`: `ssh_win_service_status`, `ssh_win_service_start`, `ssh_win_service_stop`,
+///   `ssh_win_service_restart`, `ssh_win_service_list`, `ssh_win_service_enable`,
+///   `ssh_win_service_disable`, `ssh_win_service_config`
+/// - `windows_events`: `ssh_win_event_logs`, `ssh_win_event_query`, `ssh_win_event_sources`,
+///   `ssh_win_event_tail`, `ssh_win_event_export`
 /// - `active_directory`: `ssh_ad_user_list`, `ssh_ad_user_info`, `ssh_ad_group_list`,
 ///   `ssh_ad_group_members`, `ssh_ad_computer_list`, `ssh_ad_domain_info`
 /// - `scheduled_tasks`: `ssh_schtask_list`, `ssh_schtask_info`, `ssh_schtask_run`,
@@ -1583,8 +1615,8 @@ fn default_ssh_config_path() -> String {
 ///   `ssh_win_firewall_allow`, `ssh_win_firewall_deny`, `ssh_win_firewall_remove`
 /// - `iis`: `ssh_iis_status`, `ssh_iis_list_sites`, `ssh_iis_list_pools`, `ssh_iis_start`,
 ///   `ssh_iis_stop`, `ssh_iis_restart`
-/// - `windows_updates`: `ssh_win_update_list`, `ssh_win_update_history`,
-///   `ssh_win_update_install`, `ssh_win_update_search`, `ssh_win_update_reboot`
+/// - `windows_updates`: `ssh_win_update_list`, `ssh_win_update_history`, `ssh_win_update_install`,
+///   `ssh_win_update_search`, `ssh_win_update_reboot`
 /// - `windows_perf`: `ssh_win_perf_cpu`, `ssh_win_perf_memory`, `ssh_win_perf_disk`,
 ///   `ssh_win_perf_network`, `ssh_win_perf_overview`, `ssh_win_disk_usage`
 /// - `hyperv`: `ssh_hyperv_vm_list`, `ssh_hyperv_vm_info`, `ssh_hyperv_vm_start`,
@@ -1592,12 +1624,12 @@ fn default_ssh_config_path() -> String {
 ///   `ssh_hyperv_host_info`, `ssh_hyperv_switch_list`
 /// - `windows_registry`: `ssh_reg_query`, `ssh_reg_set`, `ssh_reg_list`, `ssh_reg_export`,
 ///   `ssh_reg_delete`
-/// - `windows_features`: `ssh_win_feature_list`, `ssh_win_feature_info`,
-///   `ssh_win_feature_install`, `ssh_win_feature_remove`
+/// - `windows_features`: `ssh_win_feature_list`, `ssh_win_feature_info`, `ssh_win_feature_install`,
+///   `ssh_win_feature_remove`
 /// - `windows_network`: `ssh_win_net_adapters`, `ssh_win_net_ip`, `ssh_win_net_routes`,
 ///   `ssh_win_net_connections`, `ssh_win_net_ping`, `ssh_win_net_dns`
-/// - `windows_process`: `ssh_win_process_list`, `ssh_win_process_info`,
-///   `ssh_win_process_kill`, `ssh_win_process_top`, `ssh_win_process_by_name`
+/// - `windows_process`: `ssh_win_process_list`, `ssh_win_process_info`, `ssh_win_process_kill`,
+///   `ssh_win_process_top`, `ssh_win_process_by_name`
 ///
 /// Cross-platform groups (2):
 /// - `config`: `ssh_config_get`, `ssh_config_set`
@@ -1610,8 +1642,8 @@ pub struct ToolGroupsConfig {
     ///
     /// FIND-024 (audit 2026-05-09): unlisted groups are now treated as
     /// **disabled** unless they appear in [`MINIMAL_DEFAULT_GROUPS`]. The
-    /// previous semantics (unlisted = enabled) exposed all 75 groups /
-    /// 357 handlers out of the box, violating least-privilege for
+    /// previous semantics (unlisted = enabled) exposed every group out of the
+    /// box (75 groups / 357 handlers at the time), violating least-privilege for
     /// operators who only need a small subset (e.g. `docker` + `service`).
     ///
     /// The default value is an empty map; resolution falls through to

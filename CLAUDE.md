@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Bridge MCP (binary `bridge-mcp`, formerly MCP SSH Bridge / `mcp-ssh-bridge`) is a Rust MCP server that enables Claude Code to securely execute commands on air-gapped environments via SSH. JSON-RPC over stdio, strict security controls. **476 tools** across **77 groups** (62 Linux, 13 Windows, 2 cross-platform). Count source of truth: `.migration-baseline.json` (`python3 scripts/validate_baseline.py`).
+Bridge MCP (binary `bridge-mcp`, formerly MCP SSH Bridge / `mcp-ssh-bridge`) is a Rust MCP server that enables Claude Code to securely execute commands on air-gapped environments via SSH. JSON-RPC over stdio, strict security controls. **476 tools** across **77 groups** (62 Linux, 13 Windows, 2 cross-platform). Count source of truth: `.migration-baseline.json`. `python3 scripts/validate_baseline.py` recompares it to the code but re-runs `extract_tool_metadata.py`, which rewrites the git-tracked `scripts/tool_metadata.json`: check `git diff` afterwards.
 
 ## CLI-as-Tool Mode (Alternative to MCP)
 
@@ -16,9 +16,11 @@ invoking tools; do not re-derive it here.
 
 ## Build Commands
 
-`make ci` before every commit (fmt-check, lint, test, audit, typos). `make help` lists
-every target. `make install` builds with `RELEASE_FEATURES` (`full,winrm,psrp`) and
-refuses to install a binary that cannot load the local config or lacks `jq_filter`.
+`make ci` before every commit (`fmt-check lint lint-stable lint-no-default test doc-check
+audit deny typos markdownlint`, `Makefile` `ci:`). It is not the whole of CI: the Tests
+job also runs `make verify-install`. `make help` lists every target. `make install`
+builds with `RELEASE_FEATURES` (`full,winrm,psrp`) and refuses to install a binary that
+cannot load the local config or lacks `jq_filter`.
 
 ## Worktrees
 
@@ -63,7 +65,8 @@ CHANGELOG.md. The land-mines that must not wait for a lazy load:
   turn it on if you had it off.
 - **Destructive tools are gated in the CLI too**, not only over MCP: prompt on a
   terminal, exit 4 without one, `--yes` for scripts.
-- **`bridge-mcp tool` rejects arguments the tool does not declare** (exit 5) — a
-  typo'd argument used to return the full unreduced output instead.
+- **`bridge-mcp tool` rejects arguments the tool does not declare** (exit 1, like any
+  tool error; exit 5 is a malformed `key=value`) — a typo'd argument used to return the
+  full unreduced output instead.
 - **The destructive gate runs before the blacklist**, so a blacklisted command
   asks for confirmation and is then refused anyway (fails closed, known).
