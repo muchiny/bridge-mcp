@@ -78,7 +78,7 @@ being released for `X.Y.Z` (`2.2.0` for the first use of this file).
   major one: a row whose control or default changed since the previous tag is
   rewritten, not only pointed elsewhere. `cargo test --test threat_model_paths`
   — 5 passed.
-- [ ] RUSTSEC ignore lists still match and still hold the same entries (3 since 9.0.0: RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0543):
+- [ ] RUSTSEC ignore lists still match and still hold the same entries (4 since 9.0.0: RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0543, RUSTSEC-2026-0620):
   `diff <(grep -v '^[[:space:]]*#' deny.toml | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]+' | sort -u) <(grep -v '^[[:space:]]*#' .cargo/audit.toml | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]+' | sort -u)`
   — no output. Changing one file without the other turns one CI gate red while
   the other stays green.
