@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0] - 2026-12-05
+
+**9.0.0 is a major release because of its breaking changes on the wire, in tool
+confirmations and transport isolation, and in the library API.**
+
 The official MCP conformance suite (`@modelcontextprotocol/conformance`) now
 runs against the Streamable HTTP transport. Its first run found three places
 where this server did not follow revision 2026-07-28: a request with no
@@ -27,6 +32,21 @@ file of the bridge machine or opens a port, and `serve-http` no longer
 starts with the confirmation of destructive tools off and OAuth disabled.
 What a client sees change is listed under Changed.
 
+The count is 21 breaking entries under `### Changed` by the bar of 6.0.0
+(something that worked against 8.0.0 now needs a change): 16 wire/behaviour
+`Breaking:` bullets (16 tools annotated destructive, `serve-http` startup gate,
+TSV escaping, `Origin`-less HTTP requests, `server/discover` `_meta`,
+`initialize` `-32601`/`404`, `notifications/message` `logLevel`, Streamable
+HTTP on `rmcp`, stdio/daemon on `rmcp`, removed `tools/list` non-standard
+filters, per-user daemon socket/pidfile, same-user CLI daemon handoff, HTTP
+local-file refusal, HTTP port-opening refusal, `jq_filter`/`yq_filter`
+process-isolation builtins, and confined `filter-child` execution) and 5
+library-API breaking bullets (`jq_filter`/`yq_filter` async reduction,
+`elapsed_ms`, `Session`/`BridgeHandler`, `Principal`/`TaskStore`/`SessionContext`,
+and removal of the hand-written JSON-RPC layer). Additive features under
+`### Added`, internal hardening lints, bug fixes, and documentation updates are
+not counted.
+
 ### Added
 
 - **A threat model, `docs/threat-model.md`.** The threats at each trust
@@ -40,8 +60,8 @@ What a client sees change is listed under Changed.
   document names no longer exists, and when a row called mitigated names no
   test. `SECURITY.md` points to it and no longer says three things the code
   does not do: the confirmation of destructive tools is on by default, not
-  opt-in; the supported line is 8.x; a local path is checked for `..` and
-  nothing else.
+  opt-in; the supported line is the current major (`9.x` in this release); a
+  local path is checked for `..` and nothing else.
 - **An offline build kit: `make vendor`, `make vendor-verify` and
   `make vendor-check`.** `make vendor` writes every registry package of
   `Cargo.lock` to `vendor/` (about 0.8 GB, not committed).
@@ -150,7 +170,9 @@ What a client sees change is listed under Changed.
   Windows table is now `C:\\Windows`, and a filter that joined its own row
   with `join("\t")` under `output_format=tsv` now gets one cell, its tab
   written `\t`. The text of a nested array or object in a cell is escaped
-  the same way, so one rule reads every cell back.
+  the same way, so one rule reads every cell back. Migration: unescape `\t`,
+  `\n`, `\r` and `\\` when parsing TSV cells, and return structured rows
+  instead of `join("\t")` under `output_format=tsv`.
 - **Breaking: on the HTTP transport, a request with no `Origin` header is no
   longer refused.** In 8.0.0 and earlier it got `403 Missing Origin header`, so a
   client that is not a browser had to invent one. The revision asks for a
@@ -346,6 +368,10 @@ What a client sees change is listed under Changed.
     8.0.0 wrote an empty `"params": {}` beside the method: the revision
     makes the member optional, and the SDK's model does not write one that
     holds nothing.
+
+  Migration: send spec-valid string or integer `id` values, read `progress`
+  and `total` as JSON numbers, and open a second subscription if watching more
+  than 1024 resources.
 - **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
   and `group` in its params**, three filters outside the protocol that were
   never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
@@ -413,7 +439,8 @@ What a client sees change is listed under Changed.
   bridge-mcp, where they returned the environment of the bridge and ended
   its process; `stderr` and `debug` pass their input on and write nothing to
   the log. Every other filter of jaq runs as before. On every transport and
-  in the CLI. See Security.
+  in the CLI. Migration: pass needed values through tool arguments instead of
+  reading process environment variables from a filter. See Security.
 - **Breaking: a `jq_filter` or `yq_filter` runs in a process of its own, with
   bounds.** The bridge starts its own executable as `bridge-mcp filter-child`
   (hidden, not a stable interface; on Linux `ps -o comm` names it `exe`) for
@@ -647,6 +674,13 @@ What a client sees change is listed under Changed.
   `result` nor `error`, which the revision requires. The two are read
   together, and a task that has expired is `-32602` (Task not found), as on
   the next poll. In 8.0.0 and earlier.
+- **Shell scripts use `[[ ... ]]` conditional tests and docs match the 476-tool
+  inventory.** `scripts/check-github-org.sh`, `scripts/probe_installed_binary.sh`
+  and `scripts/conformance.sh` replace POSIX `[ ... ]` conditionals with
+  `[[ ... ]]`, closing the three SonarQube Cloud `shell:S7688` reliability
+  findings; `Cargo.toml` drops the redundant `homepage` field flagged by
+  Cargo 1.100; `CLAUDE.md` and `ToolGroupsConfig` rustdoc match the 77 groups /
+  476 tools inventory and current `make ci` gates.
 
 ### Security
 
@@ -778,13 +812,20 @@ What a client sees change is listed under Changed.
   - kube and kube-client 4.2.0 to 4.2.1 (RUSTSEC-2026-0600, in the
     `openssl-tls` connector; the bridge builds kube with `rustls-tls`);
   - url 2.5.8 to 2.5.9 (RUSTSEC-2026-0592, `Url::origin` on a nested `blob:`
-    URL; the bridge calls it nowhere, its dependencies may).
+    URL; the bridge calls it nowhere, its dependencies may);
+  - curve25519-dalek 5.0.0 to 5.1.0 (RUSTSEC-2026-0620, AVX-512 scalar
+    multiplication bug, via `russh` / `ed25519-dalek` 3);
+  - pin-project-lite 0.2.17 (yanked) to 0.2.19 (also updated in
+    `fuzz/Cargo.lock`, with `supply-chain/config.toml` exemptions synced).
 
   chrono has no patched version (RUSTSEC-2026-0543, unmaintained, no known
   flaw): it is in the ignore lists of `deny.toml` and `.cargo/audit.toml`
   until 2027-01-27, because rmcp, russh-sftp and schemars use it as well.
-  RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which jsonwebtoken and
-  psrp-rs use (TM-603 of the threat model).
+  RUSTSEC-2026-0620 is ignored until 2027-02-05 for curve25519-dalek 4.1.3
+  (pulled by `jsonwebtoken` 11.1.0 -> `ed25519-dalek` 2.2.0; no patch on 4.x,
+  nightly-only AVX-512 backend, and unreachable because `oauth.rs` only
+  verifies RSA JWTs). RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which
+  jsonwebtoken and psrp-rs use (TM-603 of the threat model).
 - **A value could forge a column or a row of a TSV result.** The rows of
   `output_format=tsv` and `ssh_runbook_list`, and the cells of the tables
   that tools build from a command's text (`columns`, `limit` and the list
@@ -7686,7 +7727,8 @@ This release marks the first stable version of MCP SSH Bridge with a completely 
 - Hexagonal architecture (ports & adapters)
 - Extensible tool handler registry (Open/Closed principle)
 
-[Unreleased]: https://github.com/muchiny/bridge-mcp/compare/v8.0.0...HEAD
+[Unreleased]: https://github.com/muchiny/bridge-mcp/compare/v9.0.0...HEAD
+[9.0.0]: https://github.com/muchiny/bridge-mcp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/muchiny/bridge-mcp/compare/v7.0.0...v8.0.0
 [7.0.0]: https://github.com/muchiny/bridge-mcp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/muchiny/bridge-mcp/compare/v5.0.1...v6.0.0
