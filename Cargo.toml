@@ -115,7 +115,7 @@ tokio-util = "0.7"
 #   server        - `ServerHandler`, the serve loop, any AsyncRead/AsyncWrite
 #   transport-io  - stdio
 # The Streamable HTTP server transport is added by this crate's `http` feature.
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 
 # Utils
 regex = "1"
