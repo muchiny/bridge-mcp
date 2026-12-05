@@ -16,7 +16,7 @@ set -uo pipefail
 BIN="${1:-$HOME/.local/bin/bridge-mcp}"
 fail=0
 
-if [ ! -x "$BIN" ]; then
+if [[ ! -x "$BIN" ]]; then
     echo "probe: no executable at $BIN" >&2
     exit 1
 fi
@@ -72,7 +72,7 @@ else
     fail=1
 fi
 
-if [ "$fail" -eq 0 ]; then
+if [[ "$fail" -eq 0 ]]; then
     echo "all probes passed: $BIN carries the 2.2.0 behaviour"
 else
     echo "STALE BINARY at $BIN - rebuild with: CARGO_BUILD_JOBS=2 make install" >&2

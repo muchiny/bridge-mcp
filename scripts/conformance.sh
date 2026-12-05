@@ -53,7 +53,7 @@ fail() {
 for tool in node npm curl awk; do
   command -v "$tool" >/dev/null 2>&1 || fail "${tool} is not installed"
 done
-[ -x "$bin" ] || fail "no executable at ${bin} (build it: cargo build --locked --features http)"
+[[ -x "$bin" ]] || fail "no executable at ${bin} (build it: cargo build --locked --features http)"
 bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
 
 # Every entry of the baseline must be justified. The suite's format has no
@@ -84,7 +84,7 @@ awk '
 # else means something is listening.
 probe=0
 curl -s -o /dev/null --max-time 2 "http://127.0.0.1:${port}/health" || probe=$?
-[ "$probe" -eq 7 ] ||
+[[ "$probe" -eq 7 ]] ||
   fail "something already listens on 127.0.0.1:${port}; stop it or set CONFORMANCE_PORT"
 
 work=""
@@ -95,18 +95,18 @@ cleanup() {
   status=$?
   # A second signal must not cut the cleanup short.
   trap '' INT TERM
-  if [ -n "$server_pid" ]; then
+  if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
-  if [ "$status" -ne 0 ] && [ -n "$out" ] && [ -f "${out}/server.log" ]; then
+  if [[ "$status" -ne 0 && -n "$out" && -f "${out}/server.log" ]]; then
     echo "--- server log (last 40 lines) ---" >&2
     tail -n 40 "${out}/server.log" >&2
   fi
-  if [ -n "$work" ]; then
+  if [[ -n "$work" ]]; then
     # The results stay when the caller asked for them (they are outside the
     # work directory) and when the run failed; the rest is scratch.
-    if [ -n "${CONFORMANCE_OUT:-}" ] || [ "$status" -eq 0 ]; then
+    if [[ -n "${CONFORMANCE_OUT:-}" || "$status" -eq 0 ]]; then
       rm -rf "${work:?}"
     else
       rm -rf "${work:?}/home" "${work:?}/suite" "${work:?}/config.yaml"
@@ -136,7 +136,7 @@ cp "${suite}/package.json" "${suite}/package-lock.json" "${work}/suite/"
 node_env=("PATH=${PATH}" "HOME=${work}/home")
 for name in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy \
   NODE_EXTRA_CA_CERTS SSL_CERT_FILE; do
-  if [ -n "${!name:-}" ]; then
+  if [[ -n "${!name:-}" ]]; then
     node_env+=("${name}=${!name}")
   fi
 done
@@ -174,7 +174,7 @@ for _ in $(seq 1 120); do
   fi
   sleep 0.5
 done
-[ -n "$ready" ] || fail "the server does not answer on http://127.0.0.1:${port}/health"
+[[ -n "$ready" ]] || fail "the server does not answer on http://127.0.0.1:${port}/health"
 
 cd "${work}/suite"
 suite_status=0
