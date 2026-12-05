@@ -12,7 +12,6 @@ license = "MIT"
 repository = "https://github.com/muchiny/bridge-mcp"
 keywords = ["mcp", "ssh", "model-context-protocol", "devops", "automation"]
 categories = ["command-line-utilities", "network-programming"]
-homepage = "https://github.com/muchiny/bridge-mcp"
 readme = "README.md"
 documentation = "https://docs.rs/bridge-mcp"
 
