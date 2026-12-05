@@ -5,6 +5,7 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use crate::error::BridgeError;
+use crate::kernel::convert::{f64_to_u64, u64_to_f64};
 
 /// Configuration for retry behavior
 ///
@@ -71,7 +72,6 @@ impl RetryConfig {
     }
 
     /// Calculate delay for a given attempt number (0-indexed)
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn delay_for_attempt(&self, attempt: u32) -> Duration {
         if attempt == 0 {
             return Duration::ZERO;
@@ -79,15 +79,14 @@ impl RetryConfig {
 
         // Safe: attempt is at least 1, so exponent is non-negative
         let exponent = attempt.saturating_sub(1);
-        // Safe: initial_delay_ms is typically small (< 2^52), so no precision loss in practice
-        #[expect(clippy::cast_precision_loss)]
-        let base_delay = (self.initial_delay_ms as f64)
+        // A delay in milliseconds is exact as a float up to 2^53, which is
+        // 285,000 years.
+        let base_delay = u64_to_f64(self.initial_delay_ms)
             * self
                 .backoff_multiplier
                 .powi(i32::try_from(exponent).unwrap_or(i32::MAX));
 
-        #[expect(clippy::cast_precision_loss)]
-        let capped_delay = base_delay.min(self.max_delay_ms as f64);
+        let capped_delay = base_delay.min(u64_to_f64(self.max_delay_ms));
 
         // Add jitter
         let jitter_range = capped_delay * self.jitter;
@@ -98,10 +97,9 @@ impl RetryConfig {
         };
 
         // Ensure final delay stays within [0, max_delay_ms]
-        #[expect(clippy::cast_precision_loss)]
-        let final_delay = (capped_delay + jitter).clamp(0.0, self.max_delay_ms as f64);
+        let final_delay = (capped_delay + jitter).clamp(0.0, u64_to_f64(self.max_delay_ms));
 
-        Duration::from_millis(final_delay as u64)
+        Duration::from_millis(f64_to_u64(final_delay))
     }
 }
 
@@ -202,12 +200,17 @@ where
     let mut attempt: u32 = 0;
 
     loop {
+        // 1-based number of this attempt. `attempt < max_attempts <= u32::MAX` on every
+        // pass (the last attempt returns below before `attempt` is advanced), so the
+        // saturation is never reached.
+        let attempt_number = attempt.saturating_add(1);
+
         // Wait before retry (except first attempt)
         let delay = config.delay_for_attempt(attempt);
         if !delay.is_zero() {
             debug!(
                 operation = %operation_name,
-                attempt = attempt + 1,
+                attempt = attempt_number,
                 delay_ms = delay.as_millis(),
                 "Retrying after delay"
             );
@@ -219,17 +222,17 @@ where
                 if attempt > 0 {
                     debug!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         "Operation succeeded after retry"
                     );
                 }
                 return Ok(result);
             }
             Err(e) => {
-                let is_last_attempt = attempt + 1 >= max_attempts;
+                let is_last_attempt = attempt_number >= max_attempts;
                 warn!(
                     operation = %operation_name,
-                    attempt = attempt + 1,
+                    attempt = attempt_number,
                     max_attempts = max_attempts,
                     error = %e,
                     "Operation failed"
@@ -237,7 +240,7 @@ where
                 if is_last_attempt {
                     return Err(e);
                 }
-                attempt += 1;
+                attempt = attempt_number;
             }
         }
     }
@@ -273,12 +276,17 @@ where
     let mut attempt: u32 = 0;
 
     loop {
+        // 1-based number of this attempt. `attempt < max_attempts <= u32::MAX` on every
+        // pass (the last attempt returns below before `attempt` is advanced), so the
+        // saturation is never reached.
+        let attempt_number = attempt.saturating_add(1);
+
         // Wait before retry (except first attempt)
         let delay = config.delay_for_attempt(attempt);
         if !delay.is_zero() {
             debug!(
                 operation = %operation_name,
-                attempt = attempt + 1,
+                attempt = attempt_number,
                 delay_ms = delay.as_millis(),
                 "Retrying after delay"
             );
@@ -290,29 +298,29 @@ where
                 if attempt > 0 {
                     debug!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         "Operation succeeded after retry"
                     );
                 }
                 return Ok(result);
             }
             Err(e) => {
-                let is_last_attempt = attempt + 1 >= max_attempts;
+                let is_last_attempt = attempt_number >= max_attempts;
                 let should_retry_this = !is_last_attempt && should_retry(&e);
 
                 if should_retry_this {
                     warn!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         max_attempts = max_attempts,
                         error = %e,
                         "Operation failed, will retry"
                     );
-                    attempt += 1;
+                    attempt = attempt_number;
                 } else {
                     warn!(
                         operation = %operation_name,
-                        attempt = attempt + 1,
+                        attempt = attempt_number,
                         error = %e,
                         "Operation failed, not retrying"
                     );

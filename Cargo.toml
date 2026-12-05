@@ -12,7 +12,6 @@ license = "MIT"
 repository = "https://github.com/muchiny/bridge-mcp"
 keywords = ["mcp", "ssh", "model-context-protocol", "devops", "automation"]
 categories = ["command-line-utilities", "network-programming"]
-homepage = "https://github.com/muchiny/bridge-mcp"
 readme = "README.md"
 documentation = "https://docs.rs/bridge-mcp"
 
@@ -26,7 +25,13 @@ ignored = ["hyper-util", "tower"]
 [features]
 default = ["cli"]
 cli = ["dep:clap", "dep:clap_complete"]
-http = ["dep:axum", "dep:tower", "dep:tower-http", "dep:hyper-util", "dep:tokio-stream"]
+http = [
+    "dep:axum",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:hyper-util",
+    "rmcp/transport-streamable-http-server",
+]
 mimalloc = ["dep:mimalloc"]
 
 # Protocol adapters (Tier 1)
@@ -78,7 +83,7 @@ subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "net", "process", "time", "fs", "io-std", "macros", "sync", "signal"] }
 
 # SSH
-russh = "0.64"
+russh = "0.65.4"
 russh-sftp = "3.0"
 
 # Serialization
@@ -101,11 +106,28 @@ clap_complete = { version = "4.5", optional = true }
 # Tokio utilities (CancellationToken for ssh_exec_multi)
 tokio-util = "0.7"
 
+# The official Rust SDK for MCP: it owns the wire (JSON-RPC framing, the
+# per-request `_meta` envelope, version negotiation, the transports). Pinned
+# exactly, like the other MCP servers of this workspace: a protocol revision
+# lands in a minor release, and the conformance run must be redone with it.
+# No default features: `macros` (the `#[tool]` derive) is not used here, the
+# 476 tools are registered through this crate's own inventory.
+#   server        - `ServerHandler`, the serve loop, any AsyncRead/AsyncWrite
+#   transport-io  - stdio
+# The Streamable HTTP server transport is added by this crate's `http` feature.
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+
 # Utils
 regex = "1"
 aho-corasick = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 dirs = "7"
+# The user a process runs as, a signal to a process, and `O_NOFOLLOW`: what the
+# daemon socket and its pid file ask of the system; the resource limits a filter
+# child sets on itself and the signal that ended it (`src/os.rs`, the one file
+# that names this crate). The version russh and tokio-serial already bring, so
+# the lock file gains no crate.
+nix = { version = "0.31.3", default-features = false, features = ["fs", "resource", "signal", "user"] }
 tokio-socks = "0.5"
 async-trait = "0.1"
 sha2 = "0.11"
@@ -124,7 +146,6 @@ axum = { version = "0.8", features = ["json"], optional = true }
 tower = { version = "0.5", optional = true }
 tower-http = { version = "0.7", features = ["cors", "limit", "timeout", "request-id", "sensitive-headers"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
-tokio-stream = { version = "0.1", optional = true }
 
 # Alternative allocator (optional, recommended for musl builds)
 mimalloc = { version = "0.1", default-features = false, optional = true }
@@ -178,6 +199,8 @@ tracing-test = "0.2"
 proptest = "1"
 insta = { version = "1", features = ["json", "yaml"] }
 base64 = "0.23"
+# reads the event stream of `subscriptions/listen` frame by frame in the HTTP transport tests
+tokio-stream = "0.1"
 
 [[bench]]
 name = "validator_bench"
@@ -228,6 +251,8 @@ debug = "none"
 unsafe_code = "forbid"
 # 330 items need docs — enable progressively per-module
 missing_docs = "allow"
+# `#[cfg(kani)]` holds the proofs of src/kernel; only Kani sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 # Correctness
@@ -253,4 +278,18 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+# Hardened lints: a warning here, an error in CI and in `make lint` by
+# `-D warnings`. An exception is an `#[expect(clippy::…, reason = "…")]` on
+# the item, never an `allow` here.
+todo = "warn"
+as_conversions = "warn"
+# An index or a range into a slice, an array or a vector panics when it is
+# out of range, and so does a division by zero: the release binary aborts on
+# a panic. An overflow panics in a debug or test build and wraps without a
+# word in the release one. Fields are taken by slice pattern, `get`,
+# `split_once`, `split_at_checked`; sums and differences are `saturating_*`
+# or `checked_*`.
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
 

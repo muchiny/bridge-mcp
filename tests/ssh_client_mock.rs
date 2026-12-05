@@ -256,7 +256,7 @@ async fn forward_tcp_connection_round_trips_without_duplicated_prefix() {
     // `maximum_packet_size` is far smaller than this), so `poll_write` gets
     // called more than once — a minimal single-write test would never
     // exercise the loop at all, fixed or not.
-    let payload: Vec<u8> = (0..64u32 * 1024).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0..251u8).cycle().take(64 * 1024).collect();
 
     let (forward_result, io_result) = tokio::join!(
         client.forward_tcp_connection(tunnel_side, "echo-target", 4242),

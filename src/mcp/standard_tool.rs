@@ -22,9 +22,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::config::{HostConfig, OsType, ShellType};
+use crate::config::{HostConfig, LimitsConfig, OsType, ShellType};
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{u64_to_usize, usize_to_u64};
 use crate::mcp::protocol::ToolCallResult;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::ssh::{is_retryable_error_for, with_retry_if};
@@ -839,16 +840,21 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         let raw_output = response.stdout.clone();
         let mut jq_was_applied = false;
         if response.exit_code == 0 && !dr.is_empty() {
-            jq_was_applied = apply_reduction(&mut response.stdout, &dr, T::OUTPUT_KIND)?;
+            jq_was_applied = apply_reduction(
+                &mut response.stdout,
+                &dr,
+                T::OUTPUT_KIND,
+                &ctx.config.limits,
+            )
+            .await?;
         }
 
         let post_reduction_chars = response.stdout.len();
 
         // Step 15: Truncate stdout for display
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output()
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
         let truncated_stdout = truncate_output_with_cache(
             &response.stdout,
             max_chars,
@@ -878,8 +884,8 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         if let Some(ref metrics) = ctx.metrics {
             let truncated = truncated_stdout.len() < post_reduction_chars;
             metrics.record_pipeline_stats(
-                raw_chars as u64,
-                post_reduction_chars as u64,
+                usize_to_u64(raw_chars),
+                usize_to_u64(post_reduction_chars),
                 truncated,
                 &format!("{:?}", T::OUTPUT_KIND),
                 &dr.used_params(),
@@ -913,8 +919,7 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
         // Record telemetry fields for this successful execution.
         let span = tracing::Span::current();
         span.record("exit_code", response.exit_code);
-        #[allow(clippy::cast_possible_truncation)]
-        span.record("bytes_out", post_reduction_chars as u64);
+        span.record("bytes_out", usize_to_u64(post_reduction_chars));
 
         // Step 18c: Fallback — populate structured_content from App data if
         // structured() returned None (backward-compat with App-based tools).
@@ -975,11 +980,15 @@ impl<T: StandardTool> ToolHandler for StandardToolHandler<T> {
 ///
 /// Returns `true` if `jq_filter` or `yq_filter` was applied (used by the
 /// caller to skip post-processing steps that would duplicate filtering).
+///
+/// A filter runs in a child process bounded by `limits`
+/// (`crate::filter_process`), so this awaits it.
 #[allow(clippy::unnecessary_wraps)]
-pub fn apply_reduction(
+pub async fn apply_reduction(
     stdout: &mut String,
     dr: &crate::domain::data_reduction::DataReductionArgs,
     kind: crate::domain::output_kind::OutputKind,
+    limits: &LimitsConfig,
 ) -> Result<bool> {
     use crate::domain::output_kind::OutputKind;
 
@@ -987,7 +996,7 @@ pub fn apply_reduction(
 
     match kind {
         OutputKind::Json => {
-            jq_applied = try_apply_jq(stdout, dr)?;
+            jq_applied = try_apply_jq(stdout, dr, limits).await?;
             if !jq_applied {
                 try_apply_json_limit(stdout, dr);
             }
@@ -996,15 +1005,15 @@ pub fn apply_reduction(
             try_apply_tabular_reduction(stdout, dr);
         }
         OutputKind::Yaml => {
-            jq_applied = try_apply_yq(stdout, dr)?;
+            jq_applied = try_apply_yq(stdout, dr, limits).await?;
             if !jq_applied {
                 try_apply_yaml_limit(stdout, dr);
             }
         }
         OutputKind::Auto => {
-            jq_applied = try_apply_jq(stdout, dr)?;
+            jq_applied = try_apply_jq(stdout, dr, limits).await?;
             if !jq_applied {
-                jq_applied = try_apply_yq(stdout, dr)?;
+                jq_applied = try_apply_yq(stdout, dr, limits).await?;
             }
             if !jq_applied {
                 let head = stdout.trim_start();
@@ -1039,18 +1048,18 @@ pub fn apply_reduction(
 /// # Errors
 ///
 /// Everything [`apply_reduction`] returns.
-pub fn apply_reduction_recorded(
+pub async fn apply_reduction_recorded(
     ctx: &ToolContext,
     stdout: &mut String,
     dr: &crate::domain::data_reduction::DataReductionArgs,
     kind: crate::domain::output_kind::OutputKind,
 ) -> Result<bool> {
     let before = stdout.len();
-    let applied = apply_reduction(stdout, dr, kind)?;
+    let applied = apply_reduction(stdout, dr, kind, &ctx.config.limits).await?;
     if let Some(metrics) = &ctx.metrics {
         metrics.record_pipeline_stats(
-            before as u64,
-            stdout.len() as u64,
+            usize_to_u64(before),
+            usize_to_u64(stdout.len()),
             false,
             &format!("{kind:?}"),
             &dr.used_params(),
@@ -1061,9 +1070,8 @@ pub fn apply_reduction_recorded(
 
 /// `limit` after a jq/yq filter: keep the first `limit` result lines. In
 /// JSON output each result is exactly one line (a compact JSON value), so a
-/// line cap is a result cap. In TSV mode each result is normally one row,
-/// but a cell holding a literal newline splits into extra lines, so the cap
-/// can cut a multi-line result short instead of dropping it whole. Without a
+/// line cap is a result cap. In TSV mode each result is one row too: a line
+/// break inside a value is written `\n` (`crate::domain::tsv`). Without a
 /// filter, `limit` is handled by `try_apply_json_limit`, `try_apply_yaml_limit`
 /// and the tabular path instead.
 ///
@@ -1078,25 +1086,48 @@ fn cap_filter_results(stdout: &mut String, limit: Option<u64>) {
     *stdout = kept.join("\n");
 }
 
+/// The format of the outputs of a filter: TSV rows when `output_format=tsv`.
+#[cfg(feature = "jq")]
+fn filter_format(
+    dr: &crate::domain::data_reduction::DataReductionArgs,
+) -> crate::domain::jq_filter::Format {
+    if dr.wants_tsv() {
+        crate::domain::jq_filter::Format::Tsv
+    } else {
+        crate::domain::jq_filter::Format::Json
+    }
+}
+
 /// Try to apply a `yq_filter` to stdout. Returns `true` if applied.
 ///
 /// Parses the YAML stdout to a generic value tree, then runs the jaq engine
-/// (with optional TSV serialization).
+/// (with optional TSV serialization), in a child process.
 #[allow(clippy::unnecessary_wraps)]
-fn try_apply_yq(
+#[cfg_attr(
+    not(feature = "jq"),
+    expect(
+        clippy::unused_async,
+        reason = "a filter runs only with the jq feature"
+    )
+)]
+async fn try_apply_yq(
     stdout: &mut String,
     dr: &crate::domain::data_reduction::DataReductionArgs,
+    limits: &LimitsConfig,
 ) -> Result<bool> {
-    let _ = &(&stdout, &dr);
+    let _ = &(&stdout, &dr, &limits);
 
     #[cfg(feature = "jq")]
     if let Some(ref filter) = dr.yq_filter {
         let before = stdout.len();
-        *stdout = if dr.wants_tsv() {
-            crate::domain::yq_filter::apply_yq_filter_tsv(stdout, filter)?
-        } else {
-            crate::domain::yq_filter::apply_yq_filter(stdout, filter)?
-        };
+        *stdout = crate::filter_process::run_filter(
+            crate::filter_process::Engine::Yq,
+            stdout,
+            filter,
+            filter_format(dr),
+            limits,
+        )
+        .await?;
         cap_filter_results(stdout, dr.limit);
         tracing::debug!(
             before_chars = before,
@@ -1114,22 +1145,34 @@ fn try_apply_yq(
 /// Try to apply a `jq_filter` to stdout. Returns `true` if applied.
 ///
 /// When `output_format="tsv"` is set, results are emitted as tab-separated
-/// values instead of JSON for maximum token efficiency.
+/// values instead of JSON for maximum token efficiency. The filter runs in a
+/// child process.
 #[allow(clippy::unnecessary_wraps)]
-fn try_apply_jq(
+#[cfg_attr(
+    not(feature = "jq"),
+    expect(
+        clippy::unused_async,
+        reason = "a filter runs only with the jq feature"
+    )
+)]
+async fn try_apply_jq(
     stdout: &mut String,
     dr: &crate::domain::data_reduction::DataReductionArgs,
+    limits: &LimitsConfig,
 ) -> Result<bool> {
-    let _ = &(&stdout, &dr);
+    let _ = &(&stdout, &dr, &limits);
 
     #[cfg(feature = "jq")]
     if let Some(ref filter) = dr.jq_filter {
         let before = stdout.len();
-        *stdout = if dr.wants_tsv() {
-            crate::domain::jq_filter::apply_jq_filter_tsv(stdout, filter)?
-        } else {
-            crate::domain::jq_filter::apply_jq_filter(stdout, filter)?
-        };
+        *stdout = crate::filter_process::run_filter(
+            crate::filter_process::Engine::Jq,
+            stdout,
+            filter,
+            filter_format(dr),
+            limits,
+        )
+        .await?;
         cap_filter_results(stdout, dr.limit);
         tracing::debug!(
             before_chars = before,
@@ -1295,7 +1338,7 @@ fn cap_yaml_documents(text: &str, limit: usize) -> Option<String> {
             if documents_started >= limit {
                 return Some(out);
             }
-            documents_started += 1;
+            documents_started = documents_started.saturating_add(1);
         } else if documents_started == 0 {
             let t = line.trim();
             if !t.is_empty() && !t.starts_with('#') {
@@ -1318,32 +1361,36 @@ fn cap_yaml_documents(text: &str, limit: usize) -> Option<String> {
 fn cap_yaml_single_doc_items(text: &str, limit: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let is_top_key_only = |l: &str| {
-        let t = l.trim_end();
-        t.ends_with(':') && !t.starts_with([' ', '-', '#']) && !t[..t.len() - 1].contains(' ')
+        l.trim_end()
+            .strip_suffix(':')
+            .is_some_and(|key| !key.starts_with([' ', '-', '#']) && !key.contains(' '))
     };
-    let starts: Vec<usize> = (0..lines.len().saturating_sub(1))
-        .filter(|&i| is_top_key_only(lines[i]) && lines[i + 1].starts_with("- "))
+    let starts: Vec<usize> = lines
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| match pair {
+            [key, first] if is_top_key_only(key) && first.starts_with("- ") => Some(i),
+            _ => None,
+        })
         .collect();
     let [start] = starts.as_slice() else {
         return None;
     };
-    let mut out: Vec<&str> = lines[..=*start].to_vec();
+    let (head, rest) = lines.split_at_checked(start.saturating_add(1))?;
+    let mut out: Vec<&str> = head.to_vec();
     let mut items = 0usize;
     let mut keep = false;
-    let mut i = start + 1;
-    while i < lines.len() {
-        let line = lines[i];
+    for (offset, &line) in rest.iter().enumerate() {
         if line.starts_with("- ") {
-            items += 1;
+            items = items.saturating_add(1);
             keep = items <= limit;
         } else if !line.starts_with(' ') && !line.trim().is_empty() {
-            out.extend_from_slice(&lines[i..]);
+            out.extend(rest.iter().skip(offset));
             break;
         }
         if keep {
             out.push(line);
         }
-        i += 1;
     }
     if items <= limit {
         return None;
@@ -2000,32 +2047,46 @@ mod tests {
 
     // ============== apply_reduction tests ==============
 
-    #[test]
-    fn test_apply_reduction_raw_text_noop() {
+    #[tokio::test]
+    async fn test_apply_reduction_raw_text_noop() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "hello world".to_string();
         let dr = crate::domain::data_reduction::DataReductionArgs::default();
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::RawText).unwrap();
+        let jq = apply_reduction(
+            &mut stdout,
+            &dr,
+            OutputKind::RawText,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(!jq);
         assert_eq!(stdout, "hello world");
     }
 
-    #[test]
-    fn test_apply_reduction_tabular_with_columns() {
+    #[tokio::test]
+    async fn test_apply_reduction_tabular_with_columns() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "NAME           STATUS    CPU\nnginx          running   5%\npostgres       running   12%\n".to_string();
         let mut v = json!({"columns": ["NAME", "STATUS"]});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
             .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Tabular).unwrap();
+        let jq = apply_reduction(
+            &mut stdout,
+            &dr,
+            OutputKind::Tabular,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(!jq);
         // After tabular reduction, only NAME and STATUS columns should remain
         assert!(stdout.contains("NAME"));
         assert!(stdout.contains("STATUS"));
     }
 
-    #[test]
-    fn test_apply_reduction_tabular_with_limit() {
+    #[tokio::test]
+    async fn test_apply_reduction_tabular_with_limit() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout =
             "NAME           STATUS\nrow1           ok\nrow2           ok\nrow3           ok\n"
@@ -2033,57 +2094,62 @@ mod tests {
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
             .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Tabular).unwrap();
+        let jq = apply_reduction(
+            &mut stdout,
+            &dr,
+            OutputKind::Tabular,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(!jq);
         // Should keep header + 1 row
         let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
         assert_eq!(lines.len(), 2); // header + 1 data row
     }
 
-    #[test]
-    fn test_apply_reduction_tabular_no_params_noop() {
+    #[tokio::test]
+    async fn test_apply_reduction_tabular_no_params_noop() {
         use crate::domain::output_kind::OutputKind;
         let original = "NAME  STATUS\nfoo   bar\n".to_string();
         let mut stdout = original.clone();
         let dr = crate::domain::data_reduction::DataReductionArgs::default();
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Tabular).unwrap();
+        let jq = apply_reduction(
+            &mut stdout,
+            &dr,
+            OutputKind::Tabular,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(!jq);
         assert_eq!(stdout, original);
     }
 
-    #[cfg(feature = "jq")]
-    #[test]
-    fn test_apply_reduction_json_with_jq() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = r#"{"name": "test", "value": 42}"#.to_string();
-        let mut v = json!({"jq_filter": ".name"});
-        let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
-            .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
-        assert!(jq);
-        assert!(stdout.contains("test"));
-    }
-
-    #[test]
-    fn test_apply_reduction_json_without_jq_noop() {
+    #[tokio::test]
+    async fn test_apply_reduction_json_without_jq_noop() {
         use crate::domain::output_kind::OutputKind;
         let original = r#"{"name": "test"}"#.to_string();
         let mut stdout = original.clone();
         let dr = crate::domain::data_reduction::DataReductionArgs::default();
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
+        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(!jq);
         assert_eq!(stdout, original);
     }
 
-    #[test]
-    fn test_apply_reduction_auto_falls_back_to_tabular() {
+    #[tokio::test]
+    async fn test_apply_reduction_auto_falls_back_to_tabular() {
         use crate::domain::output_kind::OutputKind;
         // Non-JSON output with columns param → should fall back to tabular reduction
         let mut stdout = "NAME           STATUS\nnginx          running\n".to_string();
         let mut v = json!({"columns": ["NAME"]});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
             .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(!jq); // jq not applied (not JSON)
         assert!(stdout.contains("NAME"));
     }
@@ -2165,14 +2231,16 @@ mod tests {
         assert_eq!(stdout, original);
     }
 
-    #[test]
-    fn test_apply_reduction_json_with_limit() {
+    #[tokio::test]
+    async fn test_apply_reduction_json_with_limit() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = r#"[{"a":1},{"a":2},{"a":3}]"#.to_string();
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
             .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
+        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(!jq);
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
         assert_eq!(parsed.len(), 1);
@@ -2217,24 +2285,14 @@ mod tests {
 
     // ============== try_apply_jq tests ==============
 
-    #[test]
-    fn test_try_apply_jq_no_filter_noop() {
+    #[tokio::test]
+    async fn test_try_apply_jq_no_filter_noop() {
         let mut stdout = r#"{"key": "value"}"#.to_string();
         let dr = crate::domain::data_reduction::DataReductionArgs::default();
-        let applied = try_apply_jq(&mut stdout, &dr).unwrap();
+        let applied = try_apply_jq(&mut stdout, &dr, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(!applied);
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn test_try_apply_jq_with_filter() {
-        let mut stdout = r#"{"name": "test", "value": 42}"#.to_string();
-        let mut v = json!({"jq_filter": ".name"});
-        let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
-            .expect("extract must succeed");
-        let applied = try_apply_jq(&mut stdout, &dr).unwrap();
-        assert!(applied);
-        assert!(stdout.contains("test"));
     }
 
     // ============== Full pipeline tests (steps 7-18 via mock executor) ==============
@@ -2760,9 +2818,14 @@ mod tests {
         assert!(text.contains("STATUS"));
     }
 
+    /// The filter of a tool goes to a filter process, never into the bridge:
+    /// a filter whose text alone passes the ceiling of a job (32 MiB) is
+    /// refused with the text of that bound, before any process starts. The
+    /// filter itself runs end to end in `tests/reduction_filters.rs` and
+    /// `tests/filter_child.rs`: the test binary cannot be a filter process.
     #[cfg(feature = "jq")]
     #[tokio::test]
-    async fn test_full_pipeline_with_jq_filter() {
+    async fn test_full_pipeline_hands_a_jq_filter_to_its_process() {
         struct MockJsonTool;
         impl StandardTool for MockJsonTool {
             type Args = MockArgs;
@@ -2779,21 +2842,20 @@ mod tests {
         }
 
         let handler = StandardToolHandler::<MockJsonTool>::new();
-        let json_output = r#"{"name": "test", "value": 42, "extra": "data"}"#;
         let ctx = crate::ports::mock::create_test_context_with_mock_executor(
             server1_hosts(),
-            mock_output(json_output),
+            mock_output(r#"{"name": "test"}"#),
         );
-        let result = handler
-            .execute(Some(json!({"host": "server1", "jq_filter": ".name"})), &ctx)
+        let filter = format!(".name{}", " ".repeat(32 * 1024 * 1024));
+        let err = handler
+            .execute(Some(json!({"host": "server1", "jq_filter": filter})), &ctx)
             .await
-            .unwrap();
-        let crate::ports::protocol::ToolContent::Text { text } = &result.content[0] else {
-            panic!("Expected text content")
-        };
-        assert!(text.contains("test"));
-        // jq filter should reduce the output
-        assert!(!text.contains("extra"));
+            .expect_err("a job past the ceiling is refused");
+        assert!(
+            matches!(&err, BridgeError::McpInvalidRequest(message)
+                if message == "jq_filter stopped: the input and the filter exceed 33554432 bytes"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -3209,32 +3271,23 @@ mod tests {
     }
 
     /// `try_apply_yq` must report "not applied" when no `yq_filter` is
-    /// set, regardless of whether the `jq` feature is compiled in.
-    /// Kills `Ok(true)` and `Ok(false)` mutations on line 550 (the
-    /// `Ok(false)` mutation is equivalent on a feature-off build but
-    /// caught when the function is exercised under the `jq` feature).
-    #[test]
-    fn test_try_apply_yq_no_filter_returns_false() {
+    /// set, regardless of whether the `jq` feature is compiled in. Kills
+    /// the `Ok(true)` mutation; `Ok(false)` is killed by
+    /// `tests/reduction_filters.rs::a_yq_filter_selects_a_field_of_yaml_output`,
+    /// which runs a filter in its process (a lib test cannot), and so only
+    /// when the integration tests are part of the mutation run.
+    #[tokio::test]
+    async fn test_try_apply_yq_no_filter_returns_false() {
         let mut stdout = "key: value\n".to_string();
         let dr = crate::domain::data_reduction::DataReductionArgs::default();
-        let applied = try_apply_yq(&mut stdout, &dr).unwrap();
+        let applied = try_apply_yq(&mut stdout, &dr, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(
             !applied,
             "yq must not flag itself as applied without a yq_filter"
         );
         assert_eq!(stdout, "key: value\n", "stdout must be untouched");
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn test_try_apply_yq_with_filter_returns_true() {
-        let mut stdout = "name: test\nvalue: 42\n".to_string();
-        let mut v = json!({"yq_filter": ".name"});
-        let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
-            .expect("extract must succeed");
-        let applied = try_apply_yq(&mut stdout, &dr).unwrap();
-        assert!(applied, "yq must report applied when yq_filter is set");
-        assert!(stdout.contains("test"));
     }
 
     /// `<impl ToolHandler for StandardToolHandler<T>>::output_kind` must
@@ -3346,15 +3399,17 @@ mod tests {
 
     /// `apply_reduction` for `OutputKind::Auto` with no `jq_filter` must
     /// fall through to tabular reduction. Kills `delete !` on line 530.
-    #[test]
-    fn test_apply_reduction_auto_falls_through_to_tabular_when_no_jq() {
+    #[tokio::test]
+    async fn test_apply_reduction_auto_falls_through_to_tabular_when_no_jq() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout =
             "NAME           STATUS\nrow1           ok\nrow2           ok\n".to_string();
         let mut v = json!({"columns": ["NAME"]});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
             .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(!jq, "no jq_filter, jq must not be reported applied");
         assert!(
             !stdout.contains("STATUS"),
@@ -3363,37 +3418,43 @@ mod tests {
         assert!(stdout.contains("NAME"));
     }
 
-    #[test]
-    fn auto_limit_on_a_bare_list_caps_lines_and_keeps_case() {
+    #[tokio::test]
+    async fn auto_limit_on_a_bare_list_caps_lines_and_keeps_case() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "pod/argocd-application-controller-0\npod/argocd-image-updater-controller-74f96b4dd-2tvmw\npod/argocd-redis-86846d5986-7zbjj\npod/argocd-repo-server-7d44c57bc8-hcm78\n".to_string();
         let mut v = json!({"limit": 3});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(
             stdout,
             "pod/argocd-application-controller-0\npod/argocd-image-updater-controller-74f96b4dd-2tvmw\npod/argocd-redis-86846d5986-7zbjj"
         );
     }
 
-    #[test]
-    fn auto_limit_on_a_one_column_table_with_a_header_still_uses_the_table_parser() {
+    #[tokio::test]
+    async fn auto_limit_on_a_one_column_table_with_a_header_still_uses_the_table_parser() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "NAME\nargocd\ndefault\nkube-system\n".to_string();
         let mut v = json!({"limit": 2});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout.lines().count(), 3, "header + 2 rows: {stdout}");
         assert!(stdout.starts_with("NAME\n"), "{stdout}");
     }
 
-    #[test]
-    fn auto_limit_on_a_header_underline_table_still_uses_the_table_parser() {
+    #[tokio::test]
+    async fn auto_limit_on_a_header_underline_table_still_uses_the_table_parser() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "Keys\n----\napp1\napp2\n".to_string();
         let mut v = json!({"limit": 2});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout.lines().count(), 3, "header + 2 rows: {stdout}");
         assert!(
             stdout.starts_with("KEYS\n"),
@@ -3447,165 +3508,96 @@ mod tests {
         );
     }
 
-    /// `apply_reduction` for `OutputKind::Json` must apply the
-    /// `try_apply_json_limit` fallback **only** when jq did not run.
-    /// With both `jq_filter` and `limit` present, jq wins and limit
-    /// is skipped. Kills `delete !` in the
-    /// `if !jq_applied { try_apply_json_limit(...) }` line of
-    /// `apply_reduction` (Json branch, around line 517).
-    #[cfg(feature = "jq")]
-    #[test]
-    fn test_apply_reduction_json_jq_wins_over_limit() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = r#"[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5}]"#.to_string();
-        let mut v = json!({"jq_filter": ".[0:1]", "limit": 2});
-        let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v)
-            .expect("extract must succeed");
-        let jq = apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
-        assert!(jq, "jq must be applied for Json kind with jq_filter");
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(
-            parsed.len(),
-            1,
-            "jq's `.[0:1]` slice (1 element) must win over limit=2"
-        );
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn json_limit_caps_jq_results() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = r#"{"items":[{"n":"a"},{"n":"b"},{"n":"c"}]}"#.to_string();
-        let mut v = json!({"jq_filter": ".items[].n", "limit": 2});
-        let dr =
-            crate::domain::data_reduction::DataReductionArgs::extract(&mut v).expect("extract");
-        assert!(apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap());
-        assert_eq!(stdout, "\"a\"\n\"b\"");
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn auto_limit_caps_jq_tsv_rows() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = r#"{"items":[{"n":"a"},{"n":"b"},{"n":"c"}]}"#.to_string();
-        let mut v = json!({"jq_filter": ".items[] | [.n]", "output_format": "tsv", "limit": 1});
-        let dr =
-            crate::domain::data_reduction::DataReductionArgs::extract(&mut v).expect("extract");
-        assert!(apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap());
-        assert_eq!(stdout, "a");
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn yaml_limit_caps_yq_results() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = "items:\n- a\n- b\n- c\n".to_string();
-        let mut v = json!({"yq_filter": ".items[]", "limit": 2});
-        let dr =
-            crate::domain::data_reduction::DataReductionArgs::extract(&mut v).expect("extract");
-        assert!(apply_reduction(&mut stdout, &dr, OutputKind::Yaml).unwrap());
-        assert_eq!(stdout, "\"a\"\n\"b\"");
-    }
-
-    #[cfg(feature = "jq")]
-    #[test]
-    fn auto_applies_yq_filter_to_yaml_output() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = "items:\n- metadata:\n    name: a\n- metadata:\n    name: b\n".to_string();
-        let mut v = json!({"yq_filter": ".items[] | [.metadata.name]", "output_format": "tsv"});
-        let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        assert!(apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap());
-        assert_eq!(stdout.trim(), "a\nb");
-    }
-
-    #[test]
-    fn auto_limit_on_yaml_output_never_goes_through_the_table_parser() {
+    #[tokio::test]
+    async fn auto_limit_on_yaml_output_never_goes_through_the_table_parser() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: argocd\n".to_string();
         let mut v = json!({"limit": 3});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert!(
             stdout.starts_with("apiVersion: v1\n"),
             "YAML must not be re-rendered as TSV: {stdout}"
         );
     }
 
-    #[test]
-    fn auto_limit_on_json_object_caps_items() {
+    #[tokio::test]
+    async fn auto_limit_on_json_object_caps_items() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = r#"{"items":[{"n":1},{"n":2},{"n":3}],"kind":"List"}"#.to_string();
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(parsed["items"].as_array().map(Vec::len), Some(1));
     }
 
-    #[test]
-    fn auto_limit_on_a_table_still_caps_rows() {
+    #[tokio::test]
+    async fn auto_limit_on_a_table_still_caps_rows() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout =
             "NAME   STATUS\na      Running\nb      Running\nc      Running\n".to_string();
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Auto).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Auto, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout.lines().count(), 2, "{stdout}");
     }
 
-    #[cfg(feature = "jq")]
-    #[test]
-    fn limit_larger_than_the_result_set_changes_nothing() {
-        use crate::domain::output_kind::OutputKind;
-        let mut stdout = r#"{"items":[{"n":"a"},{"n":"b"}]}"#.to_string();
-        let mut v = json!({"jq_filter": ".items[].n", "limit": 10});
-        let dr =
-            crate::domain::data_reduction::DataReductionArgs::extract(&mut v).expect("extract");
-        assert!(apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap());
-        assert_eq!(stdout, "\"a\"\n\"b\"");
-    }
-
-    #[test]
-    fn json_limit_caps_the_single_top_level_array_member() {
+    #[tokio::test]
+    async fn json_limit_caps_the_single_top_level_array_member() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout =
             r#"{"apiVersion":"v1","items":[{"n":1},{"n":2},{"n":3}],"kind":"List"}"#.to_string();
         let mut v = json!({"limit": 2});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Json, &LimitsConfig::default())
+            .await
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(parsed["items"].as_array().map(Vec::len), Some(2));
         assert_eq!(parsed["kind"], "List");
     }
 
-    #[test]
-    fn json_limit_is_a_no_op_when_the_object_has_two_arrays() {
+    #[tokio::test]
+    async fn json_limit_is_a_no_op_when_the_object_has_two_arrays() {
         use crate::domain::output_kind::OutputKind;
         let original = r#"{"a":[1,2,3],"b":[4,5,6]}"#;
         let mut stdout = original.to_string();
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Json).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Json, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout, original);
     }
 
-    #[test]
-    fn yaml_limit_keeps_the_first_documents_of_a_stream() {
+    #[tokio::test]
+    async fn yaml_limit_keeps_the_first_documents_of_a_stream() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "---\n# Source: a\nkind: A\n---\nkind: B\n---\nkind: C\n".to_string();
         let mut v = json!({"limit": 2});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Yaml).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Yaml, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout, "---\n# Source: a\nkind: A\n---\nkind: B\n");
     }
 
-    #[test]
-    fn yaml_limit_caps_the_items_of_a_list_document() {
+    #[tokio::test]
+    async fn yaml_limit_caps_the_items_of_a_list_document() {
         use crate::domain::output_kind::OutputKind;
         let mut stdout = "apiVersion: v1\nitems:\n- kind: Pod\n  metadata:\n    name: a\n- kind: Pod\n  metadata:\n    name: b\n- kind: Pod\n  metadata:\n    name: c\nkind: List\nmetadata:\n  resourceVersion: \"\"\n".to_string();
         let mut v = json!({"limit": 2});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Yaml).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Yaml, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(
             stdout,
             "apiVersion: v1\nitems:\n- kind: Pod\n  metadata:\n    name: a\n- kind: Pod\n  metadata:\n    name: b\nkind: List\nmetadata:\n  resourceVersion: \"\"\n"
@@ -3622,13 +3614,52 @@ mod tests {
     }
 
     #[test]
-    fn yaml_limit_is_a_no_op_on_a_plain_mapping() {
+    fn cap_yaml_single_doc_items_handles_short_and_edge_inputs() {
+        // Nothing, one line, a key with no item after it: no window, no sequence.
+        assert_eq!(cap_yaml_single_doc_items("", 1), None);
+        assert_eq!(cap_yaml_single_doc_items("items:", 1), None);
+        assert_eq!(cap_yaml_single_doc_items("a: 1\nitems:\n", 1), None);
+        // At or under the limit: untouched.
+        assert_eq!(cap_yaml_single_doc_items("items:\n- a\n", 1), None);
+        // Over the limit: the head, the kept items, then the trailing keys.
+        assert_eq!(
+            cap_yaml_single_doc_items("items:\n- a\n- b\n", 1),
+            Some("items:\n- a\n".to_string())
+        );
+        assert_eq!(
+            cap_yaml_single_doc_items("items:\n- a\n- b\nkind: List\n", 1),
+            Some("items:\n- a\nkind: List\n".to_string())
+        );
+        assert_eq!(
+            cap_yaml_single_doc_items("items:\n- a\n", 0),
+            Some("items:\n".to_string())
+        );
+        // A bare `:` key and a multi-byte key are still top-level keys.
+        assert_eq!(
+            cap_yaml_single_doc_items(":\n- a\n- b\n", 1),
+            Some(":\n- a\n".to_string())
+        );
+        assert_eq!(
+            cap_yaml_single_doc_items("é:\n- a\n- b\n", 1),
+            Some("é:\n- a\n".to_string())
+        );
+        // Two sequences are ambiguous: left alone.
+        assert_eq!(
+            cap_yaml_single_doc_items("a:\n- x\nb:\n- y\n- z\n", 1),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn yaml_limit_is_a_no_op_on_a_plain_mapping() {
         use crate::domain::output_kind::OutputKind;
         let original = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: argocd\n";
         let mut stdout = original.to_string();
         let mut v = json!({"limit": 1});
         let dr = crate::domain::data_reduction::DataReductionArgs::extract(&mut v).unwrap();
-        apply_reduction(&mut stdout, &dr, OutputKind::Yaml).unwrap();
+        apply_reduction(&mut stdout, &dr, OutputKind::Yaml, &LimitsConfig::default())
+            .await
+            .unwrap();
         assert_eq!(stdout, original);
     }
 

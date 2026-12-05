@@ -413,7 +413,9 @@ fn assert_loader_rules(data: &str) {
     let plain_absolute = |path: &str| {
         path.starts_with('/')
             && !path.ends_with('/')
-            && !path.split('/').any(|segment| segment == "." || segment == "..")
+            && !path
+                .split('/')
+                .any(|segment| segment == "." || segment == "..")
     };
 
     if list("inventories") == Some(true) {

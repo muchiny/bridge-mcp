@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::domain::runbook::{self, RunbookStep, apply_template};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::usize_to_u64;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -120,10 +121,10 @@ impl ToolHandler for SshRunbookExecuteHandler {
         // runbook unroll in real time even though the *plan* is built
         // synchronously. Both helpers no-op when the client did not
         // request progress / does not advertise logging support.
-        let progress = ctx.progress_reporter(Some(rb.steps.len() as u64));
+        let progress = ctx.progress_reporter(Some(usize_to_u64(rb.steps.len())));
         let step_count = rb.steps.len();
         for (i, step) in rb.steps.iter().enumerate() {
-            let step_num = (i + 1) as u64;
+            let step_num = usize_to_u64(i).saturating_add(1);
             if let Some(reporter) = progress.as_ref() {
                 reporter.report(
                     step_num,
@@ -179,7 +180,12 @@ fn format_execution_plan(
     );
 
     for (i, step) in steps.iter().enumerate() {
-        let _ = writeln!(output, "--- Step {}: {} ---", i + 1, step.name);
+        let _ = writeln!(
+            output,
+            "--- Step {}: {} ---",
+            i.saturating_add(1),
+            step.name
+        );
 
         if let Some(ref cmd) = step.command {
             let resolved = apply_template(cmd, vars);

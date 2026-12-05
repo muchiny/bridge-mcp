@@ -9,10 +9,11 @@
 //! object, a key with the wrong JSON type, or a `clientInfo` missing its
 //! `version` all yield `None` for the affected field and never an error.
 //!
-//! Total parsing is not permissive dispatch. The two required keys are
-//! enforced by [`missing_required_envelope_field`], which refuses `-32602`
-//! before a handler runs; and a capability that parses to `None` answers
-//! `false` — see `SessionContext::supports_*`, which is fail-closed.
+//! Total parsing is not permissive dispatch. A request missing one of the two
+//! required keys is refused `-32602` before a handler runs: by the SDK's
+//! Streamable HTTP transport, and on a byte stream by the SDK binding
+//! (`server::sdk`). And a capability that parses to `None` answers `false` —
+//! see `SessionContext::supports_*`, which is fail-closed.
 //!
 //! An earlier version of this paragraph said an all-`None` `RequestMeta` was
 //! "exactly the signal the capability lookup needs in order to fall back to
@@ -36,126 +37,15 @@ pub mod keys {
     pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
     /// Client capabilities object (`{}` is valid and means "none").
     pub const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    /// Minimum level of the `notifications/message` a request asks for.
+    /// Optional; absent, the server sends none for that request.
+    pub const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
     /// Server identity — RESPONSE side only (`server/discover` result `_meta`).
     pub const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
     /// Correlates a notification to its `subscriptions/listen` request.
     pub const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
     /// W3C Trace Context. Deliberately UNPREFIXED — a bare `traceparent`.
     pub const TRACEPARENT: &str = "traceparent";
-}
-
-/// Methods exempt from the mandatory `_meta` envelope fields.
-///
-/// Covers BOTH required keys — `clientCapabilities` and `protocolVersion` —
-/// because the exemption argument is about what the client does with the
-/// ANSWER, not about which key is missing. A refusal is a refusal: whichever
-/// field triggered it, the client sees a `-32602` on the one method it was
-/// using to classify this server.
-///
-/// Both entries are exempt because gating them would DESTROY A DIAGNOSTIC the
-/// spec requires, not because the envelope is inconvenient there. Neither
-/// method reads `params` for capabilities, but that is incidental — the
-/// reason is what the client does with the answer.
-///
-/// `initialize` is the Legacy handshake, and a Legacy client has no `_meta`
-/// by construction: it predates the envelope. Versioning says a
-/// modern-only server *"**SHOULD** name the protocol versions it supports in
-/// any error it returns to an `initialize` request, on any transport: legacy
-/// clients have no fall-forward mechanism, and this message may be the only
-/// diagnostic they can surface to users."* A `-32602` names no version. C3
-/// would shadow the `-32022` arm for EVERY Legacy client — which is every
-/// client that arm exists for — and replace the one actionable message they
-/// can see with "your params are invalid".
-///
-/// `server/discover` is exempt under the client-side probe
-/// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
-/// Compatibility") classifies a server by what `server/discover` answers: a
-/// discovery result means modern; "a specific modern protocol error" means
-/// modern but requiring a different version; and **"other errors or fails to
-/// respond" means LEGACY**, at which point the client falls back to the
-/// `initialize` handshake — which this server answers `-32022`, killing the
-/// connection. A generic `-32602` is an "other error". Gating discover would
-/// therefore make every dual-era client misclassify this Modern server as
-/// Legacy and give up, which is the exact outcome the `-32022` arm exists to
-/// prevent.
-///
-/// Note the two exemptions fail in OPPOSITE directions if removed: gating
-/// `server/discover` makes a Modern client think the server is Legacy, and
-/// gating `initialize` makes a Legacy client unable to learn the server is
-/// Modern. Together they are the whole of the era-crossing surface.
-///
-/// For `protocolVersion` specifically, `server/discover` has a SECOND and
-/// independent justification: a client that does not yet know which revisions
-/// this server speaks cannot honestly declare one, and discovery is where it
-/// reads `supportedVersions`. The spec already exempts discover from
-/// version-SUPPORT checking for that reason; requiring the field to be present
-/// there would close the same door from the other side.
-pub const ENVELOPE_EXEMPT_METHODS: &[&str] = &["server/discover", "initialize"];
-
-/// The one wording both transports use when the envelope is missing.
-///
-/// Shared so the stdio `-32602` body and the HTTP `400` body cannot drift
-/// into describing the same refusal two different ways.
-pub const MISSING_CLIENT_CAPABILITIES_MSG: &str = concat!(
-    "missing `_meta[\"io.modelcontextprotocol/clientCapabilities\"]`: MCP 2026-07-28 ",
-    "requires it on every client-to-server request. Send `{}` to declare no ",
-    "capabilities; omitting the key entirely is a malformed request."
-);
-
-/// The one wording both transports use when `protocolVersion` is missing.
-pub const MISSING_PROTOCOL_VERSION_MSG: &str = concat!(
-    "missing `_meta[\"io.modelcontextprotocol/protocolVersion\"]`: MCP 2026-07-28 ",
-    "requires it on every client-to-server request. Declare the revision this ",
-    "request speaks; Modern MCP deleted the connection-scoped handshake, so there ",
-    "is no earlier negotiation for the server to fall back on."
-);
-
-/// Which required `_meta` field this REQUEST is missing, if any.
-///
-/// ONE definition, called from both the dispatch chokepoint (which turns it
-/// into a `-32602` body) and the HTTP transport (which turns it into a `400`
-/// status). Two copies of this rule would drift, and the drift would be
-/// invisible: each transport's tests only exercise its own copy.
-///
-/// `has_id` is what separates a Request from a Notification. A Notification
-/// is exempt for a reason stronger than the spec's wording ("every
-/// client-to-server *request*"): JSON-RPC 2.0 §4.1 forbids answering one at
-/// all, so there is no id a `-32602` could be addressed to. Gating
-/// notifications would mean either inventing a response for a message that
-/// must not receive one, or refusing silently — and a silent refusal is
-/// indistinguishable from delivery.
-///
-/// An EMPTY `{}` passes. It is an authoritative declaration of no
-/// capabilities, not an omission; `empty_capabilities_object_is_declared_
-/// false_not_absent` pins that distinction on the parser side.
-///
-/// Returns the message naming the first missing field, or `None` when the
-/// envelope is complete enough to dispatch. Exactly two keys are marked
-/// `Required: Yes` in the per-request protocol fields table —
-/// `protocolVersion` and `clientCapabilities` — and `clientInfo` and `logLevel`
-/// are explicitly `No`, so this checks two things and not four.
-///
-/// `protocolVersion` is reported first. When both are absent the client is
-/// sending no envelope at all, and naming the version is what tells it which
-/// era it got wrong; "add `clientCapabilities`" invites it to add one key and
-/// be refused again for the other.
-#[must_use]
-pub fn missing_required_envelope_field(
-    method: &str,
-    has_id: bool,
-    params: Option<&Value>,
-) -> Option<&'static str> {
-    if !has_id || ENVELOPE_EXEMPT_METHODS.contains(&method) {
-        return None;
-    }
-    let meta = RequestMeta::from_params(params);
-    if meta.protocol_version.is_none() {
-        return Some(MISSING_PROTOCOL_VERSION_MSG);
-    }
-    if meta.client_capabilities.is_none() {
-        return Some(MISSING_CLIENT_CAPABILITIES_MSG);
-    }
-    None
 }
 
 /// The parsed per-request `_meta` envelope.
@@ -486,6 +376,7 @@ mod tests {
             keys::CLIENT_CAPABILITIES,
             "io.modelcontextprotocol/clientCapabilities"
         );
+        assert_eq!(keys::LOG_LEVEL, "io.modelcontextprotocol/logLevel");
         assert_eq!(keys::SERVER_INFO, "io.modelcontextprotocol/serverInfo");
         assert_eq!(
             keys::SUBSCRIPTION_ID,

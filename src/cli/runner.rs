@@ -115,19 +115,6 @@ fn exit_code_from(remote_exit_code: Option<i32>, is_error: bool) -> i32 {
     }
 }
 
-/// Try to forward a `tools/call` request to a running daemon over its
-/// Unix socket.
-///
-/// Returns:
-/// - `Ok(Some(response))` — daemon accepted and returned a JSON-RPC
-///   response. The caller should print this and skip the in-process
-///   path.
-/// - `Ok(None)` — daemon is absent or refused the connection. Caller
-///   falls back to the stateless in-process path.
-/// - `Err(..)` — unexpected I/O failure during a reachable daemon call.
-///
-/// The function intentionally swallows `NotFound` and `ConnectionRefused`
-/// errors: these indicate no daemon is running, not a fatal problem.
 /// Build the JSON-RPC `tools/call` the CLI forwards to a running daemon.
 ///
 /// Split out of [`try_forward_to_daemon`] so the envelope can be asserted
@@ -137,8 +124,7 @@ fn exit_code_from(remote_exit_code: Option<i32>, is_error: bool) -> i32 {
 /// The `_meta` envelope is NOT optional. 2026-07-28 deleted the
 /// connection-scoped handshake, so every client-to-server request carries the
 /// revision it speaks and the capabilities it has, and the server refuses
-/// `-32602` when either key is absent
-/// (`mcp::request_meta::missing_required_envelope_field`). Without this, every
+/// `-32602` when either key is absent. Without this, every
 /// `bridge-mcp tool …` run with a daemon up returned that refusal instead of
 /// the tool's output.
 ///
@@ -169,52 +155,219 @@ fn build_daemon_request(
     })
 }
 
+/// How long the CLI waits for the daemon to take its connection, and then
+/// its request. The answer has no such bound: a tool runs for as long as it
+/// runs.
+const DAEMON_HANDOFF_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The fewest bytes of answer the CLI is ready to read from a daemon for one
+/// call: 64 MiB.
+const MIN_DAEMON_REPLY_BYTES: u64 = 67_108_864;
+
+/// How many bytes of answer the CLI reads from a daemon for one call before
+/// it gives up: 64 MiB, or eight times `limits.max_output_bytes` when that is
+/// more. Eight covers the output of a command once it is escaped as JSON,
+/// with room for a tool that runs it on several hosts.
+fn daemon_reply_cap(config: &Config) -> u64 {
+    let per_command = u64::try_from(config.limits.max_output_bytes).unwrap_or(u64::MAX);
+    MIN_DAEMON_REPLY_BYTES.max(per_command.saturating_mul(8))
+}
+
+/// Whether the process the kernel reports at the other end of the daemon
+/// socket is one this CLI hands a call to: one that runs as this very user.
+///
+/// Root is not this user either. A CLI run by root does not hand its
+/// arguments to a process of a user, and a daemon root runs is not the one
+/// this user started. A peer the kernel reports nothing about is nobody.
+fn is_this_users_daemon(peer: Option<u32>, me: u32) -> bool {
+    peer == Some(me)
+}
+
+/// An error about the daemon's answer, once the call has been handed over.
+fn daemon_answer_error(kind: io::ErrorKind, why: impl std::fmt::Display) -> BridgeError {
+    BridgeError::Io(io::Error::new(
+        kind,
+        format!(
+            "{why}. The daemon was handed the call and may have run it: \
+             check before running it again"
+        ),
+    ))
+}
+
+/// Try to forward a `tools/call` to the daemon that listens on `socket_path`.
+///
+/// Returns:
+/// - `Ok(Some(response))`: the daemon answered, with a result or an error.
+///   The caller prints it and skips the in-process path.
+/// - `Ok(None)`: nothing was sent, and the caller runs the tool in-process.
+///   No daemon listens there, or what listens is not used: it is not a
+///   process of this user, or it did not take the connection. The second
+///   kind says so on stderr.
+/// - `Err(..)`: the call was handed over and its answer could not be read.
+///
+/// A call carries the arguments of a tool: a command, sometimes a secret. It
+/// is written only to a process the kernel reports as running as this user
+/// ([`is_this_users_daemon`], on `SO_PEERCRED`), and that is read before the
+/// first byte is written. Who owns the socket file or its directory proves
+/// nothing: a socket path is a name, and another user can listen under it.
+///
+/// Once a byte is written there is no way back to the in-process path: the
+/// daemon may have run the call, and a tool that changes something must not
+/// run twice. Every failure after that point is an error.
 async fn try_forward_to_daemon(
     socket_path: &std::path::Path,
     tool_name: &str,
-    arguments: serde_json::Value,
+    arguments: &serde_json::Value,
+    reply_cap: u64,
 ) -> Result<Option<serde_json::Value>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
+    forward_as(
+        socket_path,
+        tool_name,
+        arguments,
+        crate::os::effective_uid(),
+        reply_cap,
+        DAEMON_HANDOFF_PATIENCE,
+    )
+    .await
+}
 
-    let mut stream = match UnixStream::connect(socket_path).await {
-        Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
+/// [`try_forward_to_daemon`], for a CLI that runs as `me`, with its bounds
+/// given.
+async fn forward_as(
+    socket_path: &std::path::Path,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    me: u32,
+    reply_cap: u64,
+    patience: std::time::Duration,
+) -> Result<Option<serde_json::Value>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    use crate::daemon::{Knock, knock};
+
+    let unused = |why: &dyn std::fmt::Display| {
+        eprintln!(
+            "bridge-mcp: not using the daemon socket {}: {why}; running the call in-process",
+            socket_path.display()
+        );
+    };
+    let mut stream = match knock(socket_path, patience).await {
+        Knock::Answered(stream) => stream,
+        Knock::Nobody => {
             tracing::debug!(
                 path = %socket_path.display(),
-                error = %e,
                 "No daemon reachable, falling back to stateless path"
             );
             return Ok(None);
         }
-        Err(e) => return Err(BridgeError::Io(e)),
+        Knock::Busy => {
+            unused(&"its listener did not take the connection");
+            return Ok(None);
+        }
+        Knock::Failed(e) => {
+            unused(&e);
+            return Ok(None);
+        }
     };
+    let peer = stream.peer_cred().ok().map(|peer| peer.uid());
+    if !is_this_users_daemon(peer, me) {
+        match peer {
+            Some(uid) => unused(&format_args!(
+                "it is served by uid {uid}, not by a daemon of this user (uid {me})"
+            )),
+            None => unused(&"the system does not say who serves it"),
+        }
+        return Ok(None);
+    }
 
     let request_id = uuid::Uuid::new_v4().to_string();
-    let request = build_daemon_request(&request_id, tool_name, &arguments);
+    let request = build_daemon_request(&request_id, tool_name, arguments);
+    let mut line = serde_json::to_vec(&request).map_err(BridgeError::Json)?;
+    line.push(b'\n');
 
-    let body = serde_json::to_string(&request).map_err(BridgeError::Json)?;
-    stream
-        .write_all(body.as_bytes())
-        .await
-        .map_err(BridgeError::Io)?;
-    stream.write_all(b"\n").await.map_err(BridgeError::Io)?;
-    stream.flush().await.map_err(BridgeError::Io)?;
+    // From the first byte written, the daemon may run the call: no return
+    // below this line leads to the in-process path.
+    let written = tokio::time::timeout(patience, async {
+        stream.write_all(&line).await?;
+        stream.flush().await
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(daemon_answer_error(e.kind(), e)),
+        Err(_) => {
+            return Err(daemon_answer_error(
+                io::ErrorKind::TimedOut,
+                format_args!(
+                    "the daemon did not take the request within {} s",
+                    patience.as_secs()
+                ),
+            ));
+        }
+    }
 
-    // Read exactly one response line.
-    let (reader, _writer) = stream.split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    reader.read_line(&mut line).await.map_err(BridgeError::Io)?;
+    read_daemon_answer(BufReader::new(stream).take(reply_cap), &request_id, line).await
+}
 
-    let response: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(BridgeError::Json)?;
-    Ok(Some(response))
+/// Read the answer to the request `request_id` from a daemon, through
+/// `reader`, which stops at the cap. `line` is a buffer to reuse.
+///
+/// The answer is the line that carries the id of the request. A notification
+/// of the server (a `method`, no `id`) may come before it and is not it.
+/// Everything read counts against the cap.
+async fn read_daemon_answer(
+    mut reader: tokio::io::Take<tokio::io::BufReader<tokio::net::UnixStream>>,
+    request_id: &str,
+    mut line: Vec<u8>,
+) -> Result<Option<serde_json::Value>> {
+    use tokio::io::AsyncBufReadExt;
+
+    let reply_cap = reader.limit();
+    loop {
+        line.clear();
+        reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| daemon_answer_error(e.kind(), e))?;
+        if line.last() != Some(&b'\n') {
+            return Err(if reader.limit() == 0 {
+                daemon_answer_error(
+                    io::ErrorKind::InvalidData,
+                    format_args!(
+                        "the daemon's answer is larger than {reply_cap} bytes \
+                         (shorten it with `max_output`, `jq_filter` or `limit`, or write it \
+                         with `save_output`)"
+                    ),
+                )
+            } else {
+                daemon_answer_error(
+                    io::ErrorKind::UnexpectedEof,
+                    "the daemon closed the connection before it answered",
+                )
+            });
+        }
+        let message: serde_json::Value = serde_json::from_slice(&line)
+            .map_err(|e| daemon_answer_error(io::ErrorKind::InvalidData, e))?;
+        let id = message.get("id");
+        if message.get("method").is_some() {
+            if id.is_none() {
+                continue;
+            }
+            return Err(daemon_answer_error(
+                io::ErrorKind::InvalidData,
+                "the daemon asked this CLI a question, which it cannot answer",
+            ));
+        }
+        if id.and_then(serde_json::Value::as_str) != Some(request_id)
+            || message.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+        {
+            return Err(daemon_answer_error(
+                io::ErrorKind::InvalidData,
+                "the daemon answered something else than this call",
+            ));
+        }
+        return Ok(Some(message));
+    }
 }
 
 /// Warning for a daemon whose build differs from this CLI's, or that does not
@@ -473,7 +626,8 @@ pub async fn run_list_tools(
         let mut group_counts: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
         for tool in &tools {
-            *group_counts.entry(tool_group(&tool.name)).or_insert(0) += 1;
+            let count = group_counts.entry(tool_group(&tool.name)).or_insert(0);
+            *count = count.saturating_add(1);
         }
 
         if json_output {
@@ -1761,14 +1915,16 @@ pub async fn run_tool(
         json_output,
         data_reduction,
         assume_yes,
-        &crate::daemon::default_socket_path(),
+        // No default socket (no directory of this user is known) means no
+        // daemon to look for.
+        crate::daemon::default_socket_path().ok().as_deref(),
     )
     .await
 }
 
 /// [`run_tool`] with the daemon socket passed in rather than resolved.
 ///
-/// The public entry point resolves `$XDG_RUNTIME_DIR/bridge-mcp.sock`, which
+/// The public entry point resolves `daemon::default_socket_path`, which
 /// means an **in-process** test of `run_tool` reaches whatever daemon the
 /// developer's session happens to have up — and a daemon changes what the
 /// audit trail of a call contains, because it serves the execution and the
@@ -1786,7 +1942,7 @@ async fn run_tool_via(
     json_output: bool,
     data_reduction: DataReductionFlags,
     assume_yes: bool,
-    daemon_socket: &std::path::Path,
+    daemon_socket: Option<&std::path::Path>,
 ) -> Result<i32> {
     use crate::mcp::registry::{create_filtered_registry, inject_reduction_schema};
 
@@ -1882,8 +2038,8 @@ async fn run_tool_via(
     if matches!(decision, GateDecision::NotGated) {
         // Nothing to record before the daemon branch, so this keeps the shape
         // the CLI had before the gate was audited: no audit wiring until the
-        // in-process path actually needs it. It matters because 431 of the 476
-        // tools are not destructive and can never produce a gate line, while
+        // in-process path actually needs it. It matters because most tools are
+        // not destructive and can never produce a gate line, while
         // building the wiring up front cost them 391 ms on the daemon fast
         // path (measured, debug: 74 ms -> 465 ms) — a path that exists to save
         // a ~95 ms handshake. 85% of that is two `Sanitizer`s at 70 patterns.
@@ -1894,7 +2050,7 @@ async fn run_tool_via(
     // the daemon branch because the decision above has to be recorded and
     // `AuditLogger::log` ends in `let _ = sender.send(event)` — the writer
     // task dies with the process, so every path has to reach `finish_audit`.
-    // Only the 45 destructive tools pay for this.
+    // Only the destructive tools pay for this.
     let (wiring, audit_task) = create_audit_wiring(&config);
     let audit_writer = audit_task.map(|task| tokio::spawn(task.run()));
     let outcome = run_gated_tool(&run, tool_name, args, decision, &wiring).await;
@@ -1913,9 +2069,9 @@ async fn run_tool_via(
 struct ToolRun<'a> {
     registry: &'a crate::mcp::registry::ToolRegistry,
     config: &'a Arc<Config>,
-    /// Where a daemon would be listening. Resolved by `run_tool` from
-    /// `$XDG_RUNTIME_DIR`; see `run_tool_via` for why it is not read here.
-    daemon_socket: &'a std::path::Path,
+    /// Where a daemon would be listening, if there is such a place. Resolved
+    /// by `run_tool`; see `run_tool_via` for why it is not read here.
+    daemon_socket: Option<&'a std::path::Path>,
     json_output: bool,
 }
 
@@ -1928,35 +2084,37 @@ struct ToolRun<'a> {
 /// The fast path exists because it reuses the daemon's shared SSH connection
 /// pool and saves the ~95 ms handshake on every invocation after the first.
 ///
-/// The fallback is narrower than it looks: only a failure to REACH the daemon
-/// (absent socket, connection refused) returns `Ok(None)` and drops to the
-/// stateless path. A daemon that answers with a JSON-RPC *error* answers
-/// `Ok(Some(..))`, and that error is what the user sees. That is deliberate —
-/// a tool that failed on the daemon would fail in-process too, and silently
-/// re-running it would hide the first failure — but it is why a malformed
-/// request envelope surfaced as every `bridge-mcp tool …` returning `-32602`
-/// rather than as a quiet fallback.
+/// The fallback is narrower than it looks: only a call that was NOT handed
+/// over returns `Ok(None)` and drops to the stateless path (no socket, nobody
+/// listening on it, or a listener that is not a daemon of this user, see
+/// [`try_forward_to_daemon`]). A daemon that answers with a JSON-RPC *error*
+/// answers `Ok(Some(..))`, and that error is what the user sees. That is
+/// deliberate — a tool that failed on the daemon would fail in-process too,
+/// and silently re-running it would hide the first failure — but it is why a
+/// malformed request envelope surfaced as every `bridge-mcp tool …` returning
+/// `-32602` rather than as a quiet fallback.
 ///
 /// # Errors
 ///
-/// Propagates a failure to talk to a daemon that *was* reachable.
+/// Propagates a failure to read the answer of a daemon that was handed the
+/// call.
 async fn forward_to_daemon(
-    daemon_socket: &std::path::Path,
+    run: &ToolRun<'_>,
     tool_name: &str,
     args: Option<&serde_json::Value>,
-    json_output: bool,
 ) -> Result<Option<i32>> {
-    if !daemon_socket.exists() {
+    let Some(daemon_socket) = run.daemon_socket.filter(|socket| socket.exists()) else {
         return Ok(None);
-    }
+    };
     let forwarded = try_forward_to_daemon(
         daemon_socket,
         tool_name,
-        args.cloned().unwrap_or(serde_json::Value::Null),
+        args.unwrap_or(&serde_json::Value::Null),
+        daemon_reply_cap(run.config),
     )
     .await?;
     match forwarded {
-        Some(response) => print_daemon_response(&response, json_output).map(Some),
+        Some(response) => print_daemon_response(&response, run.json_output).map(Some),
         None => Ok(None),
     }
 }
@@ -1979,9 +2137,7 @@ async fn run_gated_tool(
         &audited_operation(tool_name, args.as_ref()),
     )?;
 
-    if let Some(code) =
-        forward_to_daemon(run.daemon_socket, tool_name, args.as_ref(), run.json_output).await?
-    {
+    if let Some(code) = forward_to_daemon(run, tool_name, args.as_ref()).await? {
         return Ok(code);
     }
 
@@ -1999,9 +2155,7 @@ async fn run_ungated_tool(
     tool_name: &str,
     args: Option<serde_json::Value>,
 ) -> Result<i32> {
-    if let Some(code) =
-        forward_to_daemon(run.daemon_socket, tool_name, args.as_ref(), run.json_output).await?
-    {
+    if let Some(code) = forward_to_daemon(run, tool_name, args.as_ref()).await? {
         return Ok(code);
     }
 
@@ -2420,8 +2574,7 @@ pub async fn run_describe_tool(
             let required: Vec<&str> = input_schema
                 .get("required")
                 .and_then(serde_json::Value::as_array)
-                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect());
 
             for (name, prop) in props {
                 let prop_type = prop.get("type").and_then(|t| t.as_str()).unwrap_or("any");
@@ -2614,7 +2767,7 @@ mod tests {
             false,
             DataReductionFlags::default(),
             true,
-            &dir.path().join("no-daemon-here.sock"),
+            Some(&dir.path().join("no-daemon-here.sock")),
         )
         .await;
         let log = std::fs::read_to_string(&audit_path).expect("audit.log exists");
@@ -2721,6 +2874,321 @@ mod tests {
         assert_eq!(request["method"], "tools/call");
         assert_eq!(request["params"]["name"], "ssh_exec");
         assert_eq!(request["params"]["arguments"], args);
+    }
+
+    // ============== The daemon socket: who the call is handed to ==============
+
+    const FORWARD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+    const ROOMY: u64 = 1 << 20;
+
+    /// A daemon that is only a socket of this test, and the user it runs as.
+    fn daemon_socket() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        tokio::net::UnixListener,
+        u32,
+    ) {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge-mcp.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let me = std::fs::metadata(&path).unwrap().uid();
+        (dir, path, listener, me)
+    }
+
+    /// Accept one connection, read its request line, and answer with what
+    /// `answer` makes of the id of the request. Returns the request line.
+    fn serve_one(
+        listener: tokio::net::UnixListener,
+        answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> tokio::task::JoinHandle<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            writer
+                .write_all(&answer(request["id"].as_str().unwrap()))
+                .await
+                .unwrap();
+            line
+        })
+    }
+
+    fn answer_line(id: &str, text: &str) -> Vec<u8> {
+        let mut line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "content": [{ "type": "text", "text": text }], "isError": false },
+        })
+        .to_string()
+        .into_bytes();
+        line.push(b'\n');
+        line
+    }
+
+    /// A call goes only to a process that runs as this very user: not to
+    /// another user's, not to root's, not to one the kernel says nothing of.
+    #[test]
+    fn a_call_is_handed_only_to_a_process_of_this_very_user() {
+        assert!(is_this_users_daemon(Some(1000), 1000));
+        assert!(is_this_users_daemon(Some(0), 0));
+        assert!(!is_this_users_daemon(Some(1001), 1000));
+        assert!(
+            !is_this_users_daemon(Some(0), 1000),
+            "root is not this user"
+        );
+        assert!(!is_this_users_daemon(Some(1000), 0), "nor is a user root");
+        assert!(!is_this_users_daemon(None, 1000));
+    }
+
+    /// The listener is not a process of this user (here: the CLI is told it
+    /// runs as another one). Not a byte reaches it, and the caller is told to
+    /// run the call in-process. The control is the next test: the same
+    /// listener, for the user it runs as, receives the request.
+    #[tokio::test]
+    async fn a_daemon_of_another_user_is_never_written_to() {
+        use tokio::io::AsyncReadExt;
+
+        let (_dir, path, listener, me) = daemon_socket();
+        let secret = serde_json::json!({ "host": "h", "command": "echo hunter2" });
+
+        // Bounded: a CLI that wrote the call would wait for an answer this
+        // listener never sends.
+        let forwarded = tokio::time::timeout(
+            FORWARD_PATIENCE,
+            forward_as(
+                &path,
+                "ssh_exec",
+                &secret,
+                me.wrapping_add(1),
+                ROOMY,
+                FORWARD_PATIENCE,
+            ),
+        )
+        .await
+        .expect("nothing was handed over, so nothing waits for an answer")
+        .unwrap();
+        assert_eq!(
+            forwarded, None,
+            "the call is the caller's to run in-process"
+        );
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert!(
+            received.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    /// A daemon of this user is handed the call, with its envelope, and its
+    /// answer is the one returned. A notification the server sends first is
+    /// not taken for the answer.
+    #[tokio::test]
+    async fn a_daemon_of_this_user_is_handed_the_call_and_its_answer_returned() {
+        let (_dir, path, listener, me) = daemon_socket();
+        let served = serve_one(listener, |id| {
+            let mut lines =
+                br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"working"}}"#
+                    .to_vec();
+            lines.push(b'\n');
+            lines.extend(answer_line(id, "served"));
+            lines
+        });
+
+        let arguments = serde_json::json!({ "host": "h" });
+        let response = forward_as(&path, "ssh_status", &arguments, me, ROOMY, FORWARD_PATIENCE)
+            .await
+            .unwrap()
+            .expect("the daemon answered");
+        assert_eq!(response["result"]["content"][0]["text"], "served");
+
+        let request: serde_json::Value = serde_json::from_str(&served.await.unwrap()).unwrap();
+        assert_eq!(request["method"], "tools/call");
+        assert_eq!(request["params"]["name"], "ssh_status");
+        assert_eq!(request["params"]["arguments"], arguments);
+        assert_eq!(request["id"], response["id"]);
+    }
+
+    /// Once the call is handed over, a daemon whose answer cannot be used is
+    /// an error and never `Ok(None)`: `Ok(None)` would run the call a second
+    /// time in-process.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_used_is_an_error_and_never_a_second_run() {
+        type Answer = Box<dyn FnOnce(&str) -> Vec<u8> + Send>;
+        let cases: Vec<(&str, Answer, &str)> = vec![
+            (
+                "an answer past the cap",
+                Box::new(|id| answer_line(id, &"x".repeat(4096))),
+                "is larger than 1024 bytes",
+            ),
+            (
+                "a connection closed with no answer",
+                Box::new(|_| Vec::new()),
+                "closed the connection before it answered",
+            ),
+            (
+                "an answer cut before its newline",
+                Box::new(|id| {
+                    let mut line = answer_line(id, "cut");
+                    line.pop();
+                    line
+                }),
+                "closed the connection before it answered",
+            ),
+            (
+                "an answer to another request",
+                Box::new(|_| answer_line("another-id", "not yours")),
+                "something else than this call",
+            ),
+            (
+                "an answer with no id",
+                Box::new(|_| b"{\"jsonrpc\":\"2.0\",\"result\":{}}\n".to_vec()),
+                "something else than this call",
+            ),
+            (
+                "an answer of another protocol",
+                Box::new(|id| {
+                    format!("{{\"jsonrpc\":\"1.0\",\"id\":\"{id}\",\"result\":{{}}}}\n")
+                        .into_bytes()
+                }),
+                "something else than this call",
+            ),
+            (
+                "a question of the server",
+                Box::new(|_| {
+                    b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"elicitation/create\",\"params\":{}}\n"
+                        .to_vec()
+                }),
+                "asked this CLI a question",
+            ),
+            (
+                "a line that is not JSON",
+                Box::new(|_| b"not json\n".to_vec()),
+                "may have run it",
+            ),
+        ];
+        for (case, answer, said) in cases {
+            let (_dir, path, listener, me) = daemon_socket();
+            let served = serve_one(listener, answer);
+            let outcome = forward_as(
+                &path,
+                "ssh_status",
+                &serde_json::json!({}),
+                me,
+                1024,
+                FORWARD_PATIENCE,
+            )
+            .await;
+            let error = match outcome {
+                Err(error) => error.to_string(),
+                Ok(answer) => panic!("{case}: {answer:?}"),
+            };
+            assert!(error.contains(said), "{case}: {error}");
+            assert!(
+                error.contains("may have run it"),
+                "{case}: the error says the call was handed over: {error}"
+            );
+            assert!(
+                served.await.unwrap().contains("\"tools/call\""),
+                "{case}: the daemon did receive the call"
+            );
+        }
+    }
+
+    /// An answer of exactly the cap is read: the cap is the most the CLI
+    /// reads, not one byte less.
+    #[tokio::test]
+    async fn an_answer_of_exactly_the_cap_is_read() {
+        let (_dir, path, listener, me) = daemon_socket();
+        // The id is a UUID of 36 characters: the answer is 37 bytes longer
+        // than its frame around an empty id, newline included.
+        let cap = u64::try_from(answer_line("", "fits").len()).unwrap() + 36;
+        let served = serve_one(listener, |id| answer_line(id, "fits"));
+
+        let response = forward_as(
+            &path,
+            "ssh_status",
+            &serde_json::json!({}),
+            me,
+            cap,
+            FORWARD_PATIENCE,
+        )
+        .await
+        .unwrap()
+        .expect("the daemon answered");
+        assert_eq!(response["result"]["content"][0]["text"], "fits");
+        served.await.unwrap();
+    }
+
+    /// No socket, and nothing is sent anywhere: the caller runs the call.
+    #[tokio::test]
+    async fn no_daemon_means_the_call_runs_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let forwarded = forward_as(
+            &dir.path().join("absent.sock"),
+            "ssh_status",
+            &serde_json::json!({}),
+            crate::os::effective_uid(),
+            ROOMY,
+            FORWARD_PATIENCE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(forwarded, None);
+    }
+
+    /// A listener that takes no connection was handed nothing: the call
+    /// runs in-process, as with no daemon.
+    #[tokio::test]
+    async fn a_listener_that_takes_no_connection_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let _listener = socket.listen(1).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            match crate::daemon::knock(&path, FORWARD_PATIENCE).await {
+                crate::daemon::Knock::Answered(stream) => queued.push(stream),
+                crate::daemon::Knock::Busy => break,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        let forwarded = forward_as(
+            &path,
+            "ssh_status",
+            &serde_json::json!({}),
+            crate::os::effective_uid(),
+            ROOMY,
+            FORWARD_PATIENCE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(forwarded, None);
+    }
+
+    /// The cap follows `limits.max_output_bytes` when eight times it is more
+    /// than the floor, and never falls under the floor.
+    #[test]
+    fn the_reply_cap_is_64_mib_or_eight_times_the_output_limit() {
+        let mut config = Config::default();
+        config.limits.max_output_bytes = 1024;
+        assert_eq!(daemon_reply_cap(&config), 64 * 1024 * 1024);
+        config.limits.max_output_bytes = 8 * 1024 * 1024;
+        assert_eq!(daemon_reply_cap(&config), 64 * 1024 * 1024);
+        config.limits.max_output_bytes = 8 * 1024 * 1024 + 1;
+        assert_eq!(daemon_reply_cap(&config), 64 * 1024 * 1024 + 8);
+        config.limits.max_output_bytes = usize::MAX;
+        assert_eq!(daemon_reply_cap(&config), u64::MAX);
     }
 
     #[cfg(feature = "jq")]
@@ -5842,12 +6310,12 @@ mod tests {
         }
     }
 
-    /// The daemon path now reads the remote exit code from
+    /// The daemon path reads the remote exit code from
     /// `_meta[REMOTE_EXIT_CODE_META_KEY]`, so a bridge-side refusal (no code,
     /// `isError`) is 1 and a remote failure that the tool also calls an error
-    /// is 6 — the same two numbers the direct path gives. Responses are built
-    /// by the real producer, `JsonRpcResponse::tool_result`, not hand-written
-    /// JSON, so a rename of the key breaks the test.
+    /// is 6 — the same two numbers the direct path gives. Results are built
+    /// by `tool_result_value`, which writes the key, not hand-written JSON,
+    /// so a rename of the key breaks the test.
     #[test]
     fn the_daemon_path_distinguishes_a_remote_failure_from_a_bridge_refusal() {
         let remote =
@@ -5879,11 +6347,12 @@ mod tests {
 
     /// The acceptance criterion: `ssh_exec host=X command=false` must leave a
     /// non-zero `$?` under the daemon. `ssh_exec` reports the code WITHOUT
-    /// `isError` (the caller wrote the command), so before the `_meta` key the
-    /// daemon path read nothing and exited 0 while the direct path exited 6.
+    /// `isError` (the caller wrote the command), so the `_meta` key is all the
+    /// daemon path has to tell it from a success: without it the path would
+    /// exit 0 where the direct path exits 6.
     ///
-    /// Observed at `print_daemon_response` on a response the real server
-    /// serializer produced; no daemon process is spawned.
+    /// Observed at `print_daemon_response` on what `daemon_response_for`
+    /// builds; no daemon process is spawned.
     #[test]
     fn the_daemon_path_reports_a_free_form_tool_s_remote_failure() {
         let direct =
@@ -5913,11 +6382,17 @@ mod tests {
         assert_eq!(print_daemon_response(&bad, false).unwrap(), 0);
     }
 
-    /// What a daemon would hand back for `result`: the real server
-    /// serializer, wrapped as a JSON-RPC response and round-tripped as text.
+    /// What a daemon would hand back for `result`, as far as its exit code
+    /// goes: `tool_result_value`, which writes the `_meta` key, wrapped as a
+    /// JSON-RPC response and round-tripped as text. It is not all a server
+    /// writes (no `resultType`, no server identity); that the SDK's model
+    /// keeps the key is pinned in `mcp::server::answer`.
     fn daemon_response_for(result: &crate::mcp::protocol::ToolCallResult) -> serde_json::Value {
-        let response =
-            crate::mcp::protocol::JsonRpcResponse::tool_result(Some(serde_json::json!(1)), result);
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": crate::mcp::protocol::tool_result_value(result).unwrap(),
+        });
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap()
     }
 

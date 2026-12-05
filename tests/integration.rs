@@ -391,10 +391,10 @@ fn test_default_security_config() {
     assert_eq!(config.mode, SecurityMode::Standard);
 
     // Default whitelist is empty
-    assert_eq!(config.whitelist, [] as [std::string::String; 0]);
+    assert_eq!(config.whitelist, Vec::<String>::new());
 
     // Default blacklist has dangerous commands
-    assert_ne!(config.blacklist, [] as [std::string::String; 0]);
+    assert_ne!(config.blacklist, Vec::<String>::new());
     let blacklist_str = config.blacklist.join(" ");
     assert!(blacklist_str.contains("rm"));
     assert!(blacklist_str.contains("mkfs"));
@@ -404,10 +404,7 @@ fn test_default_security_config() {
     assert!(config.sanitize.enabled);
     // Builtin patterns are handled internally, custom patterns start empty
     assert_eq!(config.sanitize.custom_patterns.len(), 0);
-    assert_eq!(
-        config.sanitize.disable_builtin,
-        [] as [std::string::String; 0]
-    );
+    assert_eq!(config.sanitize.disable_builtin, Vec::<String>::new());
 }
 
 // =============================================================================

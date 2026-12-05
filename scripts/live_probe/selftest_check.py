@@ -199,16 +199,16 @@ INV = {
     "ssh_perf_trace":      {"group": "performance", "reduce": "-", "readonly": True,  "destructive": False},
     # Ruling R25 : tous les outils porteurs d'une charge shell. `scan_command()`
     # ne tournait que pour les trois premiers ; les autres passaient.
-    "ssh_pty_exec":        {"group": "pty",         "reduce": "-", "readonly": False, "destructive": False},
+    "ssh_pty_exec":        {"group": "pty",         "reduce": "-", "readonly": False, "destructive": True},
     "ssh_pty_interact":    {"group": "pty",         "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_canary_exec":     {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_rolling_exec":    {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_fleet_diff":      {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_docker_exec":     {"group": "docker",      "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_crictl_exec":     {"group": "cri",         "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_k8s_exec":        {"group": "kubernetes",  "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_cron_add":        {"group": "cron",        "reduce": "-", "readonly": False, "destructive": False},
-    "ssh_exec_multi":      {"group": "core",        "reduce": "-", "readonly": False, "destructive": False},
+    "ssh_canary_exec":     {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_rolling_exec":    {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_fleet_diff":      {"group": "orchestration", "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_docker_exec":     {"group": "docker",      "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_crictl_exec":     {"group": "cri",         "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_k8s_exec":        {"group": "kubernetes",  "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_cron_add":        {"group": "cron",        "reduce": "-", "readonly": False, "destructive": True},
+    "ssh_exec_multi":      {"group": "core",        "reduce": "-", "readonly": False, "destructive": True},
     # Fix round 11 : les outils dont le contrôle de chemin est devenu
     # tool-aware. `readonly`/`destructive` recopiés de l'inventaire réel — un
     # outil absent d'ici serait refusé par la branche « outil inexistant » et

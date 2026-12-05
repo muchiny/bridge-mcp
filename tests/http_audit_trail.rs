@@ -69,11 +69,12 @@ fn denying_config(path: std::path::PathBuf) -> Config {
             // before any connection is attempted.
             mode: SecurityMode::Standard,
             whitelist: Vec::new(),
-            // `ssh_exec` is annotated `destructive`, and the gate refuses
-            // outright when there is no session context — which is every
-            // request on this transport (`handle_request` passes `None`).
-            // That is a separate, still-open defect; switching the flag off
-            // here keeps these tests about the audit trail alone.
+            // `ssh_exec` is annotated `destructive`, and over HTTP a
+            // destructive tool cannot be confirmed (`BridgeHandler::answer_only`):
+            // it is refused outright while this flag is on. Switching the flag
+            // off here keeps these tests about the audit trail alone. `serve`
+            // refuses this config without OAuth (`refuse_unconfirmed_destructive`);
+            // these tests build the router and never call it.
             require_elicitation_on_destructive: false,
             ..SecurityConfig::default()
         },
@@ -108,6 +109,9 @@ fn exec_request() -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/mcp")
+        // A request built by hand has no `Host`, and the SDK's transport
+        // refuses one without it (400) before anything runs.
+        .header("host", "localhost")
         .header("origin", "http://localhost:5173")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")

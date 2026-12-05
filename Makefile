@@ -1,6 +1,6 @@
 # MCP SSH Bridge - Development Makefile
 
-.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint
+.PHONY: lint-no-default all build release check test test-otel test-daemon daemon-start daemon-stop daemon-status lint fmt fmt-check doc-check audit deny clean install setup help typos machete outdated quality mutants mutants-db mutants-file mutants-full security-audit zeroize-check geiger sbom security-tests semver-checks hack release-all release-target docker-build docker-scan deps-check deps-update ci-full release-pipeline careful bench bench-save bench-compare coverage coverage-check e2e-mock e2e-docker e2e-docker-up e2e-docker-down dxt sync-server-json registry-publish probe-install verify-install lint-stable markdownlint conformance vendor vendor-verify vendor-check kani
 
 # ---------------------------------------------------------------------------
 # Guards around optional tooling.
@@ -195,13 +195,16 @@ lint-stable:
 	RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target-stable \
 		cargo clippy --all-targets --all-features -- -D warnings
 
-# Format code
+# Format code. The fuzz harness is a workspace of its own, which `--all`
+# does not reach.
 fmt:
 	cargo fmt --all
+	cargo fmt --manifest-path fuzz/Cargo.toml
 
 # Check formatting
 fmt-check:
 	cargo fmt --all -- --check
+	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
 # Rustdoc as a lint: broken intra-doc links, bare URLs, invalid HTML
 doc-check:
@@ -221,6 +224,46 @@ audit:
 # License and dependency check
 deny:
 	cargo deny check
+
+# ---------------------------------------------------------------------------
+# Vendored dependencies: an offline build kit.
+#
+# .cargo/config.toml declares the source `vendored-sources` (the directory
+# vendor/) and does not make crates.io point at it: no cargo command reads
+# vendor/ unless it is given $(VENDORED). The tree is about 0.8 GB and is not
+# committed; `make vendor` writes it from Cargo.lock.
+#
+# The switch is a --config argument, not the environment variable
+# CARGO_SOURCE_CRATES_IO_REPLACE_WITH: cargo ignores that variable without a
+# word and resolves from the registry (measured 2026-11-26, cargo 1.100.0),
+# which would turn the offline check into a check of nothing.
+#
+# Not in `ci`: `vendor` needs the network once (or a registry cache that
+# already holds every package), and `vendor-check` compiles every dependency
+# again in its own target directory.
+VENDORED := --config 'source.crates-io.replace-with="vendored-sources"'
+
+# Write vendor/ from Cargo.lock: every registry package, one directory each
+# (<name>-<version>), then check it.
+vendor:
+	rm -rf vendor
+	cargo vendor --quiet --locked --versioned-dirs vendor > /dev/null
+	python3 scripts/vendor_verify.py
+
+# vendor/ is the tree Cargo.lock names. scripts/vendor_verify.py says what it
+# checks and what it cannot.
+vendor-verify:
+	python3 scripts/vendor_verify.py
+
+# The crate builds from vendor/ alone, with the network refused to cargo:
+# every target and every feature, so the dependency of one feature cannot be
+# missing from the tree. Its own target directory, on purpose: in target/ the
+# dependencies are already compiled from the registry, and cargo would reuse
+# them and prove nothing about the sources in vendor/.
+vendor-check:
+	python3 scripts/vendor_verify.py
+	CARGO_TARGET_DIR=target-vendored \
+		cargo check --locked --frozen --offline $(VENDORED) --all-targets --all-features
 
 # Clean build artifacts
 clean:
@@ -352,7 +395,7 @@ quality: fmt-check lint typos machete
 ci: fmt-check lint lint-stable lint-no-default test doc-check audit deny typos markdownlint
 
 # Full CI check (comprehensive - replaces GitHub Actions)
-ci-full: fmt-check lint lint-stable lint-no-default test audit typos markdownlint hack geiger doc-check
+ci-full: fmt-check lint lint-stable lint-no-default test audit typos markdownlint hack geiger doc-check kani
 	@echo "Full CI complete."
 
 # Setup development environment
@@ -415,10 +458,18 @@ mutants-db:
 	fi
 
 # Mutation testing of a single file: make mutants-file FILE=src/domain/output_cache.rs
+# Two optional settings, for a file whose mutants need them:
+#   FEATURES  the cargo features to build with (the HTTP transport is behind `http`).
+#   TESTS     run, against each mutant, only the tests of the library whose name
+#             contains one of these words. One test binary to link and a fraction
+#             of the suite: a mutant reported MISSED may still be caught by a test
+#             that was not run, so the CI job (--in-diff, whole suite) stays the
+#             reference.
+#   make mutants-file FILE=src/mcp/server/sdk.rs FEATURES=http TESTS='mcp::server::sdk mcp::transport::http'
 mutants-file:
-	@test -n "$(FILE)" || (echo "Usage: make mutants-file FILE=src/path/to/file.rs" && exit 1)
+	@test -n "$(FILE)" || (echo "Usage: make mutants-file FILE=src/path/to/file.rs [FEATURES=...] [TESTS='...']" && exit 1)
 	@if command -v cargo-mutants >/dev/null 2>&1; then \
-		$(MUTANTS_SAFE) --file "$(FILE)"; \
+		$(MUTANTS_SAFE) --file "$(FILE)" $(if $(FEATURES),--features $(FEATURES)) $(if $(TESTS),-- --lib $(TESTS)); \
 	else \
 		echo "cargo-mutants not installed, skipping. cargo install --locked cargo-mutants"; \
 	fi
@@ -437,6 +488,32 @@ careful:
 	else \
 		echo "cargo-careful not installed, skipping. cargo install cargo-careful"; \
 	fi
+
+# Proofs of src/kernel, by Kani (cargo install --locked kani-verifier, then
+# cargo kani setup). Kani reads each file of the kernel alone, which is why a
+# file there names nothing outside the standard library, and proves every
+# `#[kani::proof]` harness of it for every input.
+#
+# `kani FILE` answers 0 on a file that holds no harness, so the grep is what
+# keeps a file nothing proves from passing. The flags give the file the
+# edition of the crate and tell rustc that `cfg(test)` is a known name.
+#
+# The solver takes what memory it is given: the proof of a function that
+# allocates reached 17 GB in two minutes before it was stopped. KANI_MEMORY_KB
+# caps the address space of each proof, so that one too heavy for the kernel
+# fails here and does not take the machine down. The proofs kept need under
+# 1 GB.
+KANI_RUSTFLAGS := --edition 2024 --check-cfg=cfg(test)
+KANI_MEMORY_KB ?= 8388608
+kani:
+	@$(call need,kani,cargo install --locked kani-verifier && cargo kani setup)
+	@set -e; ulimit -v $(KANI_MEMORY_KB); \
+	for file in $$(find src/kernel -name '*.rs' ! -name mod.rs | sort); do \
+		grep -q '^ *#\[kani::proof\]$$' "$$file" \
+			|| { echo "$$file: no #[kani::proof] harness, nothing would be proved"; exit 1; }; \
+		echo "kani $$file"; \
+		RUSTFLAGS='$(KANI_RUSTFLAGS)' kani "$$file"; \
+	done
 
 # Run benchmarks
 bench:
@@ -565,6 +642,18 @@ deps-update:
 e2e-mock:
 	cargo test --test e2e_mock -- --nocapture
 
+# Official MCP conformance suite (`@modelcontextprotocol/conformance`) against
+# the real `serve-http`, for the one revision this server speaks. Not in `ci`:
+# it needs node/npm and the npm registry. The expected failures, each with its
+# reason, are in tests/conformance-baseline.yml; the `conformance-http` CI job
+# runs the same script.
+#
+# `--all-features`, like `test`, so the binary is the one `make test` already
+# built rather than a second multi-GB set of artifacts.
+conformance:
+	cargo build --all-features --bin bridge-mcp
+	scripts/conformance.sh target/debug/bridge-mcp
+
 # Docker-based E2E tests (real SSH, requires docker)
 # Not `e2e-docker: e2e-docker-up`: a failing prerequisite aborts before the
 # recipe body, so a timed-out `up --wait` would skip teardown and leave port
@@ -671,6 +760,9 @@ help:
 	@echo "  machete          - Check for unused dependencies"
 	@echo "  outdated         - Check for outdated dependencies"
 	@echo "  sbom             - Generate SBOM (CycloneDX)"
+	@echo "  vendor           - Write vendor/ from Cargo.lock (not committed) and verify it"
+	@echo "  vendor-verify    - Check vendor/ against Cargo.lock, print the tree digest"
+	@echo "  vendor-check     - Build from vendor/ alone: --locked --frozen --offline"
 	@echo ""
 	@echo "Testing:"
 	@echo "  coverage         - Generate HTML coverage report (cargo-llvm-cov, --lib)"
@@ -681,10 +773,12 @@ help:
 	@echo "  mutants-full     - [CI-ONLY] refuses locally, points to CI jobs"
 	@echo "  semver-checks    - Check for semver-breaking changes"
 	@echo "  careful          - Extra runtime checks (cargo-careful + nightly)"
+	@echo "  kani             - Prove the functions of src/kernel for every input (Kani)"
 	@echo "  bench            - Run benchmarks"
 	@echo "  bench-save       - Save benchmark baseline"
 	@echo "  bench-compare    - Compare against saved baseline"
 	@echo "  e2e-mock         - Mock-based E2E pipeline tests (fast, no SSH)"
+	@echo "  conformance      - Official MCP conformance suite against serve-http (needs node and npm)"
 	@echo "  e2e-docker       - Docker-based E2E tests (real SSH, requires docker)"
 	@echo "  e2e-docker-up    - Start Docker SSH test server"
 	@echo "  e2e-docker-down  - Stop Docker SSH test server"

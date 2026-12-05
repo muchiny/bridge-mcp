@@ -1,0 +1,8 @@
+{
+  "name": "bridge-mcp-conformance-suite",
+  "private": true,
+  "description": "Pins the official MCP conformance suite and its whole dependency tree for scripts/conformance.sh. Not part of the Rust build; nothing here is shipped.",
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+  }
+}

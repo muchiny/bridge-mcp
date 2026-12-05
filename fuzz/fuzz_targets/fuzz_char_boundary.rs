@@ -1,7 +1,7 @@
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use bridge_mcp::{ceil_char_boundary, floor_char_boundary};
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: (&str, u16)| {
     let (s, idx_raw) = data;

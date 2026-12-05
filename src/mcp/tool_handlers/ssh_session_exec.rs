@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{elapsed_ms, u64_to_usize};
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -30,7 +31,11 @@ struct SshSessionExecArgs {
 }
 
 /// SSH Session Exec tool handler
-#[mcp_tool(name = "ssh_session_exec", group = "sessions", annotation = "mutating")]
+#[mcp_tool(
+    name = "ssh_session_exec",
+    group = "sessions",
+    annotation = "destructive"
+)]
 pub struct SshSessionExecHandler;
 
 impl SshSessionExecHandler {
@@ -249,7 +254,7 @@ impl ToolHandler for SshSessionExecHandler {
                     &e.to_string(),
                 );
             })?;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms = elapsed_ms(started.elapsed());
 
         // `ssh_exec` gets this from `process_success`; a session formats its
         // own response, so it must record the trace itself. `args.command` —
@@ -270,10 +275,9 @@ impl ToolHandler for SshSessionExecHandler {
         let sanitized_output = ctx.sanitizer.sanitize(&result.output);
 
         // Apply smart truncation with optional caching
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
         let output_text = truncate_output_with_cache(
             &sanitized_output,
             max_chars,

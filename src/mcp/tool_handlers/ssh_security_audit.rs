@@ -446,13 +446,12 @@ mod tests {
             .unwrap();
 
         let mut sections = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            if let crate::mcp::protocol::WriterMessage::Notification(n) = msg {
-                let params = n.params.unwrap();
-                assert_eq!(params["logger"], "ssh_security_audit");
-                assert_eq!(params["data"]["phase"], "section");
-                sections.push(params["data"]["name"].as_str().unwrap().to_string());
-            }
+        while let Ok(n) = rx.try_recv() {
+            let n = crate::mcp::notifications::wire(&n);
+            let params = &n["params"];
+            assert_eq!(params["logger"], "ssh_security_audit");
+            assert_eq!(params["data"]["phase"], "section");
+            sections.push(params["data"]["name"].as_str().unwrap().to_string());
         }
         assert!(sections.contains(&"USERS".to_string()));
         assert!(sections.contains(&"SUID BINARIES".to_string()));

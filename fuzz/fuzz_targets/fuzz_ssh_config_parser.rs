@@ -1,7 +1,7 @@
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use bridge_mcp::config::ssh_config::parse_ssh_config_content;
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &str| {
     // Fuzz the SSH config parser with arbitrary content.
@@ -12,8 +12,15 @@ fuzz_target!(|data: &str| {
     // Invariants:
 
     // 1. Empty input must produce empty output
-    if data.trim().is_empty() || data.lines().all(|l| l.trim().is_empty() || l.trim().starts_with('#')) {
-        assert!(hosts.is_empty(), "Empty/comment-only config must produce no hosts");
+    if data.trim().is_empty()
+        || data
+            .lines()
+            .all(|l| l.trim().is_empty() || l.trim().starts_with('#'))
+    {
+        assert!(
+            hosts.is_empty(),
+            "Empty/comment-only config must produce no hosts"
+        );
     }
 
     // 2. All returned hosts must have non-empty hostname and user

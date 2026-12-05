@@ -170,6 +170,7 @@ const BEHAVIORAL_DESTRUCTIVE: &[&str] = &[
     "ssh_podman_compose",   // `down -v` / `rm -v` delete volumes, `kill`, `down --rmi all`
     "ssh_esxi_snapshot",    // `remove_all` permanently deletes snapshots
     "ssh_ldap_modify",      // LDIF `changetype: delete` removes entries
+    "ssh_ldap_add",         // ldapadd carries out a `changetype: delete` record too
     "ssh_vault_write",      // overwrites a secret (KV v1 has no versioning)
     "ssh_pkg_update",       // full system upgrade can remove/replace packages
     "ssh_k8s_drain", // kubectl drain evicts all pods from a node — irreversible workload disruption
@@ -188,6 +189,28 @@ const BEHAVIORAL_DESTRUCTIVE: &[&str] = &[
     // anywhere the account can write that is not hidden (maintainer decision 8.0.0:
     // it asks for confirmation; it was `mutating`).
     "ssh_git_clone",
+    // A command the caller writes, run as ssh_exec runs one: on several hosts, in a
+    // session, in a PTY, in a container or a pod, or later by cron (TM-201; each was
+    // `mutating`, which let a client run through them what ssh_exec asks about).
+    "ssh_exec_multi",
+    "ssh_session_exec",
+    "ssh_pty_exec",
+    "ssh_canary_exec",
+    "ssh_rolling_exec",
+    "ssh_fleet_diff",
+    "ssh_docker_exec",
+    "ssh_podman_exec",
+    "ssh_crictl_exec",
+    "ssh_k8s_exec",
+    "ssh_cron_add",
+    // A statement the caller writes, run by the database or the store: any SQL
+    // (DROP, DELETE, and with a superuser role `COPY ... TO PROGRAM`, which runs a
+    // program on the server) or a Redis command the allowlist admits (`DEL`,
+    // `RENAME`, `SET`, `RESTORE`).
+    "ssh_db_query",
+    "ssh_postgresql_query",
+    "ssh_mysql_query",
+    "ssh_redis_cli",
 ];
 
 #[test]
@@ -209,6 +232,184 @@ fn behavioral_destructive_tools_are_destructive() {
         "behaviorally-destructive tools must be annotated `destructive` \
          (edit the handler macro, or remove from BEHAVIORAL_DESTRUCTIVE if \
          intentionally downgraded): {violations:#?}"
+    );
+}
+
+/// The calls by which a handler submits a command it was given to the
+/// command policy: `validate_free_form_command` for a fragment spliced into a
+/// built command, `execute_use_case.validate` for a whole command. A handler
+/// that makes one runs what the caller wrote.
+const CALLS_THAT_JUDGE_A_GIVEN_COMMAND: &[&str] =
+    &["validate_free_form_command(", "execute_use_case.validate("];
+
+/// The source of a handler without its comments and with no whitespace, so
+/// that a call cut over two lines (`ctx.execute_use_case` then `.validate(`)
+/// reads as one, and a doc comment that names a call is not one.
+fn code_of(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// The names declared by the `#[mcp_tool(…)]` and `#[mcp_standard_tool(…)]`
+/// attributes of a handler, read from its code as [`code_of`] returns it.
+fn declared_tools(code: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for attribute in ["#[mcp_tool(", "#[mcp_standard_tool("] {
+        for after in code.split(attribute).skip(1) {
+            let arguments = after
+                .split_once(")]")
+                .map_or(after, |(arguments, _)| arguments);
+            let Some((_, rest)) = arguments.split_once("name=\"") else {
+                continue;
+            };
+            if let Some((name, _)) = rest.split_once('"') {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// A tool whose handler submits a command it was given to the command policy
+/// runs what its caller wrote, as `ssh_exec` does, so it is annotated
+/// `destructive` and asks before it runs. A handler that hands the policy a
+/// command it was given fails here until its annotation says so; the list
+/// above does not have to know it. A handler that forgets the validator is
+/// not seen here: [`a_tool_whose_schema_takes_a_command_is_destructive`] sees
+/// it when its schema names the command as the other tools do.
+#[test]
+fn a_tool_that_runs_a_command_it_is_given_is_destructive() {
+    use std::collections::HashMap;
+    let kinds: HashMap<&str, ToolAnnotationKind> = inventory::iter::<ToolRegistryEntry>()
+        .map(|e| (e.name, e.annotation_kind))
+        .collect();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/mcp/tool_handlers");
+    let mut judged = Vec::new();
+    let mut violations = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("the handlers directory is readable") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a handler is UTF-8");
+        let code = code_of(&source);
+        if !CALLS_THAT_JUDGE_A_GIVEN_COMMAND
+            .iter()
+            .any(|call| code.contains(call))
+        {
+            continue;
+        }
+        let names = declared_tools(&code);
+        if names.is_empty() {
+            violations.push(format!(
+                "{}: judges a command and declares no tool",
+                path.display()
+            ));
+        }
+        for name in names {
+            match kinds.get(name.as_str()) {
+                Some(ToolAnnotationKind::Destructive) => {}
+                other => violations.push(format!("{name}: {other:?} (expected Destructive)")),
+            }
+            judged.push(name);
+        }
+    }
+    assert!(
+        judged.iter().any(|name| name == "ssh_exec")
+            && judged.iter().any(|name| name == "ssh_docker_exec"),
+        "the scan no longer sees ssh_exec or ssh_docker_exec: a call was renamed, so \
+         CALLS_THAT_JUDGE_A_GIVEN_COMMAND is out of date (found {judged:?})"
+    );
+    assert!(
+        violations.is_empty(),
+        "a tool that runs a command it is given must be annotated `destructive`: {violations:#?}"
+    );
+}
+
+/// The names an input schema gives a command the tool runs: a command line
+/// (`command`, `commands`, `script`), the command run after each step
+/// (`health_check`), its words (`argv`), or a statement a database or a
+/// directory runs (`query`, `ldif`).
+const PROPERTIES_THAT_CARRY_A_COMMAND: &[&str] = &[
+    "command",
+    "commands",
+    "script",
+    "health_check",
+    "argv",
+    "query",
+    "ldif",
+];
+
+/// Tools whose schema gives one of those names to something nothing runs,
+/// and why they keep their annotation.
+const NOT_A_COMMAND_LINE: &[(&str, &str)] = &[
+    (
+        "ssh_pkg_search",
+        "`query` is a package name the package manager searches for",
+    ),
+    (
+        "ssh_win_update_search",
+        "`query` is a keyword searched for in the titles of updates",
+    ),
+];
+
+/// A tool whose input schema takes a command, under one of the names of
+/// [`PROPERTIES_THAT_CARRY_A_COMMAND`], is annotated `destructive`, whether or
+/// not its handler submits that command to the policy: a handler that splices
+/// it into its command line and forgets the validator fails here. A command
+/// given under another name is seen by neither rule (TM-101).
+#[test]
+fn a_tool_whose_schema_takes_a_command_is_destructive() {
+    let mut violations = Vec::new();
+    let mut carriers = Vec::new();
+    for entry in inventory::iter::<ToolRegistryEntry>() {
+        let schema: serde_json::Value =
+            serde_json::from_str((entry.factory)().schema().input_schema)
+                .expect("every input schema is JSON");
+        let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let named: Vec<&str> = PROPERTIES_THAT_CARRY_A_COMMAND
+            .iter()
+            .copied()
+            .filter(|property| properties.contains_key(*property))
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        carriers.push(entry.name);
+        let excepted = NOT_A_COMMAND_LINE
+            .iter()
+            .any(|(name, _)| *name == entry.name);
+        if entry.annotation_kind != ToolAnnotationKind::Destructive && !excepted {
+            violations.push(format!(
+                "{}: {:?}, takes {named:?} (expected Destructive)",
+                entry.name, entry.annotation_kind
+            ));
+        }
+    }
+    for (name, _) in NOT_A_COMMAND_LINE {
+        assert!(
+            carriers.contains(name),
+            "{name} is in NOT_A_COMMAND_LINE but its schema takes no command: remove it"
+        );
+    }
+    assert!(
+        carriers.contains(&"ssh_exec"),
+        "the scan no longer sees ssh_exec's `command`: PROPERTIES_THAT_CARRY_A_COMMAND \
+         is out of date (found {carriers:?})"
+    );
+    assert!(
+        violations.is_empty(),
+        "a tool whose schema takes a command must be annotated `destructive`, or be \
+         listed in NOT_A_COMMAND_LINE with its reason: {violations:#?}"
     );
 }
 

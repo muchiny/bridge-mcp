@@ -158,7 +158,8 @@ impl ToolHandler for SshAwxWorkflowFailedNodesHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

@@ -377,7 +377,7 @@ impl ToolHandler for SshAwxJobFollowHandler {
 
         // Execute with extended timeout
         let mut exec_limits = limits.clone();
-        exec_limits.command_timeout_seconds = max_wait + 30; // extra buffer
+        exec_limits.command_timeout_seconds = max_wait.saturating_add(30); // extra buffer
 
         let mut conn = ctx
             .connection_pool
@@ -413,7 +413,8 @@ impl ToolHandler for SshAwxJobFollowHandler {
             &mut stdout,
             &dr,
             crate::domain::output_kind::OutputKind::Json,
-        )?;
+        )
+        .await?;
 
         let result = ToolCallResult::text(stdout);
         if response.exit_code == 0 {

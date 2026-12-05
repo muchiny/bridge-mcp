@@ -148,7 +148,8 @@ impl ToolHandler for SshAwxJobStatusHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

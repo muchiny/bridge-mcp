@@ -323,9 +323,8 @@ fn load_half(rest: &mut &[u8]) {
         return;
     };
 
-    let raw = format!(
-        "{text_1} {text_5} {text_15} 1/234 5678\n{uptime}.{uptime_frac:02} 98765.43\n"
-    );
+    let raw =
+        format!("{text_1} {text_5} {text_15} 1/234 5678\n{uptime}.{uptime_frac:02} 98765.43\n");
 
     let Some(load) = parse_load(&raw) else {
         panic!("a well-formed /proc/loadavg pair must parse: {raw:?}");

@@ -36,10 +36,10 @@ pub struct DataReductionArgs {
     pub limit: Option<u64>,
 
     /// Output format for jq/yq filter results. `"json"` (default) returns
-    /// jaq-native JSON serialization. `"tsv"` joins array elements with
-    /// tabs and rows with newlines for maximum token efficiency.
-    /// The jq/yq filter must produce arrays for TSV output (objects
-    /// fall back to JSON serialization).
+    /// jaq-native JSON serialization. `"tsv"` writes each result as one
+    /// row for maximum token efficiency: the elements of an array, or the
+    /// values of an object in key order, joined by tabs, each value escaped
+    /// as jq's `@tsv` does (`crate::domain::tsv`).
     #[cfg(feature = "jq")]
     pub output_format: Option<String>,
 }

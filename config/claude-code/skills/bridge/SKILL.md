@@ -152,9 +152,14 @@ filter runs BEFORE truncation, so you don't lose data to the cap.
 
 1. Verify connectivity with `status` before executing tools
 2. Use `--json` output for structured parsing
-3. Use `--dry-run` before destructive operations
+3. Use `--dry-run` before destructive operations. A destructive tool, which
+   includes every tool that runs a command or a statement you write
+   (`ssh_exec`, `ssh_exec_multi`, `ssh_db_query`, ...), exits 4 without a terminal
+   unless `--yes` is passed, and is refused through a running daemon even
+   with `--yes`
 4. Report results clearly with host name and command executed
 5. Run `describe-tool` first on unknown tools — the schema tells you which
    reduction params apply and is ~200 tokens
 6. Prefer `output_format=tsv` for list-style JSON — 60-80% fewer tokens than
-   pretty JSON
+   pretty JSON. A tab, line feed, carriage return or backslash inside a value
+   comes back as `\t`, `\n`, `\r` or `\\`, as jq's `@tsv` writes it

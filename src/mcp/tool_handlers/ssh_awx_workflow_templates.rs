@@ -160,7 +160,8 @@ impl ToolHandler for SshAwxWorkflowTemplatesHandler {
             &mut stdout,
             &dr,
             OutputKind::Json,
-        )?;
+        )
+        .await?;
         Ok(ToolCallResult::text(stdout))
     }
 }

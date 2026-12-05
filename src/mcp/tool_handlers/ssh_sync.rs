@@ -11,6 +11,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::u64_to_f64;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -87,7 +88,10 @@ impl ToolHandler for SshSyncHandler {
         }
     }
 
-    #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one handler, one sequence of steps read top to bottom"
+    )]
     async fn execute(&self, args: Option<Value>, ctx: &ToolContext) -> Result<ToolCallResult> {
         let Some(v) = args else {
             return Err(BridgeError::McpMissingParam {
@@ -245,8 +249,8 @@ impl ToolHandler for SshSyncHandler {
         );
         let _ = writeln!(output, "  Duration: {}ms", transfer_result.duration_ms);
         if transfer_result.duration_ms > 0 {
-            let speed = transfer_result.bytes_transferred as f64
-                / transfer_result.duration_ms as f64
+            let speed = u64_to_f64(transfer_result.bytes_transferred)
+                / u64_to_f64(transfer_result.duration_ms)
                 * 1000.0
                 / 1_000_000.0;
             let _ = writeln!(output, "  Speed: {speed:.2} MB/s");

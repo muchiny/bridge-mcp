@@ -52,6 +52,10 @@
 //! `tempfile::TempDir` so `upload_file` / `download_file` / `read_dir` /
 //! `mkdir_recursive` actually round-trip real bytes.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
 #![allow(dead_code)] // Helpers may be unused depending on which test binary links them.
 #![allow(
     clippy::cast_possible_truncation,
@@ -864,7 +868,7 @@ impl russh_sftp::server::Handler for MockSftpSession {
         let mut f = std::fs::File::open(&h.path).map_err(|e| io_error_to_status(&e))?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| io_error_to_status(&e))?;
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| StatusCode::Failure)?];
         let n = f.read(&mut buf).map_err(|e| io_error_to_status(&e))?;
         if n == 0 {
             return Err(StatusCode::Eof);

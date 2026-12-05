@@ -240,8 +240,8 @@ mod rpi {
             "Tool returned error: {:?}",
             result.content
         );
-        match &result.content[0] {
-            bridge_mcp::ports::protocol::ToolContent::Text { text } => text.clone(),
+        match result.content.first() {
+            Some(bridge_mcp::ports::protocol::ToolContent::Text { text }) => text.clone(),
             _ => panic!("Expected Text content"),
         }
     }
@@ -255,8 +255,8 @@ mod rpi {
     ) -> (String, bool) {
         match handler.execute(Some(args), ctx).await {
             Ok(result) => {
-                let text = match &result.content[0] {
-                    bridge_mcp::ports::protocol::ToolContent::Text { text } => text.clone(),
+                let text = match result.content.first() {
+                    Some(bridge_mcp::ports::protocol::ToolContent::Text { text }) => text.clone(),
                     _ => panic!("Expected Text content"),
                 };
                 (text, result.is_error == Some(true))

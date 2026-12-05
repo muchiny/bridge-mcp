@@ -9,6 +9,11 @@
 //! We intentionally do NOT test actual SSH execution here — that's
 //! covered by `e2e_raspberry.rs` which requires a real Pi.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -180,6 +185,171 @@ fn test_daemon_double_start_is_rejected() {
     assert!(second.is_err(), "second acquire must fail");
 }
 
+/// The binary, end to end: `daemon start` serves, `daemon status` sees it,
+/// and `daemon stop` ends it, by the process the kernel reports on the socket
+/// and the pid file records under its lock. The daemon exits on the signal,
+/// and its socket and pid file are gone afterwards.
+#[test]
+fn daemon_stop_ends_the_daemon_that_daemon_start_started() {
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let config = tmp.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        "hosts:\n  h:\n    hostname: \"192.0.2.1\"\n    user: u\n    auth:\n      type: agent\n\
+         audit:\n  enabled: false\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let socket = tmp.path().join("d.sock");
+    let bridge = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bridge-mcp"));
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .arg("--socket-path")
+            .arg(&socket)
+            .env("HOME", tmp.path())
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env("XDG_RUNTIME_DIR", tmp.path());
+        command
+    };
+
+    let mut daemon = bridge(&["daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the daemon");
+    let accepting = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(wait_until_accepting(&socket));
+    if !accepting {
+        let _ = daemon.kill();
+        panic!("the daemon never accepted on {}", socket.display());
+    }
+
+    let status = bridge(&["daemon", "status"]).output().unwrap();
+    let said = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        said.contains("Daemon is running.") && said.contains(&daemon.id().to_string()),
+        "{said}"
+    );
+
+    let stop = bridge(&["daemon", "stop"]).output().unwrap();
+    assert!(
+        stop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop.stdout).contains("Daemon stopped."));
+
+    // `stop` returned once the lock was released, which the daemon does
+    // last: it has exited, or is about to.
+    let mut exited = None;
+    for _ in 0..50 {
+        exited = daemon.try_wait().unwrap();
+        if exited.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(exited) = exited else {
+        let _ = daemon.kill();
+        panic!("the daemon still runs after `daemon stop`");
+    };
+    assert!(
+        exited.success(),
+        "the daemon unwound on SIGTERM: {exited:?}"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    assert!(
+        !tmp.path().join("d.sock.pid").exists(),
+        "the pid file is removed"
+    );
+
+    let status = bridge(&["daemon", "status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon is not running."));
+}
+
+/// Without `--socket-path`, `daemon start` listens in `XDG_RUNTIME_DIR` when
+/// only this user can enter it, and otherwise under the state directory, in
+/// a directory it creates `0700`. `daemon stop` finds it at the same place.
+#[test]
+fn the_default_socket_is_in_a_private_runtime_dir_or_under_the_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for runtime_mode in [0o700, 0o755] {
+        let tmp = TempDir::new().expect("create tempdir");
+        let config = tmp.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            "hosts:\n  h:\n    hostname: \"192.0.2.1\"\n    user: u\n    auth:\n      type: agent\n\
+             audit:\n  enabled: false\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(runtime_mode)).unwrap();
+        let socket = if runtime_mode == 0o700 {
+            runtime.join("bridge-mcp.sock")
+        } else {
+            tmp.path().join(".local/state/bridge-mcp/bridge-mcp.sock")
+        };
+        let bridge = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_bridge-mcp"));
+            command
+                .arg("--config")
+                .arg(&config)
+                .args(args)
+                .env("HOME", tmp.path())
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .env("XDG_RUNTIME_DIR", &runtime);
+            command
+        };
+
+        let mut daemon = bridge(&["daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the daemon");
+        let accepting = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(wait_until_accepting(&socket));
+        if !accepting {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("the daemon never accepted on {}", socket.display());
+        }
+        let modes = (mode(&socket), mode(socket.parent().unwrap()));
+
+        let stop = bridge(&["daemon", "stop"]).output().unwrap();
+        if !stop.status.success() {
+            let _ = daemon.kill();
+        }
+        let exited = daemon.wait().unwrap();
+        assert!(
+            stop.status.success(),
+            "runtime dir {runtime_mode:o}: {}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        assert!(exited.success(), "{exited:?}");
+        assert_eq!(modes, (0o600, 0o700), "runtime dir {runtime_mode:o}");
+        assert!(!socket.exists(), "the socket is removed");
+    }
+}
+
 /// Status reports Stale when the PID file references a dead process.
 #[test]
 fn test_daemon_status_reports_stale_for_dead_pid() {
@@ -198,8 +368,8 @@ fn test_daemon_status_reports_stale_for_dead_pid() {
 /// Supersedes `test_daemon_batch_requests_are_dispatched`, which sent three
 /// requests as a JSON array and asserted three responses came back.
 ///
-/// The daemon socket shares `serve_session()` with stdio, so it inherited
-/// batching from it — and 3.0.0 removes it from both. JSON-RPC batching was
+/// The daemon socket is served like stdio, so it inherited batching from
+/// it — and 3.0.0 removes it from both. JSON-RPC batching was
 /// dropped in revision 2025-06-18 and 2026-07-28 does not restore it:
 /// `JSONRPCMessage` has three object forms and no array form. Until now the
 /// HTTP transport refused an array while these two accepted one, so the
@@ -253,17 +423,15 @@ async fn a_json_array_is_refused_on_the_daemon_socket() {
     );
     // `-32600 Invalid Request`, not `-32700 Parse error`: the frame was
     // well-formed JSON. Telling the client its JSON was malformed would send
-    // it looking in the wrong place.
+    // it looking in the wrong place. The refusal is the SDK's, and it carries
+    // no `id`: none of the three could be the one it answers.
     assert_eq!(
         response["error"]["code"], -32600,
         "expected Invalid Request: {response}"
     );
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("batching"),
-        "the refusal must say what was wrong: {response}"
+        response.get("id").is_none(),
+        "one refusal for the frame, answering none of its ids: {response}"
     );
 
     // THE POSITIVE TWIN. Same connection, an ordinary single request. The
@@ -296,14 +464,16 @@ async fn a_json_array_is_refused_on_the_daemon_socket() {
     let _ = std::fs::remove_file(&pid_file);
 }
 
-/// **Sprint 3 Phase B.2:** malformed JSON on the daemon wire must not
-/// crash the session — it should receive a JSON-RPC `parse_error`
-/// (code -32700) and keep processing subsequent requests.
+/// A line that is not JSON does not end the connection, and is not answered:
+/// the next request is served, and its answer is the first thing written.
 ///
-/// Before A.5 the daemon silently dropped malformed lines. After the
-/// transport unification it reuses stdio's `parse_error` response path.
+/// Until 8.0.0 the line was answered `-32700` with `id: null`. The official
+/// SDK, which reads the socket now, ignores a line it cannot parse, as the
+/// other official SDKs do: there is no id to answer to, and a peer that
+/// echoes what it is sent would turn the answer into a storm (rmcp 3.11.0,
+/// `transport/async_rw.rs`).
 #[tokio::test(flavor = "multi_thread")]
-async fn test_daemon_parse_error_response_sent_for_bad_json() {
+async fn a_line_that_is_not_json_is_ignored_on_the_daemon_socket() {
     let tmp = TempDir::new().expect("create tempdir");
     let socket = tmp.path().join("parse.sock");
 
@@ -342,21 +512,8 @@ async fn test_daemon_parse_error_response_sent_for_bad_json() {
     let (r, _w) = client.split();
     let mut reader = BufReader::new(r);
 
-    // First response should be a parse_error (id = null).
-    let mut err_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut err_line))
-        .await
-        .expect("read timeout")
-        .expect("read ok");
-    let err_resp: serde_json::Value =
-        serde_json::from_str(err_line.trim()).expect("valid parse error json");
-    assert_eq!(
-        err_resp["error"]["code"].as_i64(),
-        Some(-32700),
-        "expected parse_error code, got: {err_line}"
-    );
-
-    // Second response should be the successful probe with id=99.
+    // The first thing written is the answer to the request: the line that
+    // was not JSON drew none.
     let mut ok_line = String::new();
     tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ok_line))
         .await
@@ -677,7 +834,9 @@ async fn the_audit_lines_are_on_disk_when_serve_returns() {
     assert_eq!(first["tool_name"], "ssh_session_close");
     assert_eq!(first["host"], "<no-host>");
     assert!(
-        first["result"]["Error"]["message"].is_string(),
+        first
+            .pointer("/result/Error/message")
+            .is_some_and(serde_json::Value::is_string),
         "a close on an unknown session id is an Error event: {first}"
     );
 

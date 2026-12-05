@@ -325,7 +325,9 @@ pub fn inject_reduction_schema(schema: &mut Value, kind: crate::domain::output_k
                     'tsv' joins each result row with tabs (and rows with newlines) for \
                     maximum token efficiency. To use TSV, your filter MUST produce arrays \
                     (e.g., '.[] | [.name, .status]'). Objects work too but the field order \
-                    is alphabetical. Token savings: ~60-80% on tabular data."
+                    is alphabetical. A tab, line feed, carriage return or backslash inside a \
+                    value is written \\t, \\n, \\r or \\\\ (as jq's @tsv does), so a value \
+                    never adds a column or a row. Token savings: ~60-80% on tabular data."
             }),
         );
     }
@@ -2959,6 +2961,11 @@ mod tests {
             "ssh_service_stop",
             // Behaviorally-destructive despite benign names (audit 2026-06-20).
             "ssh_exec",
+            // They run a command the caller writes, as ssh_exec does (TM-201).
+            "ssh_exec_multi",
+            "ssh_docker_exec",
+            // It runs the SQL statement the caller writes.
+            "ssh_db_query",
         ];
         for name in &destructive {
             let ann = tool_annotations(name);
@@ -2996,13 +3003,10 @@ mod tests {
     #[test]
     fn test_mutating_tools_annotations() {
         let mutating = [
-            "ssh_exec_multi",
-            "ssh_docker_exec",
             "ssh_git_pull",
             "ssh_helm_install",
             "ssh_terraform_apply",
             "ssh_upload",
-            "ssh_db_query",
             // Cleanup ops: release a resource, non-idempotent, NOT destructive
             // to the host (re-annotated from destructive 2026-07-03).
             "ssh_session_close",

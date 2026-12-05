@@ -2,12 +2,10 @@
 //!
 //! Lists available runbooks (built-in and user-defined).
 
-use std::fmt::Write;
-
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::domain::runbook;
+use crate::domain::{runbook, tsv};
 use crate::error::Result;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
@@ -66,26 +64,33 @@ impl ToolHandler for SshRunbookListHandler {
         }
 
         // TSV format for token efficiency (Category B)
-        let mut output = String::from("NAME\tVERSION\tSTEPS\tPARAMS\tDESCRIPTION\n");
-        for rb in &all_runbooks {
-            let params = if rb.params.is_empty() {
-                String::from("-")
-            } else {
-                rb.params.keys().cloned().collect::<Vec<_>>().join(",")
-            };
-            let _ = writeln!(
-                output,
-                "{}\t{}\t{}\t{}\t{}",
-                rb.name,
-                rb.version,
-                rb.steps.len(),
-                params,
-                rb.description
-            );
-        }
-
-        Ok(ToolCallResult::text(output))
+        Ok(ToolCallResult::text(runbook_table(&all_runbooks)))
     }
+}
+
+/// The runbooks as a table: a header, then one row per runbook, each value
+/// escaped (`tsv::row`) so that a description over several lines stays in
+/// its row.
+fn runbook_table(runbooks: &[runbook::Runbook]) -> String {
+    let mut output = tsv::row(["NAME", "VERSION", "STEPS", "PARAMS", "DESCRIPTION"]);
+    output.push('\n');
+    for rb in runbooks {
+        let params = if rb.params.is_empty() {
+            String::from("-")
+        } else {
+            rb.params.keys().cloned().collect::<Vec<_>>().join(",")
+        };
+        let steps = rb.steps.len().to_string();
+        output.push_str(&tsv::row([
+            rb.name.as_str(),
+            rb.version.as_str(),
+            steps.as_str(),
+            params.as_str(),
+            rb.description.as_str(),
+        ]));
+        output.push('\n');
+    }
+    output
 }
 
 #[cfg(test)]
@@ -112,5 +117,22 @@ mod tests {
         assert!(content.contains("disk_full_recovery"));
         assert!(content.contains("service_restart"));
         assert!(content.contains("oom_recovery"));
+    }
+
+    /// A description over several lines, or one with a tab, stays in the
+    /// row of its runbook.
+    #[test]
+    fn a_description_over_several_lines_stays_in_its_row() {
+        let book = runbook::Runbook {
+            name: "n".into(),
+            description: "x\ty\nz".into(),
+            version: "1.0".into(),
+            params: std::collections::HashMap::new(),
+            steps: vec![],
+        };
+        assert_eq!(
+            runbook_table(&[book]),
+            "NAME\tVERSION\tSTEPS\tPARAMS\tDESCRIPTION\nn\t1.0\t0\t-\tx\\ty\\nz\n"
+        );
     }
 }

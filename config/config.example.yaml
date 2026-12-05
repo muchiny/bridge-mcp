@@ -306,6 +306,9 @@ security:
   # allow destructive tools to execute without confirmation — NOT RECOMMENDED
   # in production. A compromised MCP client could otherwise mass-execute
   # destructive tools without surfacing to a human.
+  #
+  # `serve-http` refuses to start with `false` unless http.oauth.enabled is
+  # true: over HTTP nobody can be asked, and without OAuth nobody is known.
   require_elicitation_on_destructive: true
 
 # =============================================================================
@@ -734,6 +737,10 @@ tool_groups:
 #
 # JWKS HTTP fetching is not yet wired — configure static_keys for now.
 #
+# security.require_elicitation_on_destructive: false is refused at start
+# unless oauth.enabled is true: destructive tools would run unconfirmed for
+# any caller that reaches the bind address.
+#
 # RETIRED in 3.0.0 — `session_timeout_seconds` and `max_sessions` are now
 # REJECTED at load, not ignored. The HTTP transport became stateless and the
 # `Mcp-Session-Id` lifecycle they governed no longer exists, so neither key
@@ -746,6 +753,12 @@ tool_groups:
 # http:
 #   bind: "127.0.0.1:3000"
 #   max_body_size: 1048576       # 1 MiB
+#   # DNS-rebinding protection. An `Origin` header must be one of these; a
+#   # request with no `Origin` (any client that is not a browser) must name
+#   # the host of one of these in `Host`. Default: localhost, 127.0.0.1 and
+#   # [::1], http and https, any port. Setting the key REPLACES that default.
+#   # Behind a reverse proxy, have it forward the original `Host` (nginx:
+#   # `proxy_set_header Host $host`) and list the public origin here.
 #   allowed_origins:
 #     - "https://app.example.com"
 #   oauth:

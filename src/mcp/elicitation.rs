@@ -59,8 +59,10 @@ mod schema {
             "description": description,
             "enum": choices
         });
-        if let Some(d) = default {
-            obj["default"] = Value::String(d);
+        if let Some(d) = default
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("default".to_owned(), Value::String(d));
         }
         obj
     }
@@ -86,8 +88,13 @@ mod schema {
                 "enum": choices
             }
         });
-        if let Some(d) = default {
-            obj["default"] = Value::Array(d.into_iter().map(Value::String).collect());
+        if let Some(d) = default
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "default".to_owned(),
+                Value::Array(d.into_iter().map(Value::String).collect()),
+            );
         }
         obj
     }
@@ -116,14 +123,14 @@ fn fenced(content: &str, info: &str) -> String {
     let mut run = 0usize;
     for c in content.chars() {
         if c == '`' {
-            run += 1;
+            run = run.saturating_add(1);
             longest = longest.max(run);
         } else {
             run = 0;
         }
     }
     // At least three, and always one more than the longest run inside.
-    let fence = "`".repeat(longest.max(2) + 1);
+    let fence = "`".repeat(longest.max(2).saturating_add(1));
     format!("{fence}{info}\n{content}\n{fence}")
 }
 

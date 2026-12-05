@@ -36,7 +36,7 @@ impl_common_args!(SshRollingExecArgs);
 #[mcp_standard_tool(
     name = "ssh_rolling_exec",
     group = "orchestration",
-    annotation = "mutating"
+    annotation = "destructive"
 )]
 pub struct RollingExecTool;
 

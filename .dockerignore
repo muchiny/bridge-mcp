@@ -1,4 +1,7 @@
 target/
+target-*/
+vendor/
+.worktrees/
 .git/
 .github/
 .cargo/

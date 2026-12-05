@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{debug, warn};
 
+use crate::domain::Principal;
+
 /// OAuth configuration for the HTTP transport.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -436,7 +438,7 @@ pub async fn build_validator_from_runtime(cfg: &OAuthConfig) -> Result<OAuthVali
 /// from request extensions. When the validator extension is absent (server
 /// misconfiguration) the request is rejected with HTTP 503 rather than
 /// silently falling back to an empty key map.
-pub async fn oauth_middleware(request: Request, next: Next) -> Response {
+pub async fn oauth_middleware(mut request: Request, next: Next) -> Response {
     // Extract the OAuth config from extensions
     let config = request.extensions().get::<Arc<OAuthConfig>>().cloned();
 
@@ -474,6 +476,11 @@ pub async fn oauth_middleware(request: Request, next: Next) -> Response {
     match validator.validate_token(token) {
         Ok(claims) => {
             debug!(sub = %claims.sub, scopes = ?claims.scopes, "Token validated");
+            // Who the request comes from, for what serves it. A token that
+            // names no subject is valid and identifies nobody.
+            if let Some(principal) = Principal::bearer(&claims.iss, &claims.sub) {
+                request.extensions_mut().insert(principal);
+            }
             next.run(request).await
         }
         // 401 and 403 are DIFFERENT answers and the table says so: 401 is
@@ -707,19 +714,70 @@ mod tests {
     }
 }
 
+/// The tokens the tests of this transport present: signed with the key pair
+/// under `tests/fixtures/oauth/`, for a validator that trusts it.
 #[cfg(test)]
-mod jwt_verification_tests {
-    use super::*;
-    use base64::Engine;
+pub(super) mod test_tokens {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use serde_json::json;
+
+    use super::{OAuthConfig, OAuthValidator};
 
     fn priv_pem() -> &'static str {
         include_str!("../../../tests/fixtures/oauth/test_priv.pem")
     }
-    fn pub_pem() -> &'static str {
+
+    pub(in crate::mcp::transport) fn pub_pem() -> &'static str {
         include_str!("../../../tests/fixtures/oauth/test_pub.pem")
     }
+
+    /// What the validator of [`make_validator`] is configured with.
+    pub(in crate::mcp::transport) fn config() -> OAuthConfig {
+        OAuthConfig {
+            resource_metadata_url: String::new(),
+            enabled: true,
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            jwks_uri: None,
+            client_id: "test".to_string(),
+            required_scopes: vec!["mcp:tools:execute".to_string()],
+            static_keys: vec![],
+        }
+    }
+
+    pub(in crate::mcp::transport) fn make_validator() -> OAuthValidator {
+        let mut v = OAuthValidator::new(config());
+        v.set_static_keys(vec![("kid-test".to_string(), pub_pem().to_string())]);
+        v
+    }
+
+    pub(in crate::mcp::transport) fn sign_token(claims: &serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("kid-test".to_string());
+        encode(
+            &header,
+            claims,
+            &EncodingKey::from_rsa_pem(priv_pem().as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A token [`make_validator`] accepts, naming `subject`.
+    pub(in crate::mcp::transport) fn token_of(subject: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        sign_token(&json!({
+            "iss": "iss", "aud": "aud", "scope": "mcp:tools:execute",
+            "exp": now + 600, "iat": now, "sub": subject,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod jwt_verification_tests {
+    use super::test_tokens::{make_validator, pub_pem, sign_token, token_of};
+    use super::*;
+    use base64::Engine;
+    use serde_json::json;
 
     fn challenge_config() -> OAuthConfig {
         OAuthConfig {
@@ -821,31 +879,60 @@ mod jwt_verification_tests {
         );
     }
 
-    fn make_validator() -> OAuthValidator {
-        let cfg = OAuthConfig {
-            resource_metadata_url: String::new(),
-            enabled: true,
-            issuer: "iss".to_string(),
-            audience: "aud".to_string(),
-            jwks_uri: None,
-            client_id: "test".to_string(),
-            required_scopes: vec!["mcp:tools:execute".to_string()],
-            static_keys: vec![],
-        };
-        let mut v = OAuthValidator::new(cfg);
-        v.set_static_keys(vec![("kid-test".to_string(), pub_pem().to_string())]);
-        v
-    }
+    /// What serves a request behind [`oauth_middleware`] is told who its
+    /// caller is: the subject the validated token names, at its issuer. A
+    /// token whose subject is empty is served, and names nobody.
+    #[tokio::test]
+    async fn a_validated_token_names_the_caller_of_its_request() {
+        use tower::ServiceExt;
 
-    fn sign_token(claims: &serde_json::Value) -> String {
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("kid-test".to_string());
-        encode(
-            &header,
-            claims,
-            &EncodingKey::from_rsa_pem(priv_pem().as_bytes()).unwrap(),
-        )
-        .unwrap()
+        async fn who(request: Request) -> String {
+            request
+                .extensions()
+                .get::<Principal>()
+                .map_or_else(|| "nobody".to_owned(), Principal::binding)
+        }
+        let router = axum::Router::new()
+            .route("/", axum::routing::get(who))
+            .layer(axum::middleware::from_fn(oauth_middleware))
+            .layer(axum::Extension(Arc::new(super::test_tokens::config())))
+            .layer(axum::Extension(Arc::new(make_validator())));
+        let served_as = async |token: Option<String>| {
+            let mut request = axum::http::Request::builder().uri("/");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+
+        assert_eq!(
+            served_as(Some(token_of("alice"))).await,
+            (StatusCode::OK, "oauth:3:iss:alice".to_owned())
+        );
+        assert_eq!(
+            served_as(Some(token_of("bob"))).await,
+            (StatusCode::OK, "oauth:3:iss:bob".to_owned())
+        );
+        assert_eq!(
+            served_as(Some(token_of(""))).await,
+            (StatusCode::OK, "nobody".to_owned()),
+            "a token with an empty subject is valid and identifies nobody"
+        );
+        // Nothing is served, and so nobody is named, without a valid token.
+        assert_eq!(served_as(None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            served_as(Some("not-a-token".to_owned())).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     /// EVERY missing scope in one challenge, not the first one found.

@@ -181,8 +181,10 @@ pub fn build_instructions(config: &Config, tool_count: usize, client_name: Optio
          OVERRIDES: All tools accept timeout_seconds (override default timeout) and \
          max_output (override default output char limit) as optional parameters.\n\
          \n\
-         SAVE OUTPUT: Pass save_output=\"/path/to/file\" to any tool to persist full \
-         untruncated output to a file on the remote host \u{2014} useful for large results."
+         SAVE OUTPUT: Most tools take save_output=\"/path/to/file\" and write their full, \
+         untruncated output to that file on the machine running bridge-mcp. It is refused \
+         over Streamable HTTP: there, reduce the output (jq_filter, columns, limit) or page \
+         it with ssh_output_fetch."
     );
 
     out

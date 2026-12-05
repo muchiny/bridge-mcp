@@ -37,7 +37,7 @@ fn default_true() -> bool {
 impl_common_args!(SshCrictlExecArgs);
 
 /// Handler marker for `ssh_crictl_exec`.
-#[mcp_standard_tool(name = "ssh_crictl_exec", group = "cri", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_crictl_exec", group = "cri", annotation = "destructive")]
 pub struct CrictlExecTool;
 
 impl StandardTool for CrictlExecTool {

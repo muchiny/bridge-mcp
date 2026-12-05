@@ -18,14 +18,35 @@ use bridge_mcp::config::{default_config_path, load_config};
 use bridge_mcp::daemon;
 use bridge_mcp::telemetry::{TelemetryConfig, init_telemetry, shutdown_telemetry};
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // A filter child runs one filter and exits: no runtime, no telemetry, no
+    // configuration, nothing of the bridge it serves.
+    #[cfg(feature = "jq")]
+    if let Some(Commands::FilterChild {
+        cpu_seconds,
+        data_bytes,
+        address_space_bytes,
+    }) = cli.command
+    {
+        std::process::exit(bridge_mcp::filter_process::serve_child(
+            bridge_mcp::filter_process::Confinement {
+                cpu_seconds,
+                data_bytes,
+                address_space_bytes,
+            },
+        ));
+    }
+
+    run(cli)
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
-async fn main() -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     // Before any TLS client exists (see the function for why).
     bridge_mcp::install_tls_provider();
-
-    // Parse command line arguments
-    let cli = Cli::parse();
 
     // Determine if we're in MCP mode (no command or serve command)
     #[allow(unused_mut)]
@@ -261,18 +282,30 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Start { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::prepare_default_socket()?,
+                };
                 info!(path = %path.display(), "Starting daemon");
                 daemon::run_daemon(config, &path).await?;
             }
             DaemonAction::Stop { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
-                daemon::stop_daemon(&path)?;
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::default_socket_path()?,
+                };
+                daemon::stop_daemon(&path).await?;
                 println!("Daemon stopped.");
             }
             DaemonAction::Status { socket_path } => {
-                let path = socket_path.unwrap_or_else(daemon::default_socket_path);
-                match daemon::daemon_status(&path)? {
+                let path = match socket_path {
+                    Some(path) => path,
+                    None => daemon::default_socket_path()?,
+                };
+                let status = daemon::daemon_status(&path)?;
+                let unlocked_listener = !matches!(status, daemon::DaemonStatus::Running { .. })
+                    && daemon::something_listens(&path).await;
+                match status {
                     daemon::DaemonStatus::NotRunning => {
                         println!("Daemon is not running.");
                         println!("Socket path: {}", path.display());
@@ -287,6 +320,12 @@ async fn main() -> Result<()> {
                         println!("  Last PID: {pid}");
                         println!("  Socket:   {}", path.display());
                     }
+                }
+                if unlocked_listener {
+                    println!(
+                        "Something listens on this socket without holding the lock: a daemon \
+                         of bridge-mcp 8.0.0 or earlier, or another program."
+                    );
                 }
             }
         },
@@ -312,6 +351,10 @@ async fn main() -> Result<()> {
                 progress,
             )
             .await?;
+        }
+        #[cfg(feature = "jq")]
+        Some(Commands::FilterChild { .. }) => {
+            anyhow::bail!("filter-child is served before the runtime starts");
         }
     }
 

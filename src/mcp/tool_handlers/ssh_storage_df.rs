@@ -161,11 +161,9 @@ fn parse_df_output(output: &str) -> Option<super::utils::ParsedTable> {
     }
     // First six headers are single tokens; the remainder ("Mounted on")
     // becomes one column.
-    let mut headers: Vec<String> = header_fields[..6]
-        .iter()
-        .map(|h| h.to_lowercase())
-        .collect();
-    headers.push(header_fields[6..].join(" ").to_lowercase());
+    let (single, rest) = header_fields.split_at_checked(6)?;
+    let mut headers: Vec<String> = single.iter().map(|h| h.to_lowercase()).collect();
+    headers.push(rest.join(" ").to_lowercase());
 
     let rows: Vec<Vec<String>> = lines
         .filter_map(|line| {
@@ -173,8 +171,9 @@ fn parse_df_output(output: &str) -> Option<super::utils::ParsedTable> {
             if fields.len() < 7 {
                 return None;
             }
-            let mut row: Vec<String> = fields[..6].iter().map(|s| (*s).to_string()).collect();
-            row.push(fields[6..].join(" "));
+            let (head, tail) = fields.split_at_checked(6)?;
+            let mut row: Vec<String> = head.iter().map(|s| (*s).to_string()).collect();
+            row.push(tail.join(" "));
             Some(row)
         })
         .collect();

@@ -22,6 +22,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
+use crate::kernel::iac::{Sequence, split_sequence};
 use crate::ssh::CommandOutput;
 
 /// Default Telnet port.
@@ -46,15 +48,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Read buffer size for a single socket read.
 const READ_BUF_SIZE: usize = 4096;
-
-// Telnet protocol bytes (RFC 854).
-const IAC: u8 = 0xFF;
-const DONT: u8 = 0xFE;
-const DO: u8 = 0xFD;
-const WONT: u8 = 0xFC;
-const WILL: u8 = 0xFB;
-const SB: u8 = 0xFA;
-const SE: u8 = 0xF0;
 
 /// An active Telnet connection to a network device.
 pub struct TelnetConnection {
@@ -81,13 +74,13 @@ impl TelnetConnection {
             host_config.port
         };
 
-        let password = match &host_config.auth {
-            crate::config::AuthConfig::Password { password } => password.to_string(),
-            _ => {
-                return Err(BridgeError::Config(format!(
-                    "Telnet host '{host_name}' requires password authentication"
-                )));
-            }
+        // The secret itself, borrowed for the one write that needs it. What a
+        // `RedactedSecret` prints is `[REDACTED]`, which is no password: a
+        // login built from `to_string()` sent those ten characters.
+        let crate::config::AuthConfig::Password { password } = &host_config.auth else {
+            return Err(BridgeError::Config(format!(
+                "Telnet host '{host_name}' requires password authentication"
+            )));
         };
 
         let addr = format!("{}:{port}", host_config.hostname);
@@ -129,7 +122,7 @@ impl TelnetConnection {
             .map_err(|e| BridgeError::SshExec {
                 reason: format!("Telnet password prompt not received: {e}"),
             })?;
-        conn.write_line(&password)
+        conn.write_line(password.as_str())
             .await
             .map_err(|e| BridgeError::SshExec {
                 reason: format!("Telnet password send failed: {e}"),
@@ -175,8 +168,7 @@ impl TelnetConnection {
         // Strip the command echo (first line) and the trailing prompt line.
         let stdout = strip_echo_and_prompt(&raw, command);
 
-        #[allow(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         // Telnet doesn't have separate stdout/stderr or exit codes.
         Ok(CommandOutput {
@@ -224,7 +216,14 @@ impl TelnetConnection {
                 ));
             }
 
-            process_iac(&buf[..n], &mut data, &mut iac_replies);
+            // A read reports at most what its buffer holds; one that reports
+            // more is not a count to trust.
+            let Some(received) = buf.get(..n) else {
+                return Err(std::io::Error::other(
+                    "telnet read reported more bytes than its buffer holds",
+                ));
+            };
+            process_iac(received, &mut data, &mut iac_replies);
 
             if !iac_replies.is_empty() {
                 self.stream.write_all(&iac_replies).await?;
@@ -244,71 +243,24 @@ impl TelnetConnection {
 
 /// Walk a chunk of bytes received from the wire, splitting Telnet IAC control
 /// sequences from regular data. Negotiation policy: refuse every option.
+///
+/// The sequences are told apart by `kernel::iac::split_sequence`, which takes
+/// each one off the front of the chunk and leaves less than it found (proved
+/// for every chunk of seven bytes or fewer): this loop ends, and reads
+/// nothing outside `chunk`. An `IAC` or a negotiation cut by the end of the
+/// chunk is dropped; in practice the next read starts fresh, and a partial
+/// IAC at the chunk boundary is rare on real devices. A subnegotiation that
+/// is not closed is skipped up to the last byte of the chunk, which is read
+/// as what it is.
 fn process_iac(chunk: &[u8], data: &mut Vec<u8>, replies: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < chunk.len() {
-        let b = chunk[i];
-        if b != IAC {
-            data.push(b);
-            i += 1;
-            continue;
+    let mut rest = chunk;
+    while let Some((sequence, after)) = split_sequence(rest) {
+        match sequence {
+            Sequence::Data(byte) => data.push(byte),
+            Sequence::Refusal(reply) => replies.extend_from_slice(&reply),
+            Sequence::Skipped => {}
         }
-        // IAC found — need at least one more byte for the command.
-        if i + 1 >= chunk.len() {
-            // Incomplete sequence at end of chunk. For simplicity we drop it;
-            // in practice the next read will start fresh and a partial IAC at
-            // the chunk boundary is rare on real devices.
-            return;
-        }
-        let cmd = chunk[i + 1];
-        match cmd {
-            // Escaped 0xFF in the data stream.
-            IAC => {
-                data.push(IAC);
-                i += 2;
-            }
-            // Three-byte option negotiation: refuse everything.
-            WILL => {
-                if i + 2 < chunk.len() {
-                    replies.extend_from_slice(&[IAC, DONT, chunk[i + 2]]);
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            DO => {
-                if i + 2 < chunk.len() {
-                    replies.extend_from_slice(&[IAC, WONT, chunk[i + 2]]);
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            WONT | DONT => {
-                // Acknowledge silently (peer is telling us they won't / we shouldn't).
-                if i + 2 < chunk.len() {
-                    i += 3;
-                } else {
-                    return;
-                }
-            }
-            // Subnegotiation: skip until IAC SE.
-            SB => {
-                let mut j = i + 2;
-                while j + 1 < chunk.len() {
-                    if chunk[j] == IAC && chunk[j + 1] == SE {
-                        j += 2;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = j;
-            }
-            // Two-byte commands we don't care about (NOP, GA, etc.).
-            _ => {
-                i += 2;
-            }
-        }
+        rest = after;
     }
 }
 
@@ -356,6 +308,7 @@ fn strip_echo_and_prompt(raw: &str, command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::iac::{DO, DONT, IAC, SB, SE, WILL, WONT};
 
     /// `exec` refuses a command with a control character before writing a
     /// byte: the device on the other end receives nothing.
@@ -384,6 +337,103 @@ mod tests {
         let mut received = Vec::new();
         device.read_to_end(&mut received).await.expect("read");
         assert!(received.is_empty(), "the device received {received:?}");
+    }
+
+    /// A telnet host on the loopback, reached on `port` and logged in to
+    /// with `auth`.
+    fn host_on(port: u16, auth: crate::config::AuthConfig) -> HostConfig {
+        HostConfig {
+            hostname: "127.0.0.1".to_string(),
+            port,
+            user: "admin".to_string(),
+            auth,
+            description: None,
+            host_key_verification: crate::config::HostKeyVerification::default(),
+            proxy_jump: None,
+            socks_proxy: None,
+            sudo_password: None,
+            tags: Vec::new(),
+            os_type: crate::config::OsType::default(),
+            shell: None,
+            retry: None,
+            protocol: crate::config::Protocol::default(),
+            winrm_use_tls: None,
+            winrm_accept_invalid_certs: None,
+            winrm_operation_timeout_secs: None,
+            winrm_max_envelope_size: None,
+            ansible: None,
+        }
+    }
+
+    /// The login sends the password of the configuration, byte for byte.
+    ///
+    /// A configured password is a `RedactedSecret`, which prints as
+    /// `[REDACTED]` wherever it is written. The login was built from what
+    /// it prints, so the device was sent those ten characters and no telnet
+    /// host with a password of its own could be logged in to.
+    #[tokio::test]
+    async fn the_login_sends_the_password_of_the_configuration() {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // A device that asks who is there, then for a password, then shows
+        // its prompt, and tells what it was answered.
+        let device = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut stream = tokio::io::BufReader::new(stream);
+            let (mut user, mut password) = (String::new(), String::new());
+            stream.get_mut().write_all(b"login: ").await.expect("ask");
+            stream.read_line(&mut user).await.expect("the user");
+            stream
+                .get_mut()
+                .write_all(b"Password: ")
+                .await
+                .expect("ask");
+            stream.read_line(&mut password).await.expect("the password");
+            stream
+                .get_mut()
+                .write_all(b"\r\nswitch> ")
+                .await
+                .expect("prompt");
+            (user, password)
+        });
+
+        let host = host_on(
+            port,
+            crate::config::AuthConfig::Password {
+                password: crate::config::RedactedSecret::from("the-word-of-the-switch"),
+            },
+        );
+        let connected = TelnetConnection::connect("switch", &host, &LimitsConfig::default()).await;
+        assert!(connected.is_ok(), "{:?}", connected.err());
+
+        let (user, password) = device.await.expect("the device");
+        assert_eq!(user, "admin\r\n");
+        assert_eq!(password, "the-word-of-the-switch\r\n");
+    }
+
+    /// A host with no password has no telnet login: it is refused as a
+    /// fault of the configuration, before any connection is opened.
+    #[tokio::test]
+    async fn a_host_without_a_password_is_refused_before_any_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host = host_on(port, crate::config::AuthConfig::Agent);
+
+        let refused = TelnetConnection::connect("switch", &host, &LimitsConfig::default()).await;
+        assert!(
+            matches!(refused, Err(BridgeError::Config(_))),
+            "{:?}",
+            refused.err()
+        );
+
+        let nobody = timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(nobody.is_err(), "the device was connected to");
     }
 
     #[test]
@@ -519,6 +569,63 @@ mod tests {
         );
         assert_eq!(data, b"ok");
         assert_eq!(replies, [] as [u8; 0]);
+    }
+
+    /// The walk, held to one answer for each short chunk: every chunk of at
+    /// most five bytes over the bytes it tells apart (a data byte, `IAC`,
+    /// the four negotiation commands, `SB`, `SE`, and `NOP` for the two-byte
+    /// commands), each walked alone, and one digest of every chunk with the
+    /// data and the replies it gave. A change of the walk that answers one
+    /// of these 66 430 chunks otherwise changes the digest.
+    ///
+    /// Among them: a subnegotiation that is not closed by `IAC SE` is
+    /// skipped up to the last byte of the chunk, which is then read as data
+    /// (or dropped, when it is `IAC`).
+    #[test]
+    fn process_iac_gives_every_short_chunk_its_pinned_answer() {
+        const NOP: u8 = 0xF1;
+        const ALPHABET: [u8; 9] = [b'A', IAC, WILL, DO, DONT, WONT, SB, SE, NOP];
+        const LONGEST: usize = 5;
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        fn digest(mut hash: u64, part: &[u8]) -> u64 {
+            let length = u8::try_from(part.len()).expect("a part of a few bytes");
+            for byte in std::iter::once(&length).chain(part) {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            hash
+        }
+
+        let mut hash = FNV_OFFSET;
+        let mut walked = 0_u32;
+        for length in 0..=LONGEST {
+            // Every chunk of this length, counted as an odometer over the
+            // alphabet.
+            let mut digits = [0_usize; LONGEST];
+            loop {
+                let chunk: Vec<u8> = digits[..length].iter().map(|&d| ALPHABET[d]).collect();
+                let (mut data, mut replies) = (Vec::new(), Vec::new());
+                process_iac(&chunk, &mut data, &mut replies);
+                for part in [&chunk, &data, &replies] {
+                    hash = digest(hash, part);
+                }
+                walked += 1;
+
+                let Some(turned) = digits[..length]
+                    .iter()
+                    .rposition(|&d| d + 1 < ALPHABET.len())
+                else {
+                    break;
+                };
+                digits[turned] += 1;
+                digits[turned + 1..length].fill(0);
+            }
+        }
+
+        assert_eq!(walked, 66_430, "1 + 9 + 9^2 + 9^3 + 9^4 + 9^5 chunks");
+        assert_eq!(hash, 0x37c6_3f9f_2fbf_952f, "{hash:#018x}");
     }
 
     #[test]

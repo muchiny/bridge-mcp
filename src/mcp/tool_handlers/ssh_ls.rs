@@ -8,6 +8,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -101,7 +102,10 @@ impl ToolHandler for SshLsHandler {
         crate::domain::output_kind::OutputKind::Json
     }
 
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one handler, one sequence of steps read top to bottom"
+    )]
     async fn execute(&self, args: Option<Value>, ctx: &ToolContext) -> Result<ToolCallResult> {
         let Some(mut v) = args else {
             return Err(BridgeError::McpMissingParam {
@@ -176,7 +180,7 @@ impl ToolHandler for SshLsHandler {
                         for entry in entries {
                             all_entries.push(entry.clone());
                             if entry.is_dir && depth < max_depth {
-                                stack.push((entry.path.clone(), depth + 1));
+                                stack.push((entry.path.clone(), depth.saturating_add(1)));
                             }
                         }
                     }
@@ -199,7 +203,7 @@ impl ToolHandler for SshLsHandler {
         // Close SFTP session
         sftp.close().await.ok();
 
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         // Log the result
         match &result {
@@ -241,7 +245,8 @@ impl ToolHandler for SshLsHandler {
                     &mut json_output,
                     &dr,
                     crate::domain::output_kind::OutputKind::Json,
-                )?;
+                )
+                .await?;
 
                 Ok(ToolCallResult::text(json_output))
             }

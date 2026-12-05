@@ -1,8 +1,6 @@
 #![no_main]
 
-use bridge_mcp::{
-    file_read_command, log_tail_command, parse_file_uri, parse_log_uri,
-};
+use bridge_mcp::{file_read_command, log_tail_command, parse_file_uri, parse_log_uri};
 use bridge_mcp_fuzz::assert_survives_as_one_word;
 use libfuzzer_sys::fuzz_target;
 

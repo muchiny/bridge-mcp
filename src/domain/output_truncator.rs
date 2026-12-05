@@ -27,7 +27,7 @@ pub fn truncate_output(output: &str, max_chars: usize) -> String {
 
     // 20% head, 80% tail (results are always at the end)
     let head_budget = max_chars / 5;
-    let tail_budget = max_chars - head_budget;
+    let tail_budget = max_chars.saturating_sub(head_budget);
 
     let head = take_head_lines(output, head_budget);
     let tail = take_tail_lines(output, tail_budget);
@@ -35,13 +35,13 @@ pub fn truncate_output(output: &str, max_chars: usize) -> String {
     let total_lines = output.lines().count();
     let head_lines = head.lines().count();
     let tail_lines = tail.lines().count();
-    let omitted = total_lines.saturating_sub(head_lines + tail_lines);
+    let omitted = total_lines.saturating_sub(head_lines.saturating_add(tail_lines));
 
     format!(
         "{head}\n\n--- [truncated: {total_lines} lines total, \
          {omitted} lines omitted, {orig} → {new} chars] ---\n\n{tail}",
         orig = output.len(),
-        new = head.len() + tail.len(),
+        new = head.len().saturating_add(tail.len()),
     )
 }
 
@@ -70,7 +70,7 @@ pub async fn truncate_output_with_cache(
 
     // 20% head, 80% tail (results are always at the end)
     let head_budget = max_chars / 5;
-    let tail_budget = max_chars - head_budget;
+    let tail_budget = max_chars.saturating_sub(head_budget);
 
     let head = take_head_lines(output, head_budget);
     let tail = take_tail_lines(output, tail_budget);
@@ -78,7 +78,7 @@ pub async fn truncate_output_with_cache(
     let total_lines = output.lines().count();
     let head_lines = head.lines().count();
     let tail_lines = tail.lines().count();
-    let omitted = total_lines.saturating_sub(head_lines + tail_lines);
+    let omitted = total_lines.saturating_sub(head_lines.saturating_add(tail_lines));
 
     let tip = reduction_tip.map_or_else(String::new, |t| format!("\n💡 Better: {t}."));
 
@@ -92,14 +92,14 @@ pub async fn truncate_output_with_cache(
              ssh_output_fetch(output_id=\"{output_id}\", offset=0, limit=50000){tip}\
              \n\n{tail}",
             orig = output.len(),
-            new = head.len() + tail.len(),
+            new = head.len().saturating_add(tail.len()),
         )
     } else {
         format!(
             "{head}\n\n--- [truncated: {total_lines} lines total, \
              {omitted} lines omitted, {orig} → {new} chars] ---{tip}\n\n{tail}",
             orig = output.len(),
-            new = head.len() + tail.len(),
+            new = head.len().saturating_add(tail.len()),
         )
     }
 }
@@ -112,11 +112,10 @@ fn take_head_lines(s: &str, budget: usize) -> &str {
 
     // Find the nearest char boundary at or before budget (UTF-8 safe)
     let safe_budget = floor_char_boundary(s, budget);
+    let within = s.get(..safe_budget).unwrap_or_default();
 
-    // Find the last newline before the budget
-    s[..safe_budget]
-        .rfind('\n')
-        .map_or(&s[..safe_budget], |pos| &s[..pos])
+    // Stop at the last newline before the budget
+    within.rsplit_once('\n').map_or(within, |(lines, _)| lines)
 }
 
 /// Take lines from the end of the string, up to `budget` bytes.
@@ -129,11 +128,10 @@ fn take_tail_lines(s: &str, budget: usize) -> &str {
 
     // Find the nearest char boundary at or after start (UTF-8 safe)
     let safe_start = ceil_char_boundary(s, start);
+    let within = s.get(safe_start..).unwrap_or_default();
 
-    // Find the first newline after the start position
-    s[safe_start..]
-        .find('\n')
-        .map_or(&s[safe_start..], |pos| &s[safe_start + pos + 1..])
+    // Start after the first newline past the start position
+    within.split_once('\n').map_or(within, |(_, lines)| lines)
 }
 
 /// Find the largest index that is both <= `index` and a valid char boundary.
@@ -181,6 +179,69 @@ mod tests {
     use std::fmt::Write;
 
     use super::*;
+
+    /// The head as the index arithmetic cut it: what `take_head_lines` gives.
+    fn head_by_index(s: &str, budget: usize) -> &str {
+        if budget >= s.len() {
+            return s;
+        }
+        let safe = floor_char_boundary(s, budget);
+        s[..safe].rfind('\n').map_or(&s[..safe], |pos| &s[..pos])
+    }
+
+    /// The tail as the index arithmetic cut it: what `take_tail_lines` gives.
+    fn tail_by_index(s: &str, budget: usize) -> &str {
+        if budget >= s.len() {
+            return s;
+        }
+        let safe = ceil_char_boundary(s, s.len() - budget);
+        s[safe..]
+            .find('\n')
+            .map_or(&s[safe..], |pos| &s[safe + pos + 1..])
+    }
+
+    /// Every budget, from none to more than the text, over texts whose line
+    /// ends and multi-byte characters fall on every side of a cut.
+    #[test]
+    fn the_head_and_the_tail_are_cut_where_the_index_arithmetic_cut_them() {
+        let texts = [
+            "",
+            "\n",
+            "one line",
+            "a\nb\nc",
+            "\n\nlead",
+            "trail\n\n",
+            "é→\n→é\nx",
+            "→→→→",
+            "ab\r\ncd\r\n",
+            "a\n→\n\nb\n",
+        ];
+        for text in texts {
+            for budget in 0..=text.len() + 1 {
+                assert_eq!(
+                    take_head_lines(text, budget),
+                    head_by_index(text, budget),
+                    "head of {text:?} within {budget}"
+                );
+                assert_eq!(
+                    take_tail_lines(text, budget),
+                    tail_by_index(text, budget),
+                    "tail of {text:?} within {budget}"
+                );
+            }
+        }
+    }
+
+    /// The budgets at the edges: too small for a head, and the largest there is.
+    #[test]
+    fn truncate_output_holds_at_the_smallest_and_the_largest_budget() {
+        let output = "abc\ndef\nghi";
+        assert_eq!(
+            truncate_output(output, 4),
+            "\n\n--- [truncated: 3 lines total, 2 lines omitted, 11 → 3 chars] ---\n\nghi"
+        );
+        assert_eq!(truncate_output(output, usize::MAX), output);
+    }
 
     #[test]
     fn truncate_chars_leaves_short_input_untouched() {

@@ -19,8 +19,14 @@ fuzz_target!(|data: (&str, &str, &str)| {
 
     // ── the tool selector chooses, it never interpolates ──────────────
     for (name, built) in [
-        ("status", FirewallCommandBuilder::build_status_command(Some(tool))),
-        ("list", FirewallCommandBuilder::build_list_command(Some(tool), None)),
+        (
+            "status",
+            FirewallCommandBuilder::build_status_command(Some(tool)),
+        ),
+        (
+            "list",
+            FirewallCommandBuilder::build_list_command(Some(tool), None),
+        ),
     ] {
         let known = matches!(tool, "ufw" | "firewall-cmd" | "iptables");
         if !known {
@@ -56,7 +62,12 @@ fuzz_target!(|data: (&str, &str, &str)| {
     for (name, built) in [
         (
             "allow",
-            FirewallCommandBuilder::build_allow_command(Some("ufw"), port, Some("tcp"), Some(value)),
+            FirewallCommandBuilder::build_allow_command(
+                Some("ufw"),
+                port,
+                Some("tcp"),
+                Some(value),
+            ),
         ),
         (
             "deny",

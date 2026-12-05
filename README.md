@@ -50,7 +50,7 @@ MCP client (Claude Code, …)  ◄── MCP over stdio ──►  bridge-mcp  �
 - **Security first** — command whitelist and blacklist, built-in secret-redaction patterns plus entropy detection on every output, an audit log, and a confirmation before any destructive tool runs (on by default, over MCP and on the CLI).
 - **Token-efficient output** — server-side `jq_filter` / `yq_filter` / `columns` / `limit`, TSV output (60-80% fewer tokens on lists), pagination of truncated output with `ssh_output_fetch`, per-client size limits.
 - **Two ways to list tools** — `full` (default: every enabled tool's schema) or `progressive` (four meta-tools to search, describe and call tools on demand).
-- **MCP 2026-07-28 (Modern) only** — `server/discover` opens the connection; a pre-Modern client sending `initialize` gets `-32022`. See [Protocol Support](#protocol-support).
+- **MCP 2026-07-28 (Modern) only** — `server/discover` opens the connection; a pre-Modern client sending `initialize` gets `-32601` and the revision to use. See [Protocol Support](#protocol-support).
 - **CLI + MCP** — every tool is also a CLI command (`bridge-mcp tool <name> key=value`), for scripts and for agents that prefer a shell.
 - **Daemon mode** — a Unix-socket daemon keeps SSH connections warm between CLI calls.
 - **10,000+ tests** — `#![forbid(unsafe_code)]`, Rust 2024 edition, strict clippy.
@@ -225,7 +225,7 @@ Desktop on macOS: `~/Library/Application Support/Claude/claude_desktop_config.js
 
 Use the absolute path: desktop apps do not inherit your shell's `PATH`. The
 client must speak MCP 2026-07-28 — a client that opens with `initialize` gets
-`-32022 Unsupported protocol version` and no tools. If yours does not yet,
+`-32601 Method not found` and no tools. If yours does not yet,
 **v1.20.0** is the last release that speaks the Legacy handshake (2.x was never
 published). The CLI (`bridge-mcp tool …`) works either way.
 
@@ -287,7 +287,7 @@ a tool whose group is off returns "registered but its group … is not enabled".
 
 ### Destructive tools and confirmation
 
-50 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
+66 tools are annotated destructive (`destructiveHint: true`), **`ssh_exec`
 among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
 `ssh_k8s_delete`, `ssh_helm_rollback`, `ssh_win_service_stop`, … With
 `security.require_elicitation_on_destructive: true` (the default):
@@ -299,11 +299,26 @@ among them**: `ssh_file_write`, `ssh_process_kill`, `ssh_service_stop`,
 - **On the CLI**, `bridge-mcp tool` prompts `Proceed? [y/N]` on a terminal.
   Without a terminal (scripts, CI) it refuses with exit code 4 unless you pass
   `--yes`. Every decision is written to the audit log.
-- **Over HTTP** (`serve-http`), destructive tools are refused outright.
+- **Over HTTP** (`serve-http`), destructive tools are refused outright, and
+  `serve-http` refuses to start with `require_elicitation_on_destructive:
+  false` unless `http.oauth.enabled` is true. With OAuth and the setting off,
+  destructive tools run unconfirmed for any holder of a valid token.
 
-`ssh_exec_multi`, `ssh_session_exec` and `ssh_pty_exec` also run commands you
-write but are not annotated destructive, so they are never asked about — the
-whitelist is their only gate.
+Every tool that runs a command you write is annotated destructive, as
+`ssh_exec` is: `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
+`ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, the container and pod
+`exec` tools (`ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`,
+`ssh_k8s_exec`), `ssh_cron_add`, `ssh_ansible_adhoc` and
+`ssh_awx_adhoc_launch`. So is every tool that sends a statement you write:
+`ssh_db_query`, `ssh_postgresql_query` and `ssh_mysql_query` (an SQL
+statement, which with a superuser role runs a program on the database server,
+PostgreSQL `COPY ... TO PROGRAM`), `ssh_redis_cli` (a Redis command), and
+`ssh_ldap_add` and `ssh_ldap_modify` (an LDIF, whose `changetype:` line
+deletes or modifies entries). A `SELECT` asks too. A test fails when a tool
+that hands a command it was given to the whitelist, or whose schema takes a
+`command`, a `query` or an `ldif`, is not. Text of another kind that the far
+end runs is not covered: a Kubernetes manifest and a registry value run with
+no prompt.
 
 The blacklist is checked **after** the confirmation: a blacklisted command
 asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
@@ -311,7 +326,8 @@ asks, then is refused anyway. The built-in blacklist denies `systemctl stop` and
 `ssh_service_disable` are refused unless you replace the blacklist.
 
 Setting `require_elicitation_on_destructive: false` turns confirmations off for
-MCP **and** the CLI. Don't, unless every caller is trusted.
+MCP **and** the CLI. Don't, unless every caller is trusted. `serve-http` does
+not start that way without OAuth.
 
 ### Output size
 
@@ -320,7 +336,8 @@ Most tools take filters that run on the server, before truncation — see
 characters; Claude clients get 80,000) is cut, and over MCP the result carries
 an `output_id`: `ssh_output_fetch output_id=… offset=…` returns the rest.
 `save_output=/path` writes the full output to a file **on the machine running
-bridge-mcp**.
+bridge-mcp**. Over HTTP it is refused, like every argument that names a file
+of that machine (see [Streamable HTTP](#streamable-http)).
 
 ---
 
@@ -598,7 +615,7 @@ wins over an imported one with the same alias.
 |---|---|---|
 | `bind` | `127.0.0.1:3000` | Listen address (`serve-http --bind` overrides it). A non-loopback address is refused unless `oauth.enabled` or `allow_unsafe_bind` |
 | `max_body_size` | `1048576` | Largest request body, bytes |
-| `allowed_origins` | `http(s)://localhost`, `http(s)://127.0.0.1`, `http(s)://[::1]` | Accepted `Origin` values (DNS-rebinding protection) |
+| `allowed_origins` | `http(s)://localhost`, `http(s)://127.0.0.1`, `http(s)://[::1]` | DNS-rebinding protection. Accepted `Origin` values; a request with no `Origin` (any client that is not a browser) is accepted when its `Host` is the host of one of these entries. An entry without a port accepts any port |
 | `allow_unsafe_bind` | `false` | Allows a non-loopback bind without OAuth (same as `--insecure-bind`) |
 | `oauth` | disabled | Bearer-token auth. camelCase keys: `enabled`, `issuer`, `audience`, `clientId`, `requiredScopes`, `staticKeys` (list of `{kid, publicKeyPem}`, required when enabled), `jwksUri` (not implemented: refused without `staticKeys`) |
 
@@ -636,14 +653,14 @@ tool does not declare is refused — check `describe-tool` first.
 | `host` | string | 415 of 476 tools | required where declared | Host alias from the config |
 | `timeout_seconds` | integer | 432 | `limits.command_timeout_seconds` | Per-call timeout |
 | `max_output` | integer (characters) | 404 | `limits.max_output_chars` or the client override | Truncation limit for this call; `0` = none |
-| `save_output` | path | 372 | — | Writes the full, untruncated output to this file **on the machine running bridge-mcp** (mode `0600`, overwritten, `..` refused) |
+| `save_output` | path | 372 | — | Writes the full, untruncated output to this file **on the machine running bridge-mcp** (mode `0600`, overwritten, `..` refused). Refused over HTTP |
 | `sudo` | bool | 327 | `false` | Runs the command under `sudo -n` (or with the host's `sudo_password` on stdin) |
 | `sudo_user` | string | 327 | `root` | User to sudo to (`[A-Za-z0-9._-]`) |
-| `jq_filter` | jq expression | 141 | — | Filters JSON output on the server, before truncation |
+| `jq_filter` | jq expression | 141 | — | Filters JSON output on the server, before truncation. The filter reads that output and nothing of the bridge process: `env` and `halt` are errors |
 | `yq_filter` | jq expression | 81 | — | Same, on YAML output |
 | `columns` | array of header names | 106 | — | Keeps only these columns of tabular output (case-insensitive) |
 | `limit` | integer ≥ 1 | 173 | — | Caps rows, array items, YAML documents or filter results |
-| `output_format` | `json`, `tsv` | 142 | `json` | `tsv` prints each array the filter returns as a tab-separated row — 60-80% fewer tokens on lists |
+| `output_format` | `json`, `tsv` | 142 | `json` | `tsv` prints each array the filter returns as a tab-separated row — 60-80% fewer tokens on lists. A tab, line feed, carriage return or backslash inside a value is written `\t`, `\n`, `\r` or `\\`, as jq's `@tsv` does |
 
 Which reduction parameters a tool takes depends on its **output kind**, shown by
 `describe-tool` with its reduction strategy:
@@ -842,7 +859,7 @@ bridge-mcp describe-tool ssh_docker_ps                        # schema, output k
 | Subcommand | What it does |
 |---|---|
 | `serve` | MCP server over stdio. Also what `bridge-mcp` with no subcommand runs |
-| `serve-http` | MCP server over Streamable HTTP (`POST /mcp`). `-b/--bind`, `--insecure-bind` |
+| `serve-http` | MCP server over Streamable HTTP (`POST /mcp`). `-b/--bind`, `--insecure-bind`. Refuses to start with `require_elicitation_on_destructive: false` unless OAuth is enabled |
 | `tool` (alias `t`) | Runs one enabled tool: `<name> [key=value …]` or `--json-args '<json>'` |
 | `describe-tool` (alias `dt`) | One tool's schema, output kind, reduction strategy and annotations |
 | `list-tools` | Enabled tools: `--groups-only`, `-g/--group <g>`, `-s/--search <kw>` |
@@ -932,10 +949,26 @@ bridge-mcp daemon status
 bridge-mcp daemon stop
 ```
 
-The socket is `$XDG_RUNTIME_DIR/bridge-mcp.sock`, or `/tmp/bridge-mcp-$UID.sock`
-when `XDG_RUNTIME_DIR` is unset. `bridge-mcp tool` forwards its calls to a
-daemon **at that default path only** — a daemon started with a custom
-`--socket-path` is not used by the CLI. Through the daemon:
+The socket is `$XDG_RUNTIME_DIR/bridge-mcp.sock` when that directory is yours
+and nobody else can enter it (`/run/user/<uid>`, mode `0700`). Otherwise, when
+`XDG_RUNTIME_DIR` is unset or open to others (WSLg's `/mnt/wslg/runtime-dir`
+is `0777`), it is `~/.local/state/bridge-mcp/bridge-mcp.sock`
+(`$XDG_STATE_HOME` when set), in a directory `daemon start` creates with mode
+`0700` and refuses to use if another user owns it or can enter it. That
+directory must be on storage of this machine, not a home shared over NFS. No
+default is under `/tmp`.
+`bridge-mcp tool` forwards its calls to a daemon **at that default path only** —
+a daemon started with a custom `--socket-path` is not used by the CLI — and
+only to a daemon the kernel reports as running under the same user. Anything
+else listening there is not sent a byte: the CLI says so on stderr and runs the
+call itself.
+
+`daemon stop` signals the process the kernel reports as listening on the
+socket, and only when the daemon's pid file records it under a lock that
+daemon holds. It refuses to stop a daemon started by 8.0.0 or earlier, which
+holds no lock, and prints its pid, to check with `ps -p <pid>` and stop with
+`kill <pid>`; `daemon status` says when something listens on the socket
+without holding the lock. Through the daemon:
 
 - truncated output gets an `output_id`, and `ssh_output_fetch` works;
 - exit codes 2, 3 and 4 become 1 ([details](docs/cli-exit-codes.md));
@@ -964,18 +997,27 @@ revision. This section is for client implementers; using the server needs none o
 | Notifications | opt-in via `subscriptions/listen`; every notification carries `_meta["io.modelcontextprotocol/subscriptionId"]` |
 | Async execution | the `io.modelcontextprotocol/tasks` extension, declared under `capabilities.extensions` |
 | Server needs something from the client | Multi Round-Trip Requests — the server RETURNS `resultType: "input_required"` and the client retries under a NEW id. It never sends `elicitation/create`, `sampling/createMessage` or `roots/list` as its own request; that pattern is deleted in this revision |
-| Older client sends `initialize` | `-32022`, with `data.supported = ["2026-07-28"]` |
+| Older client sends `initialize` | `-32601` (the method no longer exists; HTTP `404`). The message names the revision and `data.supported = ["2026-07-28"]` |
+| Request without `protocolVersion` or `clientCapabilities` in `_meta` | `-32602` (HTTP `400`), `server/discover` included |
 
 ### Transports
 
 **stdio** (default, `bridge-mcp serve`) — one JSON-RPC message per line on
-stdin/stdout. The `_meta` envelope is the only place the protocol revision
-appears; there are no headers here.
+stdin/stdout, read and written by the official Rust SDK (`rmcp`), like the
+daemon socket. The `_meta` envelope is the only place the protocol revision
+appears; there are no headers here. A line that is not JSON is ignored, and a
+line longer than 16 MiB is dropped. When stdin closes, the calls in flight
+have 5 s to answer before they are cancelled, and open subscriptions end at
+once.
 
 **Streamable HTTP** (`bridge-mcp serve-http`, requires the `http` feature) —
-`POST /mcp` only. Requests MUST carry `MCP-Protocol-Version` and
-`Mcp-Method`, plus `Mcp-Name` for `tools/call`, `resources/read` and
-`prompts/get`, so gateways and WAFs can route without parsing the body. A value
+`POST /mcp` only, served by the official Rust SDK (`rmcp`). A request names
+its body `Content-Type: application/json` (`415` otherwise) and sends
+`Accept: application/json, text/event-stream`, both types (`406` otherwise).
+Requests MUST carry `MCP-Protocol-Version` and
+`Mcp-Method`, plus `Mcp-Name` for `tools/call`, `resources/read`,
+`prompts/get` and the `tasks/*` methods, so gateways and WAFs can route
+without parsing the body. A value
 that cannot travel as plain ASCII — a `file://` URI with an accent, a name with
 edge whitespace — arrives wrapped as `=?base64?…?=` and is decoded before the
 header is compared to the body, which matters here because `Mcp-Name` mirrors
@@ -983,14 +1025,59 @@ header is compared to the body, which matters here because `Mcp-Name` mirrors
 missing header, or one that contradicts the body, is refused `400` with
 JSON-RPC `-32020` — the request is REJECTED rather than resolved in favour of
 the body, so a gateway can never route on a header that lies. JSON-RPC
-batching is not accepted on any transport: an array is refused with `-32600`
-(`400` here, and the same code on stdio and the daemon socket).
+batching is not accepted on any transport: here a body that is not one
+JSON-RPC message (an array, malformed JSON, a member given twice) is refused
+`415` with a plain-text reason and nothing is run; on stdio and the daemon
+socket an array is refused with `-32600`.
 `GET /mcp` and
 `DELETE /mcp` return **405** — the standalone SSE stream and the session
 lifecycle are gone. There is no `Mcp-Session-Id`, no `Last-Event-ID`, and no
 redelivery: a broken stream means the client re-issues with a new request id.
-Server-to-client notifications arrive on the response stream of a
-`subscriptions/listen` POST.
+
+Over HTTP a request gets its answer, as `application/json`, and nothing else:
+no progress or log notification, no task, and no round trip that asks the
+client for input (which is why a destructive tool is refused here, see
+[Destructive tools and confirmation](#destructive-tools-and-confirmation)). Server-to-client notifications
+arrive on the response stream of a `subscriptions/listen` POST, the one
+answer that is a `text/event-stream`. Closing the connection cancels the
+request it carried.
+
+Over HTTP a call names no file of the machine that runs the bridge either.
+`save_output` on any tool, `ssh_upload`, `ssh_download`, `ssh_sync`,
+`ssh_recording_replay`, `ssh_recording_verify` and an entry of
+`ssh_files_write` that gives a `local_path` are answered with a tool error,
+and nothing is run. The three tools that open a port, `ssh_tunnel_create`,
+`ssh_k8s_port_forward` and `ssh_traefik_introspect`, are refused the same way,
+and the tools that run a command or a statement you write, which could start
+a listener, are destructive and so refused as well.
+On stdio, on the daemon socket and in the CLI the caller is the user the
+bridge runs as, and these arguments and tools work as before.
+
+The server holds at most 128 subscriptions open over HTTP, and 16 for one
+caller when OAuth names it. One more is answered `-32600` (status `200`, as
+JSON, nothing acknowledged), and a place comes back when its stream ends.
+Without OAuth nothing tells one caller from another: a single client can hold
+all 128, so put a server that others reach behind OAuth. Nothing but its
+client leaving or the server stopping ends a subscription.
+
+An `Origin` header that is present must be in `http.allowed_origins`, or the
+request is refused `403`. A request with no `Origin` is served when the `Host`
+it names is the host of one of those entries (`127.0.0.1:3000`,
+`localhost:3000`… by default): MCP clients outside a browser send no `Origin`,
+and the `Host` check keeps a DNS-rebinding page out of the `GET` routes.
+Neither header authenticates anyone. Who may reach the port is decided by the
+loopback bind and by OAuth.
+
+Behind a reverse proxy, that `Host` check sees what the proxy sends. A proxy
+that replaces `Host` with the upstream address (nginx does, unless told
+`proxy_set_header Host $host`) makes every request look local: forward the
+original `Host` and put the public origin in `http.allowed_origins`.
+
+The official conformance suite (`@modelcontextprotocol/conformance`) runs
+against this transport in CI and with `make conformance`. The failures it is
+expected to report, each with its reason, are listed in
+[`tests/conformance-baseline.yml`](tests/conformance-baseline.yml). The suite
+and its dependencies are pinned by `tests/conformance-suite/package-lock.json`.
 
 Anything that used to be keyed off the HTTP session is now an explicit handle
 in tool arguments — `ssh_session_create` returns a `session_id` you pass to
@@ -1016,12 +1103,33 @@ declares no `roots` runs unscoped. That is the spec's rule, not a fallback.
 
 `requestState` is HMAC-SHA256 over base64url JSON. It binds a 5-minute TTL and
 a digest of the originating call — the tool name AND its arguments, so a
-confirmation for one call cannot authorise another. It also binds the
-authenticated principal, which is **empty on every transport that reaches the
-gate today**: stdio and the daemon socket authenticate nobody, and HTTP
-dispatches ordinary POSTs with no session, so the gate refuses destructive tools
-there before issuing any state. The field is signed and checked regardless, so
-the cross-user check activates the day a transport supplies a principal. **Set
+confirmation for one call cannot authorise another. It also binds the caller it
+was issued to, so a confirmation given to one caller cannot authorise the call
+of another (`-32602`). HTTP dispatches ordinary POSTs with no session, so the
+gate refuses destructive tools there before issuing any state, and refuses any
+state presented there (the three listing tools, which run nothing on a host,
+never reach the gate and ignore a state on every transport).
+
+**Who a caller is.** A task and a signed `requestState` belong to the caller
+that obtained them, as the transport establishes it:
+
+| Transport | Caller |
+|---|---|
+| stdio | the one client of the process |
+| daemon socket | the user the kernel reports at the other end. Every program of one user is the same caller, on any of its connections; root, which the socket also admits, is another caller than the owner |
+| Streamable HTTP with OAuth | the subject (`sub`) of the validated token, at its issuer (`iss`) |
+| Streamable HTTP without OAuth, or a token whose `sub` is empty | nobody |
+
+`tasks/get`, `tasks/update` and `tasks/cancel` answer `-32602` "Task not found"
+to anybody but the caller that started the task, exactly as for an id no task
+has, and leave the task running. A caller that is nobody owns nothing. This
+says whose a task is; it is not an access control: every caller a transport
+admits may call every enabled tool. A task never leaves the process that
+started it. A signed state does, between processes that share
+`MCP_REQUEST_STATE_KEY`: they take equal callers (a stdio client of each, the
+same user, the same token subject) for one.
+
+**Set
 `MCP_REQUEST_STATE_KEY` on any deployment running more than one bridge-mcp
 process behind one address** — without it each process signs with its own
 startup key, so a retry landing on another instance is refused and the user
@@ -1032,7 +1140,14 @@ confirms forever. A single stdio process needs nothing.
 ## Troubleshooting
 
 Logs go to **stderr** (your MCP client usually keeps them in its server log);
-set `RUST_LOG=debug` for more, `RUST_LOG=error` for less.
+set `RUST_LOG=debug` for more, `RUST_LOG=error` for less. One source logs
+nothing below `error` whatever `RUST_LOG` says, a directive that names it
+included: the MCP SDK (`rmcp`), which below that level writes each request and
+each result whole, the content of a file and the output of a command with
+them. The same holds for the OTLP export. `bridge-mcp` says so once on stderr
+when `RUST_LOG` names `rmcp`. A `RUST_LOG` that is not a valid filter (a
+space after a comma is enough) is refused whole: the server logs at `info`
+and says so on stderr.
 
 <details>
 <summary><strong>Startup and configuration</strong></summary>
@@ -1053,9 +1168,16 @@ set `RUST_LOG=debug` for more, `RUST_LOG=error` for less.
 used the Legacy handshake: see the note in [step 4](#4-connect-your-mcp-client).
 With `listing: progressive` you see four `mcp_*` tools: that is expected.
 
-**`-32022 Unsupported protocol version`** — the client opened with `initialize`
-or declared a revision this server does not speak; `data.supported` lists the
-one it does (`2026-07-28`).
+**`-32601 Method not found: initialize was removed…`** — the client opened with
+the Legacy `initialize` handshake; `data.supported` lists the revision this
+server speaks (`2026-07-28`), which opens with `server/discover`.
+
+**`-32022 Unsupported protocol version`** — the client declared a revision this
+server does not speak; `data.supported` lists the one it does (`2026-07-28`).
+
+**`403 Host is not allowed for a request without an Origin header`** (HTTP) —
+the client reached the server under a name that is not in
+`http.allowed_origins`. Add its origin (for example `http://bridge.internal`).
 
 **`-32602 missing _meta[…/protocolVersion]`** — every request in this revision
 must carry `protocolVersion` and `clientCapabilities` in `_meta`.
@@ -1137,8 +1259,9 @@ Two things are NOT automatic, and both fail loudly rather than silently:
   `tests/tool_filtering.rs`, which enumerates all 77 by name.
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and
-[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for releases. There is no
-separate threat-model document: the security design lives in
+[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for releases. The threat
+model is [docs/threat-model.md](docs/threat-model.md): what can go wrong, what
+answers it and what does not, row by row. The security design is described in
 [`security`](#security), [Destructive tools](#destructive-tools-and-confirmation)
 and [Protocol Support](#protocol-support).
 

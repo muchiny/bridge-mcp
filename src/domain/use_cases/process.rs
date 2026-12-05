@@ -122,7 +122,7 @@ impl ProcessCommandBuilder {
         // at all, which reads as "no processes" rather than as a bad request.
         // The ceiling is well past any real process table; the floor stays at
         // zero, where `head -n 1` prints the header and nothing else.
-        let n = count.unwrap_or(20).min(100_000) + 1; // +1 for header
+        let n = count.unwrap_or(20).min(100_000).saturating_add(1); // +1 for header
 
         let mut cmd = String::from("ps aux");
 

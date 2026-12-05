@@ -13,7 +13,7 @@ fn create_sanitizer() -> Sanitizer {
 
 fn generate_clean_output(size: usize) -> String {
     "INFO: Server started successfully on port 8080\n"
-        .repeat(size / 50 + 1)
+        .repeat((size / 50).saturating_add(1))
         .chars()
         .take(size)
         .collect()
@@ -27,7 +27,7 @@ fn generate_sensitive_output(size: usize) -> String {
         "password: s3cr3t_passw0rd!\n",
         "INFO: Processing request\n",
     );
-    base.repeat(size / base.len() + 1)
+    base.repeat(size.checked_div(base.len()).unwrap_or(0).saturating_add(1))
         .chars()
         .take(size)
         .collect()

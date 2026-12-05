@@ -1,0 +1,72 @@
+name: Conformance HTTP
+
+# The official MCP conformance suite (`@modelcontextprotocol/conformance`)
+# against the Streamable HTTP transport of the real binary: `bridge-mcp
+# serve-http` on a loopback port, with a config whose single host is
+# unreachable (tests/conformance-config.yaml). One revision is run, the only
+# one this server speaks: 2026-07-28.
+#
+# Everything the run does is in scripts/conformance.sh, which `make
+# conformance` runs too: the install of the suite from its lockfile
+# (tests/conformance-suite/, `npm ci`, install scripts disabled), the check
+# that every expected failure is justified, the server's start and stop. The
+# expected failures are in tests/conformance-baseline.yml, each with its
+# reason. A failure that is not listed fails the job, and so does a listed
+# one that passes.
+#
+# No path filter: a job meant to become a required check must report on every
+# pull request, or a doc-only change would wait on it forever (see `changes`
+# in ci.yml).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: conformance-http-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # rust-toolchain.toml outranks the `rustup default` that
+  # dtolnay/rust-toolchain sets; see the same variable in ci.yml.
+  RUSTUP_TOOLCHAIN: stable
+
+# Actions pinned by full SHA, version in the comment, as in ci.yml.
+jobs:
+  conformance-http:
+    name: Conformance (HTTP)
+    runs-on: ubuntu-latest
+    # The budget of the Tests job in ci.yml: this job does its own cold
+    # `--all-features` build when its cache is empty.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The features of the Tests job, so the binary under test is the one
+      # the test suite exercises.
+      - name: Build the server under test
+        run: cargo build --locked --all-features --bin bridge-mcp
+      # The runner image ships node and npm; the script checks for them and
+      # installs the suite from tests/conformance-suite/package-lock.json.
+      - name: Official conformance suite, revision 2026-07-28
+        run: |
+          CONFORMANCE_OUT="${RUNNER_TEMP}/conformance-results" \
+            scripts/conformance.sh target/debug/bridge-mcp
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-http-results
+          path: ${{ runner.temp }}/conformance-results
+          if-no-files-found: ignore

@@ -10,68 +10,91 @@
 //! (via [`UnixSocketTransport::shutdown_token`]) to break out of the
 //! accept loop — used by `run_daemon` to react to SIGINT and SIGTERM.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, unix::OwnedWriteHalf};
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
-use super::{Session, SessionReader, SessionWriter, Transport};
-use crate::mcp::protocol::{JsonRpcError, JsonRpcMessage, WriterMessage};
-use crate::mcp::server::McpServer;
+use super::{Session, Transport};
+use crate::domain::Principal;
 
 /// Multi-session Unix socket transport.
 pub struct UnixSocketTransport {
     listener: UnixListener,
     socket_path: PathBuf,
     shutdown: CancellationToken,
-    /// The user the socket file belongs to: the only user (besides root) whose
+    /// The user this process runs as: the only user (besides root) whose
     /// connections are served.
     owner_uid: u32,
 }
 
-/// Restrict the socket file at `path` to its owner and return the owner's uid.
-fn secure_socket(path: &Path) -> std::io::Result<u32> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(std::fs::metadata(path)?.uid())
+/// Make room at `path` for a socket of the user `me`.
+///
+/// Nothing at the path is fine. A socket of this user is one a daemon left
+/// behind, and is removed. Anything else stays where it is and the bind is
+/// refused: a symbolic link (read as itself, not as its target), a file, a
+/// directory, or a socket of another user.
+fn make_room(path: &Path, me: u32) -> crate::error::Result<()> {
+    let found = match std::fs::symlink_metadata(path) {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(crate::error::BridgeError::Io(e)),
+    };
+    if !found.file_type().is_socket() || found.uid() != me {
+        return Err(crate::error::BridgeError::Config(format!(
+            "refusing to replace {}: it is not a socket of uid {me}",
+            path.display()
+        )));
+    }
+    crate::os::remove_if_present(path).map_err(crate::error::BridgeError::Io)
 }
 
-/// Whether the peer of `stream` runs as `owner_uid` or as root.
+/// Who the peer of `stream` is, if it may be served: a process running as
+/// `owner_uid` or as root.
 ///
 /// The socket serves a full MCP session with the daemon's SSH keys and sudo
 /// passwords, so a connection from any other local user is dropped, whatever
 /// the mode of the socket file or of its directory.
-fn peer_is_allowed(stream: &tokio::net::UnixStream, owner_uid: u32) -> bool {
-    stream
-        .peer_cred()
-        .is_ok_and(|cred| cred.uid() == owner_uid || cred.uid() == 0)
+///
+/// The user the kernel reports is also who the session belongs to. Root is
+/// served, and is somebody else than the owner: it holds none of the
+/// owner's tasks.
+fn admitted_peer(stream: &tokio::net::UnixStream, owner_uid: u32) -> Option<Principal> {
+    admitted(stream.peer_cred().ok()?.uid(), owner_uid)
+}
+
+/// The decision of [`admitted_peer`], on the user the kernel reported.
+fn admitted(uid: u32, owner_uid: u32) -> Option<Principal> {
+    (uid == owner_uid || uid == 0).then_some(Principal::Peer { uid })
 }
 
 impl UnixSocketTransport {
     /// Bind a new listener at `path`.
     ///
-    /// Removes any pre-existing file at that path (e.g. stale socket
-    /// from a crashed daemon) before binding, then restricts the socket to
-    /// mode `0600`. [`Transport::accept`] only serves peers of the same user
-    /// (or root), checked with `SO_PEERCRED`.
+    /// A socket of this user already at the path (one a daemon left behind)
+    /// is replaced; anything else there is left alone and the bind is
+    /// refused. The socket is then restricted to mode `0600`, a symbolic link
+    /// found at the path by then being refused rather than followed.
+    /// [`Transport::accept`] only serves peers of the user this process runs
+    /// as (or root), checked with `SO_PEERCRED`: who that user is comes from
+    /// the kernel, not from the file found at the path after the bind.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path cannot be removed, the bind
-    /// fails, or the parent directory does not exist.
+    /// Returns an error if the path holds something that is not a socket of
+    /// this user, if it cannot be removed, if the bind fails, or if the
+    /// parent directory does not exist.
     pub fn bind(path: &Path) -> crate::error::Result<Self> {
-        // Remove any stale file (but tolerate NotFound).
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(crate::error::BridgeError::Io(e)),
-        }
+        let owner_uid = crate::os::effective_uid();
+        make_room(path, owner_uid)?;
 
         let listener = UnixListener::bind(path).map_err(crate::error::BridgeError::Io)?;
-        let owner_uid = secure_socket(path).map_err(|e| {
+        // Not through a link: a link put at the path since the bind would
+        // otherwise hand its target, a file of this user, the mode.
+        crate::os::restrict_to_owner(path).map_err(|e| {
             let _ = std::fs::remove_file(path);
             crate::error::BridgeError::Io(e)
         })?;
@@ -106,16 +129,13 @@ impl Transport for UnixSocketTransport {
                 accept = self.listener.accept() => {
                     match accept {
                         Ok((stream, _addr)) => {
-                            if peer_is_allowed(&stream, self.owner_uid) {
+                            if let Some(principal) = admitted_peer(&stream, self.owner_uid) {
                                 let (reader, writer) = stream.into_split();
-                                let session_reader: Box<dyn SessionReader> =
-                                    Box::new(UnixSessionReader::new(reader));
-                                let session_writer: Box<dyn SessionWriter> =
-                                    Box::new(UnixSessionWriter::new(writer));
-                                return Some(Session {
-                                    reader: session_reader,
-                                    writer: session_writer,
-                                });
+                                return Some(Session::new(
+                                    Box::new(reader),
+                                    Box::new(writer),
+                                    principal,
+                                ));
                             }
                             // Dropped: `stream` closes here, and the loop
                             // waits for the next client.
@@ -147,97 +167,10 @@ impl Transport for UnixSocketTransport {
     }
 }
 
-/// Reader half of a Unix socket session: line-delimited JSON-RPC.
-pub struct UnixSessionReader {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-}
-
-impl UnixSessionReader {
-    fn new(reader: tokio::net::unix::OwnedReadHalf) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-        }
-    }
-}
-
-#[async_trait]
-impl SessionReader for UnixSessionReader {
-    async fn recv(&mut self) -> Option<std::result::Result<JsonRpcMessage, JsonRpcError>> {
-        loop {
-            let mut line = String::new();
-
-            let bytes_read = match self.reader.read_line(&mut line).await {
-                Ok(n) => n,
-                Err(e) => {
-                    debug!(error = %e, "Unix session read failed");
-                    return None;
-                }
-            };
-            if bytes_read == 0 {
-                return None; // client closed the write side
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            debug!(request = %trimmed, "Unix session received message");
-
-            return match McpServer::parse_incoming(trimmed) {
-                Ok(msg) => Some(Ok(msg)),
-                Err(e) => {
-                    warn!(code = e.code, reason = %e.message, line = %trimmed, "Unix session rejected a line");
-                    Some(Err(e))
-                }
-            };
-        }
-    }
-}
-
-/// Writer half of a Unix socket session.
-pub struct UnixSessionWriter {
-    writer: OwnedWriteHalf,
-}
-
-impl UnixSessionWriter {
-    fn new(writer: OwnedWriteHalf) -> Self {
-        Self { writer }
-    }
-}
-
-#[async_trait]
-impl SessionWriter for UnixSessionWriter {
-    async fn send(&mut self, msg: WriterMessage) -> crate::error::Result<()> {
-        let json_str = match &msg {
-            WriterMessage::Response(r) => serde_json::to_string(r),
-            WriterMessage::Notification(n) => serde_json::to_string(n),
-        };
-        let Ok(json_str) = json_str else {
-            error!("Failed to serialize Unix session message");
-            return Ok(());
-        };
-
-        debug!(payload = %json_str, "Unix session sending message");
-
-        self.writer
-            .write_all(json_str.as_bytes())
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        self.writer
-            .write_all(b"\n")
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        self.writer
-            .flush()
-            .await
-            .map_err(crate::error::BridgeError::Io)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use tempfile::TempDir;
 
@@ -266,10 +199,37 @@ mod tests {
     async fn peers_of_another_user_are_refused() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let me = a.peer_cred().unwrap().uid();
-        assert!(peer_is_allowed(&a, me));
+        assert_eq!(admitted_peer(&a, me), Some(Principal::Peer { uid: me }));
         if me != 0 {
-            assert!(!peer_is_allowed(&a, me.wrapping_add(1)));
+            assert_eq!(admitted_peer(&a, me.wrapping_add(1)), None);
         }
+    }
+
+    /// The owner of the socket and root are served, each as themselves:
+    /// root is not taken for the owner, and holds none of the owner's
+    /// tasks. Anybody else is refused.
+    #[test]
+    fn the_owner_and_root_are_admitted_each_as_themselves() {
+        assert_eq!(admitted(1000, 1000), Some(Principal::Peer { uid: 1000 }));
+        assert_eq!(admitted(0, 1000), Some(Principal::Peer { uid: 0 }));
+        assert_eq!(admitted(0, 0), Some(Principal::Peer { uid: 0 }));
+        assert_eq!(admitted(1001, 1000), None);
+        assert_eq!(admitted(1000, 0), None);
+    }
+
+    /// A session of the daemon socket belongs to the user the kernel
+    /// reports at the other end: here the user running the test, who owns
+    /// the socket.
+    #[tokio::test]
+    async fn a_session_belongs_to_the_user_of_its_peer() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("peer.sock");
+        let mut transport = UnixSocketTransport::bind(&path).unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let session = transport.accept().await.expect("the connection");
+        assert_eq!(session.principal, Principal::Peer { uid: owner });
     }
 
     #[tokio::test]
@@ -285,17 +245,105 @@ mod tests {
         assert!(session.is_none());
     }
 
+    /// A socket a daemon of this user left behind is replaced, and the new
+    /// listener answers at the same path.
     #[tokio::test]
-    async fn test_unix_transport_bind_removes_stale_file() {
+    async fn bind_replaces_a_socket_this_user_left_behind() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("stale.sock");
-        // Write a junk file at the socket path to simulate a stale file.
-        std::fs::write(&path, b"not a socket").unwrap();
-        assert!(path.exists());
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the socket file outlives its listener"
+        );
 
-        // bind() should remove the stale file and succeed.
-        let _t = UnixSocketTransport::bind(&path).unwrap();
-        assert!(path.exists(), "new socket file should exist");
+        let mut transport = UnixSocketTransport::bind(&path).unwrap();
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        assert!(transport.accept().await.is_some());
+    }
+
+    /// What is at the path and is not a socket is not the daemon's to remove:
+    /// a file, a directory, a symbolic link to a file, a symbolic link to a
+    /// socket of this user, a link to nothing. Each is refused and is still
+    /// there afterwards, and so is what a link points to.
+    #[tokio::test]
+    async fn bind_refuses_what_is_not_a_socket_and_leaves_it_there() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        let directory = tmp.path().join("directory");
+        let socket = tmp.path().join("socket");
+        std::fs::write(&file, b"not a socket").unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let to_file = tmp.path().join("to-file");
+        let to_socket = tmp.path().join("to-socket");
+        let to_nothing = tmp.path().join("to-nothing");
+        std::os::unix::fs::symlink(&file, &to_file).unwrap();
+        std::os::unix::fs::symlink(&socket, &to_socket).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nothing"), &to_nothing).unwrap();
+
+        for path in [&file, &directory, &to_file, &to_socket, &to_nothing] {
+            let Err(error) = UnixSocketTransport::bind(path) else {
+                panic!("{} was replaced", path.display());
+            };
+            assert!(
+                error.to_string().contains("refusing to replace"),
+                "{}: {error}",
+                path.display()
+            );
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "{} is still there",
+                path.display()
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+        assert!(
+            std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+            "the socket a link pointed to still listens"
+        );
+        assert!(!tmp.path().join("nothing").exists());
+    }
+
+    /// A socket of another user is not replaced. No second user exists in a
+    /// test, so the rule is read on the user it is given.
+    #[tokio::test]
+    async fn bind_refuses_a_socket_of_another_user() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("theirs.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let owner = std::fs::metadata(&path).unwrap().uid();
+
+        let error = make_room(&path, owner.wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("refusing to replace"), "{error}");
+        assert!(path.exists(), "the socket of the other user is still there");
+
+        make_room(&path, owner).unwrap();
+        assert!(!path.exists(), "a socket of this user is removed");
+    }
+
+    /// A path that cannot be looked at is not taken for a free one: here its
+    /// parent is a file.
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_made_room_at() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        let error = make_room(&file.join("under.sock"), crate::os::effective_uid()).unwrap_err();
+        assert!(matches!(error, crate::error::BridgeError::Io(_)), "{error}");
+    }
+
+    /// The user whose connections are served is the user of this process,
+    /// as the kernel reports it.
+    #[tokio::test]
+    async fn the_served_user_is_the_user_of_the_process() {
+        let tmp = TempDir::new().unwrap();
+        let transport = UnixSocketTransport::bind(&tmp.path().join("owner.sock")).unwrap();
+        assert_eq!(transport.owner_uid, crate::os::effective_uid());
     }
 
     #[tokio::test]

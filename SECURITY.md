@@ -6,8 +6,8 @@ Only the latest major release gets security fixes.
 
 | Version | Supported |
 |---------|-----------|
-| 7.x     | Yes       |
-| < 7.0   | No        |
+| 8.x     | Yes       |
+| < 8.0   | No        |
 
 ## Reporting a Vulnerability
 
@@ -40,6 +40,10 @@ If you discover a security vulnerability in Bridge MCP, please report it respons
 
 Bridge MCP acts as a security boundary between an AI client (Claude Code) and remote SSH hosts.
 
+The threats this model answers, and the ones it does not answer yet, are
+listed row by row in [docs/threat-model.md](docs/threat-model.md), each with
+the code and the tests behind it.
+
 ### Key Security Controls
 
 | Control | Description |
@@ -48,11 +52,12 @@ Bridge MCP acts as a security boundary between an AI client (Claude Code) and re
 | Argument Quoting | Each argument is quoted once for the shell of the host: POSIX single quotes, or `PowerShell` verbatim strings. A tool runs only on hosts whose shell matches its quoting (`HostConfig::effective_shell`; WinRM and PSRP always run `PowerShell`). Identifiers that would read as options are refused, and paths go after `--`. A test sends hostile values to every non-enum string argument of the tools it can reach through the mock executor and lexes the resulting commands (`src/mcp/injection_sweep.rs`) |
 | Output Sanitization | 63 patterns masking secrets in command output (`Sanitizer`) |
 | Rate Limiting | Per-host token bucket rate limiter (`RateLimiter`) |
-| Destructive-op Confirmation | Opt-in `security.require_elicitation_on_destructive` asks the client via MCP `elicitation/create` before any tool annotated `destructive_hint: true` executes. Fail-closed when the client does not advertise the elicitation capability. |
+| Destructive-op Confirmation | `security.require_elicitation_on_destructive`, on by default, asks the client via MCP `elicitation/create` before any tool annotated `destructive_hint: true` executes. Fail-closed when the client does not advertise the elicitation capability. Over HTTP, which cannot ask, a destructive tool is refused, and `serve-http` refuses to start with the setting off unless OAuth is enabled. |
 | Audit Logging | Async JSON-lines audit trail (`AuditLogger`) |
-| Host Key Verification | Strict mode by default (MITM protection) |
-| Memory Safety | `#![forbid(unsafe_code)]`, `Zeroizing<String>` for credentials |
-| Path Validation | Traversal prevention on file operations |
+| Host Key Verification | Strict mode by default (MITM protection). Hosts imported from `~/.ssh/config`, which is opt-in, are set to accept-new |
+| Memory Safety | `unsafe_code = "forbid"` in `Cargo.toml` for the code of this crate; configured credentials are held in a zeroizing type that does not print (`RedactedSecret`) |
+| Path Validation | `validate_path` refuses a path that contains `..`, for the tools that call it: `ssh_file_write`, `ssh_files_write`, `ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_ls`, five `ssh_k3s_*` tools and `save_output`. Fourteen tools (`McpServer::ROOT_SCOPED_TOOLS`) hold their remote path to the roots a client declares, when it declares any, on a transport with a session, which HTTP is not. A tool outside those takes a remote path as it comes: `ssh_tail`, for one, reads any file the SSH user can read. A request over HTTP names no file of the machine that runs the bridge: `save_output` on any tool, and the tools made for a local file (`ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_recording_replay`, `ssh_recording_verify`, a `local_path` of `ssh_files_write`), are refused before anything runs (`mcp::local_paths`). On stdio, on the daemon socket and in the CLI the caller is the user the bridge runs as, and nothing else restricts the local path it names (TM-103 and TM-501 of the threat model) |
+| Filter Confinement | Every `jq_filter` and `yq_filter` runs in a process of its own (`bridge-mcp filter-child`), never in the bridge: an environment that holds nothing of the bridge, the command timeout (at most 20 s), CPU seconds, a private memory that grows with the job, a 32 MiB stack, `limits.max_output_bytes` of output; at most four at once and 1280 MiB of memory limits together. On Linux a child is not dumpable and is the first the out-of-memory killer picks; a systemd unit that runs the bridge should set `OOMPolicy=continue`, since `stop` ends the whole service when any of its processes is killed for memory. macOS accepts the memory limits and does not enforce them. The engine refuses `env` and `halt` (`filter_process`, TM-109 of the threat model) |
 | Dependency Auditing | `cargo-deny` + `cargo-audit` in CI |
 
 ### Security Modes
@@ -61,7 +66,12 @@ The whitelist applies to the tools that take a command to run: `ssh_exec`,
 `ssh_exec_multi`, `ssh_session_exec` (a command in a persistent session),
 `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_pty_exec`,
 `ssh_cron_add` (its command is run later by cron), the container and pod
-`exec` tools, and the Ansible modules described below. The other typed tools
+`exec` tools, and the Ansible modules described below. Each of them is
+annotated destructive: it asks for confirmation before it runs, and is
+refused over HTTP. So are the tools that send a statement the caller writes
+to a database, a store or a directory (`ssh_db_query`, `ssh_postgresql_query`,
+`ssh_mysql_query`, `ssh_redis_cli`, `ssh_ldap_add`, `ssh_ldap_modify`), which
+the whitelist does not see: they are typed tools as described next. The other typed tools
 build their own command from validated, quoted arguments; in every mode they
 check the blacklist only. `ssh_net_equip_config` is the one tool that sends
 raw request text and is not whitelisted: its `commands` are a device CLI
@@ -526,3 +536,6 @@ Limits of this protection:
 - Compromise of the SSH host being connected to
 - Physical access to the machine running the bridge
 - Side-channel attacks on the SSH transport (handled by the SSH library)
+- The path to a telnet or serial device: both adapters send every command
+  in clear, telnet its login too, and neither authenticates the device. They
+  are cargo features, built into no release binary

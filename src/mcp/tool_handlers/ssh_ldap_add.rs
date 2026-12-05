@@ -27,7 +27,7 @@ pub struct SshLdapAddArgs {
 
 impl_common_args!(SshLdapAddArgs);
 
-#[mcp_standard_tool(name = "ssh_ldap_add", group = "ldap", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_ldap_add", group = "ldap", annotation = "destructive")]
 pub struct LdapAddTool;
 
 impl StandardTool for LdapAddTool {
@@ -37,11 +37,11 @@ impl StandardTool for LdapAddTool {
 
     const DESCRIPTION: &'static str = "Add a new entry to an LDAP directory on a remote host \
         using LDIF format via ldapadd. Use for new entries only — fails if the DN already \
-        exists; to update an existing entry use ssh_ldap_modify instead. Do not include \
-        'changetype: add' in the LDIF — ldapadd treats all entries as additions implicitly \
-        (including changetype causes errors). Simple bind (-x), anonymous: no bind DN, password \
-        or SASL \
-        mechanism (EXTERNAL, GSSAPI) is used and no credential is passed on the command line. \
+        exists; to update an existing entry use ssh_ldap_modify instead. A record without a \
+        'changetype:' line is added; ldapadd carries out a record that has one as written \
+        (delete, modify, modrdn), so the tool asks for confirmation. Simple bind (-x), \
+        anonymous: no bind DN, password or SASL mechanism (EXTERNAL, GSSAPI) is used and no \
+        credential is passed on the command line. \
         The TLS trust settings of the host's ldap.conf apply (TLS_CACERT, TLS_REQCERT); its TLS \
         client certificate (TLS_CERT/TLS_KEY) is presented only to a server of the host itself \
         (ldapi://, localhost or a loopback address), never to another 'uri'.";
@@ -55,7 +55,7 @@ impl StandardTool for LdapAddTool {
             },
             "ldif": {
                 "type": "string",
-                "description": "LDIF content for the entry to add (e.g. 'dn: cn=test,dc=example,dc=com\nobjectClass: top'). Do not include 'changetype: add' — it is implied."
+                "description": "LDIF content for the entry to add (e.g. 'dn: cn=test,dc=example,dc=com\nobjectClass: top'). A record without a 'changetype:' line is added."
             },
             "uri": {
                 "type": "string",

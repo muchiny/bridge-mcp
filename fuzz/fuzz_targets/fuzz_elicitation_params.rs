@@ -98,7 +98,10 @@ fuzz_target!(|data: (&str, &str, &str, &[u8])| {
         params.message
     );
     let shown = shown.unwrap_or_else(|| {
-        panic!("the Command block did not close; command {command:?} produced:\n{}", params.message)
+        panic!(
+            "the Command block did not close; command {command:?} produced:\n{}",
+            params.message
+        )
     });
     assert_eq!(
         shown, command,
@@ -114,7 +117,10 @@ fuzz_target!(|data: (&str, &str, &str, &[u8])| {
         params.message
     );
     let args = args.unwrap_or_else(|| {
-        panic!("the Arguments block did not close; summary {summary:?} produced:\n{}", params.message)
+        panic!(
+            "the Arguments block did not close; summary {summary:?} produced:\n{}",
+            params.message
+        )
     });
     assert_eq!(
         args, summary,

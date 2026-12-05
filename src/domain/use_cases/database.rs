@@ -941,13 +941,13 @@ fn statement_starts_with_client_word(chars: &[char], backslash_escapes: bool) ->
             at_statement_start = false;
         }
         let Some(&c) = chars.get(i) else { break };
-        let next = chars.get(i + 1).copied();
-        let after = chars.get(i + 2).copied();
+        let next = chars.get(i.saturating_add(1)).copied();
+        let after = chars.get(i.saturating_add(2)).copied();
         match c {
             '\'' | '"' | '`' => i = skip_quoted(chars, i, backslash_escapes),
             ';' => {
                 at_statement_start = true;
-                i += 1;
+                i = i.saturating_add(1);
             }
             '#' => i = skip_line(chars, i),
             '-' if next == Some('-') && after.is_some_and(|a| a.is_ascii_whitespace()) => {
@@ -956,7 +956,7 @@ fn statement_starts_with_client_word(chars: &[char], backslash_escapes: bool) ->
             '/' if next == Some('*') && !matches!(after, Some('!' | '+')) => {
                 i = skip_block_comment(chars, i);
             }
-            _ => i += 1,
+            _ => i = i.saturating_add(1),
         }
     }
     false
@@ -967,10 +967,10 @@ fn statement_starts_with_client_word(chars: &[char], backslash_escapes: bool) ->
 fn skip_blanks_and_comments(chars: &[char], from: usize) -> usize {
     let mut i = from;
     while let Some(&c) = chars.get(i) {
-        let next = chars.get(i + 1).copied();
-        let after = chars.get(i + 2).copied();
+        let next = chars.get(i.saturating_add(1)).copied();
+        let after = chars.get(i.saturating_add(2)).copied();
         if c.is_whitespace() {
-            i += 1;
+            i = i.saturating_add(1);
         } else if c == '#'
             || (c == '-' && next == Some('-') && after.is_some_and(|a| a.is_ascii_whitespace()))
         {
@@ -990,11 +990,11 @@ fn skip_quoted(chars: &[char], from: usize, backslash_escapes: bool) -> usize {
     let Some(&quote) = chars.get(from) else {
         return chars.len();
     };
-    let mut i = from + 1;
+    let mut i = from.saturating_add(1);
     while let Some(&d) = chars.get(i) {
-        i += 1;
+        i = i.saturating_add(1);
         if d == '\\' && backslash_escapes {
-            i += 1;
+            i = i.saturating_add(1);
         } else if d == quote {
             return i;
         }
@@ -1015,15 +1015,15 @@ fn mysql_backslash_outside_string(query: &str, backslash_escapes: bool) -> bool 
     let chars: Vec<char> = query.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
-        let next = chars.get(i + 1).copied();
-        let after = chars.get(i + 2).copied();
+        let next = chars.get(i.saturating_add(1)).copied();
+        let after = chars.get(i.saturating_add(2)).copied();
         match c {
             '\'' | '"' | '`' => {
-                i += 1;
+                i = i.saturating_add(1);
                 while let Some(&d) = chars.get(i) {
-                    i += 1;
+                    i = i.saturating_add(1);
                     if d == '\\' && backslash_escapes {
-                        i += 1;
+                        i = i.saturating_add(1);
                     } else if d == c {
                         break;
                     }
@@ -1037,7 +1037,7 @@ fn mysql_backslash_outside_string(query: &str, backslash_escapes: bool) -> bool 
             '/' if next == Some('*') && !matches!(after, Some('!' | '+')) => {
                 i = skip_block_comment(&chars, i);
             }
-            _ => i += 1,
+            _ => i = i.saturating_add(1),
         }
     }
     false
@@ -1052,9 +1052,9 @@ fn is_word_char(c: char) -> bool {
 /// (or the end of the text).
 fn skip_block_comment(chars: &[char], from: usize) -> usize {
     chars
-        .get(from + 2..)
+        .get(from.saturating_add(2)..)
         .and_then(|rest| rest.windows(2).position(|w| w == ['*', '/']))
-        .map_or(chars.len(), |p| from + 2 + p + 2)
+        .map_or(chars.len(), |p| from.saturating_add(p).saturating_add(4))
 }
 
 /// Index of the line break ending the comment that starts at `from`
@@ -1063,7 +1063,7 @@ fn skip_line(chars: &[char], from: usize) -> usize {
     chars
         .get(from..)
         .and_then(|rest| rest.iter().position(|&c| c == '\n'))
-        .map_or(chars.len(), |p| from + p)
+        .map_or(chars.len(), |p| from.saturating_add(p))
 }
 
 #[cfg(test)]

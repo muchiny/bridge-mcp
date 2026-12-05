@@ -103,15 +103,15 @@ impl StandardTool for UserListTool {
             .column("gid", "GID")
             .column("home", "Home")
             .column("shell", "Shell");
-        for line in &lines[1..] {
+        for line in lines.iter().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() >= 5 {
+            if let [user, user_id, group_id, home, shell, ..] = cols.as_slice() {
                 tbl = tbl.row(json!({
-                    "user": cols[0],
-                    "uid": cols[1],
-                    "gid": cols[2],
-                    "home": cols[3],
-                    "shell": cols[4],
+                    "user": user,
+                    "uid": user_id,
+                    "gid": group_id,
+                    "home": home,
+                    "shell": shell,
                 }));
             }
         }

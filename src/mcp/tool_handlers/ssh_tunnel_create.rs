@@ -13,8 +13,9 @@ use tracing::{debug, info, warn};
 
 use crate::domain::{TunnelDirection, TunnelInfo};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::mcp::protocol::ToolCallResult;
-use crate::mcp::tool_handlers::utils::{connect_with_jump, elapsed_ms};
+use crate::mcp::tool_handlers::utils::connect_with_jump;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::ssh::SshClient;
@@ -224,7 +225,7 @@ impl ToolHandler for SshTunnelCreateHandler {
             self.name(),
             &args.host,
             &operation,
-            elapsed_ms(started),
+            elapsed_ms(started.elapsed()),
         );
 
         let json = serde_json::to_string(&tunnel_info)

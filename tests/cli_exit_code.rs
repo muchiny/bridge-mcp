@@ -42,6 +42,13 @@ fn stub_daemon(runtime_dir: &std::path::Path) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
+    // A runtime directory is its user's alone: the CLI passes over one that
+    // others can enter, and a `TempDir` is created `0755`.
+    std::fs::set_permissions(
+        runtime_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let socket = runtime_dir.join("bridge-mcp.sock");
     let listener = UnixListener::bind(&socket).expect("bind the stub daemon socket");
     std::thread::spawn(move || {
@@ -307,6 +314,26 @@ fn an_unknown_host_exits_3_not_1_and_not_the_remote_failure_code() {
         String::from_utf8_lossy(&out.stderr)
     );
     // Pin the cause: 3 would also come out of an `SshConnection` error.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nope"),
+        "stderr should name the unknown host"
+    );
+}
+
+/// A tool the destructive gate does not stop runs in this process when no
+/// daemon is up, and its unknown host exits 3 as it does for a gated tool.
+#[test]
+fn an_unknown_host_exits_3_from_a_tool_the_gate_does_not_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = empty_config(&dir);
+    let out = run(&cfg, &["tool", "ssh_disk_usage", "host=nope"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("nope"),
         "stderr should name the unknown host"

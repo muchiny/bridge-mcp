@@ -7,6 +7,823 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The official MCP conformance suite (`@modelcontextprotocol/conformance`) now
+runs against the Streamable HTTP transport. Its first run found three places
+where this server did not follow revision 2026-07-28: a request with no
+`Origin` header was refused, `server/discover` was answered without its
+`_meta` envelope, and `initialize` was answered `200` with `-32022` where the
+revision asks for `404` with `-32601`. The three are corrected, and each
+correction is a breaking change on the wire.
+
+The three transports are now served by the official Rust SDK (`rmcp`), in
+place of the JSON-RPC layer this project wrote: reading and framing of
+messages, the per-request `_meta` envelope, the revision check, the dispatch
+of each method, cancellation. The tools are as in 8.0.0. Sixteen of them,
+which run a command or a statement the caller writes, are now annotated
+destructive: they ask for confirmation over stdio, the daemon socket and the
+CLI, and are refused over HTTP. Apart from that confirmation, what a request may do over
+stdio and the daemon socket is unchanged; over HTTP it no longer names a
+file of the bridge machine or opens a port, and `serve-http` no longer
+starts with the confirmation of destructive tools off and OAuth disabled.
+What a client sees change is listed under Changed.
+
+### Added
+
+- **A threat model, `docs/threat-model.md`.** The threats at each trust
+  boundary of the server (the MCP client, the HTTP transport, local
+  processes, remote hosts, the operator's files, the build, what the server
+  writes about itself), by STRIDE category, each with the control that
+  answers it, the tests that pin the control, and a status. It is written
+  from the code: a threat that nothing answers is listed as open, and what
+  is not mitigated is summed up under "What remains".
+  `tests/threat_model_paths.rs` fails when a file, an item or a test the
+  document names no longer exists, and when a row called mitigated names no
+  test. `SECURITY.md` points to it and no longer says three things the code
+  does not do: the confirmation of destructive tools is on by default, not
+  opt-in; the supported line is 8.x; a local path is checked for `..` and
+  nothing else.
+- **An offline build kit: `make vendor`, `make vendor-verify` and
+  `make vendor-check`.** `make vendor` writes every registry package of
+  `Cargo.lock` to `vendor/` (about 0.8 GB, not committed).
+  `scripts/vendor_verify.py` checks that the tree is the one the lock names,
+  package by package and file by file, and prints one digest of it.
+  `make vendor-check` builds every target with every feature from that tree
+  alone, `--locked --frozen --offline`, in a target directory of its own.
+  Nothing reads `vendor/` unless it is asked to: `.cargo/config.toml` names
+  the source and does not make crates.io point at it. The `vendor` CI job
+  does the three on every change to the lock, fetches the tree twice and
+  builds with the network cut. This shows that every source the build needs
+  is in a tree that can be checked. It does not show that two builds give the
+  same binary: nothing compares binaries.
+- **`src/kernel`: functions that are proved, not only tested.** The module
+  holds pure functions on values of the standard library, and each file of it
+  carries `#[kani::proof]` harnesses that the Kani model checker decides for
+  every input. `kernel::convert` is the first: `elapsed_ms`, `usize_to_u64`,
+  `u64_to_usize`, `u64_to_f64` and `f64_to_u64` each say what they do with a
+  value that does not fit, and are proved to do it and not to panic.
+  `kernel::iac::split_sequence` takes the first sequence off a chunk of a
+  Telnet stream by the shape of the chunk alone, and is proved, for every
+  chunk of seven bytes or fewer, to leave less than it found and to refuse an
+  option with the option it was sent: the walk over what a telnet device
+  sends holds no index and no arithmetic any more, and answers every short
+  chunk as it did. `kernel::page::page_window` is the window of one page of
+  `tools/list`, proved to lie inside the list for every cursor, page size and
+  length. `make kani` and the `Kani proofs` CI job run the proofs; a file of
+  the kernel without a harness fails both. `make kani` caps the address space
+  of each proof (`KANI_MEMORY_KB`, 8 GB by default): a proof too heavy for
+  the kernel fails and does not exhaust the machine.
+- **`make conformance` and the `conformance-http` CI job** run the official
+  suite against the real `bridge-mcp serve-http`, for revision 2026-07-28.
+  Both run `scripts/conformance.sh`. The suite and its whole dependency tree
+  are pinned by `tests/conformance-suite/package-lock.json` and installed
+  with `npm ci`, install scripts disabled; npm and the suite run with an
+  empty environment. The server under test loads
+  `tests/conformance-config.yaml`, whose single host is unreachable, with an
+  empty `HOME` and no SSH agent. The failures the suite is expected to
+  report are listed in `tests/conformance-baseline.yml`, each with its reason
+  and a link: the scenarios that call test fixtures of the suite (`test_*`
+  tools and prompts, `test://` resources), which this server does not ship,
+  and one check that needs a reachable host. A failure that is not listed
+  fails the run, and so does a listed one that passes.
+- **`data.uri` on a refused `resources/read`.** A `-32602` that refuses a
+  `resources/read` for its URI (unknown scheme, malformed URI, host not
+  configured, path not allowed) now carries `data: { "uri": … }`, the URI as
+  received.
+- **Library API:** `mcp::refusals`, the three refusals of this server that
+  say more than a code and a sentence, each an `rmcp::ErrorData`
+  (`initialize_removed`, `resource_refused`, `cancelled`);
+  `TaskStore::get_task_and_result`, a task and what it ended with in one
+  reading; `request_meta::keys::LOG_LEVEL`; and `mcp::BridgeHandler`, the server as an
+  `rmcp::ServerHandler` (`new` for a local connection, `answer_only` for
+  Streamable HTTP, `serve_stream` to serve a connection).
+
+### Changed
+
+- **Breaking: the tools that run a command or a statement the caller writes
+  are annotated destructive.** `ssh_exec_multi`, `ssh_session_exec`,
+  `ssh_pty_exec`, `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`,
+  `ssh_docker_exec`, `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and
+  `ssh_cron_add` run a command written by the caller, as `ssh_exec` does;
+  `ssh_db_query`, `ssh_postgresql_query` and `ssh_mysql_query` run the SQL
+  statement the caller writes, `ssh_redis_cli` the Redis command, and
+  `ssh_ldap_add` the LDIF, whose `changetype:` line deletes or modifies
+  entries as it does for `ssh_ldap_modify`. All sixteen were annotated as an
+  ordinary write. With
+  `security.require_elicitation_on_destructive: true` (the default) they now
+  ask for confirmation before they run, a `SELECT` included: over MCP the
+  client must declare the `elicitation` capability, on the CLI a terminal
+  prompts and a script without a terminal gets exit 4 unless it passes
+  `--yes`, and over HTTP (`serve-http`) they are refused outright. A command
+  the blacklist refuses asks first and is refused after, as with `ssh_exec`.
+  `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are in
+  groups on by default; the groups `database`, `postgresql`, `mysql`,
+  `redis` and `ldap` are off by default. Migration: confirm the call, pass `--yes` in
+  scripts (one that only reads with `SELECT` too),
+  or call them from a stdio MCP client that declares `elicitation`. Through a
+  running daemon (`bridge-mcp daemon start`) the CLI cannot confirm, so these
+  tools are refused there even with `--yes`, as every destructive tool is: a
+  script that ran them through the daemon stops it for those calls, and
+  `ssh_session_exec`, whose session lives in the daemon when called from the
+  CLI, needs a stdio MCP client that declares `elicitation`. The count of
+  tools annotated destructive is now 66 (50 in 8.0.0), and `README.md` states
+  it. A test fails when a tool that submits a command it was given to the
+  command policy, or whose schema takes a `command`, `commands`, `script`,
+  `health_check`, `argv`, `query` or `ldif`, is not annotated destructive
+  (`ssh_pkg_search` and `ssh_win_update_search`, whose `query` is a search
+  term, excepted). See Security.
+- **Breaking: `serve-http` refuses to start with
+  `security.require_elicitation_on_destructive: false` unless
+  `http.oauth.enabled` is true.** Over HTTP a destructive tool cannot be
+  confirmed, so with the setting on it is refused, and with it off it ran
+  for any caller that reached the bind address. The refusal holds on a
+  loopback bind and with `allow_unsafe_bind` or `--insecure-bind`: a proxy
+  that authenticates in front of the bridge is no caller the bridge can
+  see. Migration: enable OAuth in the bridge, or set the setting to true
+  (destructive tools are then refused over HTTP). stdio, the daemon and
+  the CLI are unchanged.
+- **Breaking: a TSV cell escapes a tab, a line feed, a carriage return and a
+  backslash.** They are written `\t`, `\n`, `\r` and `\\`, the four escapes of
+  jq's `@tsv`; every other character is kept, as jq keeps it. This applies
+  to `output_format=tsv`, to the text of the tools that answer a table, and
+  to `ssh_runbook_list`; the table a tool attaches in `structuredContent`
+  keeps the raw values. A value that holds one of the four changes: `C:\Windows` in a
+  Windows table is now `C:\\Windows`, and a filter that joined its own row
+  with `join("\t")` under `output_format=tsv` now gets one cell, its tab
+  written `\t`. The text of a nested array or object in a cell is escaped
+  the same way, so one rule reads every cell back.
+- **Breaking: on the HTTP transport, a request with no `Origin` header is no
+  longer refused.** In 8.0.0 and earlier it got `403 Missing Origin header`, so a
+  client that is not a browser had to invent one. The revision asks for a
+  `403` only when the header is "present and invalid". Now:
+  - an `Origin` that is present must be in `http.allowed_origins`, as before
+    (`403` otherwise). Every `Origin` header of the request is checked, and
+    one that is not readable text is refused;
+  - a request with no `Origin` is served when the `Host` it names (`Host`
+    header, or `:authority` over HTTP/2) is the host of an entry of
+    `http.allowed_origins`. With the default list that is `localhost`,
+    `127.0.0.1` and `[::1]`, on any port. Any other `Host`, and a request
+    with no `Host` at all, is refused `403`. This is what keeps a
+    DNS-rebinding page out of the `GET` routes: its same-origin `GET`
+    carries no `Origin`, and its `Host` is the page's own name.
+
+  Behind a reverse proxy, the `Host` check sees what the proxy sends. A proxy
+  that replaces `Host` with the upstream address (nginx does, unless told
+  `proxy_set_header Host $host`) makes every request look local, and the
+  check then stops nothing: forward the original `Host` and put the public
+  origin in `http.allowed_origins`. This is the one place where this release
+  protects less than 8.0.0, which refused every `Origin`-less request.
+
+  Migration: none for a client that sends an allowlisted `Origin`. A client
+  that sends no `Origin` and reaches the server under another name than
+  the default ones needs that origin in `http.allowed_origins`
+  (`http://bridge.internal`); in 8.0.0 that client was refused as well.
+  The loopback default bind and the refusal of a non-loopback bind without
+  OAuth are unchanged. Neither header is a credential.
+- **Breaking: `server/discover` without its `_meta` envelope is refused
+  `-32602`** (HTTP `400`), like every other request. In 8.0.0 and earlier a discover
+  with no `_meta`, no `protocolVersion` or no `clientCapabilities` was
+  answered with a result. Migration: send the two required keys, as the
+  revision's own example does. A discover whose envelope declares a revision
+  the server does not speak is refused `-32022` on every transport, and
+  `data.supported` lists the revisions it does speak. In 8.0.0 it was
+  answered with a result on stdio and the daemon socket.
+- **Breaking: `initialize` is answered `-32601` (Method not found), no longer
+  `-32022`.** Over HTTP the status is `404`, where 8.0.0 answered `200`. The
+  refusal still names what to use: the message says that `initialize` was
+  removed in 2026-07-28 and to open with `server/discover`, and `data` keeps
+  `supported` and `requested`. Migration: a client that matched on `-32022`
+  to detect this case must match on `-32601` and `data.supported`. Over
+  HTTP the answer is the same whatever headers the POST carries; in 8.0.0 an
+  `initialize` POST without the `Mcp-Method` header was refused earlier,
+  `400` with `-32020`.
+- **Breaking: `notifications/message` goes only to a request that asks for
+  it, and the level is read from the key the revision defines.** A
+  `tools/call` sets its minimum log level with
+  `_meta["io.modelcontextprotocol/logLevel"]`. In 8.0.0 and earlier the
+  server read `io.modelcontextprotocol/loggingLevel`, a key the revision does
+  not define, so the level a client asked for was ignored. A call that named
+  no level was logged to at `warning` and above, where the revision says the
+  server "MUST NOT emit `notifications/message` for a request that does not
+  include this field". Now a call without `logLevel` receives no log
+  notification. Migration: set `logLevel` in the `_meta` of the calls whose
+  logs are wanted; a client that sent `loggingLevel` must send `logLevel`.
+  This concerns stdio and the daemon socket: in 8.0.0 the HTTP transport
+  sent no log notification at all.
+- **Breaking: the Streamable HTTP transport is served by the official Rust
+  SDK (`rmcp` 3.11.0).** Request validation, the status of each error and the
+  form of the answer are the SDK's; the checks of 8.0.0 keep their status and
+  their JSON-RPC code unless listed here.
+  - A request must send `Accept` with both `application/json` and
+    `text/event-stream`, which the revision requires of a client; `406`
+    otherwise. 8.0.0 did not read the header. Migration: send
+    `Accept: application/json, text/event-stream`.
+  - A `Content-Type` that is not `application/json` is `415`; it was `400`.
+  - A body that is not one JSON-RPC message (an array, malformed JSON, a
+    member given twice) is `415` with a plain-text reason; it was `400` with
+    a JSON-RPC error (`-32600`, `-32700`). Nothing is run, as before.
+  - `Mcp-Name` is required on `tasks/get`, `tasks/update` and `tasks/cancel`
+    too, where it mirrors `params.taskId`; `400` with `-32020` otherwise.
+  - A request with an `Origin` but no `Host` is `400`. HTTP clients send
+    `Host`; this concerns hand-built requests.
+  - The wording of the errors the transport raises is the SDK's: the message
+    of a `-32020`, and of a `-32601` for an unknown method, which is the
+    method's name. `406`, `415` and `405` have a plain-text body.
+  - Closing the connection cancels the request it carried, as the revision
+    requires. In 8.0.0 the tool ran to its end.
+  - `limits.max_concurrent_commands` bounds the requests of this transport
+    as it does those of stdio and the daemon socket. In 8.0.0 they were not
+    counted.
+  - `tasks/get`, `tasks/update` and `tasks/cancel` from a client that
+    declares the tasks extension are answered `-32602` (no such task), no
+    longer `-32021`: over HTTP no call is turned into a task, so there is
+    none to find.
+  - The refusal of an `initialize` POST names the `id` of the request when
+    it is one of the revision: a string, or a whole number that fits a
+    signed 64-bit integer. One written with a fraction or an exponent is
+    read only below 2^53 (`7.0` is read as `7`, `1e18` is no id). It has no
+    `id` member otherwise. 8.0.0 wrote `"id": null` for a POST without an id
+    and echoed any other value (`1.5`, `true`).
+
+  Unchanged: the `Origin` and `Host` policy, OAuth, the body limit, the
+  30 s timeout, `/health` and the discovery routes, `405` on `GET` and
+  `DELETE`, the absence of any session. A request still gets its answer and
+  nothing else: no progress or log notification and no task over HTTP, and a
+  destructive tool is still refused outright while
+  `security.require_elicitation_on_destructive` is on. CORS is not in that
+  list: it changes for a reason of its own ("CORS answered for the last
+  entry of `http.allowed_origins` only", under Fixed), and the change
+  decides which pages of a browser can call the server.
+- **Breaking: stdio and the daemon socket are served by the official Rust
+  SDK (`rmcp` 3.11.0).** A client that sends well-formed requests of revision
+  2026-07-28 sees the same answers. What changes:
+  - A line that is not JSON is ignored, as the other official SDKs do; 8.0.0
+    answered `-32700` with `id: null`. A line that is JSON but not one
+    JSON-RPC message (an array, an object that is neither a request, a
+    notification nor a response, an object with a member given twice) is
+    answered `-32600` without an `id` member, which the revision makes
+    optional when the id cannot be read, and nothing it names is run. 8.0.0
+    answered the array `-32600` and the two others `-32700`, each with
+    `id: null`.
+  - The `id` of a request is a string or an integer, as the revision defines
+    it. Any other value (a decimal number, a boolean, an object, an array,
+    `null`) makes the line one of those above: `-32600`, and nothing is run.
+    8.0.0 took any JSON value for an id and echoed it, and read a `null` id
+    as the absence of one, so that the message was a notification and got no
+    answer.
+  - A line longer than 16 MiB is dropped and logged, without an answer.
+    8.0.0 set no limit.
+  - Requests are read while every slot of `limits.max_concurrent_commands`
+    is taken. 8.0.0 stopped reading the connection until a slot was free, so
+    a `notifications/cancelled` or a `tasks/cancel` sent meanwhile waited
+    behind the request it was meant to stop. A request cancelled while it
+    waits for a slot never starts.
+  - The reading keeps a bound, wider than that of 8.0.0. A connection has at
+    most `limits.max_concurrent_commands` + 32 requests in flight, a request
+    being in flight from the line that carries it until its handler has
+    returned and its answer is written, or its client has cancelled it. The
+    request after those, and whatever follows it, is read when one of them
+    is over. A client that reads its answers does not meet that bound; one
+    that writes requests without reading their answers is no longer read
+    from, where 8.0.0 stopped at its 100 queued answers. Past that bound a
+    cancellation waits like any other line: it is behind the request that
+    waits, and is read when one of the requests in flight is over.
+  - A connection holds at most 16 subscriptions open. One more is answered
+    `-32600`, before anything is acknowledged. A subscription stops counting
+    when its request is cancelled: a client at the bound that ends one and
+    opens another in the same write is served, and a cancelled one that has
+    not returned yet is a request in flight, under the bound above. 8.0.0
+    set no limit. Over HTTP, where a subscription is a request of its own
+    and 8.0.0 set no limit either, the server holds at most 128 open at
+    once, and 16 for one caller (the subject of an OAuth token; without
+    OAuth callers cannot be told apart, and the 128 are for whoever takes
+    them). One more is answered `-32600` as JSON, status `200`, with no
+    event stream and nothing acknowledged: "this caller already holds 16
+    subscriptions: end one before opening another" or "this server already
+    holds 128 subscriptions over HTTP: try again later". A place comes back
+    when its stream ends. Both figures are constants. It is a bound on how
+    many are open, not on how long: nothing but its client leaving or the
+    server stopping ends a subscription.
+  - A `subscriptions/listen` names at most 1024 resources, in at most
+    256 KiB of URIs, on every transport. One that names more is refused,
+    `-32602`, with the figures in the message, and none of its resources is
+    watched. The SDK acknowledges a listen before the server is given it,
+    so the acknowledgement comes first, for the topics and no resource, and
+    the refusal ends the subscription. 8.0.0 set no limit, and the SDK
+    narrows such a list by comparing each URI with those of another list of
+    the same length before it acknowledges anything, on a worker thread
+    that neither a cancellation nor the 30 s timeout interrupts. Timed on
+    one core: 8 s for the 58 000 short URIs that the 1 MiB of a request
+    body holds by default, a quarter of a second for 1024 URIs that fill
+    the 16 MiB of a line on stdio, and 4 ms for the most the two bounds
+    admit. A client that watches more opens a second subscription.
+  - A request that reuses the id of a request of the same connection still
+    in flight is ignored, and logged: it is not run, and it is not answered,
+    as an answer under that id would read as the answer of the first. The
+    id of a cancelled request is free at once: a request made under it is
+    served, and nothing the cancelled request still writes (its answer, a
+    notification of the subscription it was) is written under that id. The
+    SDK knows each request of a connection by an id the server gives it,
+    never by the one its client chose, and what it writes is given the
+    client's id back on its way out. A cancellation that names no request
+    in flight is dropped where it is read.
+  - When the client closes its side, the calls in flight have 5 s to answer
+    (2 s in 8.0.0), then they are cancelled; 8.0.0 left them running until
+    the process ended. Subscriptions end at once and are not answered.
+  - The message of a `-32601` for an unknown method is the method's name,
+    and the message of a `-32602` for a missing envelope is the SDK's
+    (`request _meta is missing or has malformed required fields: …`). A
+    request whose params do not have the shape of its method (a `tools/call`
+    without `name`, a `subscriptions/listen` without `notifications`) is
+    still `-32602`; its message no longer names the member at fault
+    (`the params of this request do not fit tools/call`).
+  - `progress` and `total` of a `notifications/progress` are written as the
+    SDK's model holds them, as JSON numbers with a fraction (`1.0`, `3.0`);
+    8.0.0 wrote `1` and `3`. The value is the same, and the revision types
+    both as `number`: a client that reads them into an integer type must
+    read a number.
+  - The request for the roots of a client, in the `inputRequests` of a
+    `tools/call` answered `input_required`, is `{ "method": "roots/list" }`.
+    8.0.0 wrote an empty `"params": {}` beside the method: the revision
+    makes the member optional, and the SDK's model does not write one that
+    holds nothing.
+- **Breaking: `tools/list` no longer reads `readOnlyHint`, `destructiveHint`
+  and `group` in its params**, three filters outside the protocol that were
+  never documented. `mcp_search_tools` and `mcp_list_tool_groups` cover the
+  need.
+- **Breaking: the daemon socket and its pid file belong to one user, and the
+  kernel says who.** Without `XDG_RUNTIME_DIR` the default socket is
+  `~/.local/state/bridge-mcp/bridge-mcp.sock` (or under `$XDG_STATE_HOME`), in
+  a directory `daemon start` creates with mode `0700` and refuses when another
+  user owns it or can enter it; it was `/tmp/bridge-mcp.sock`, because the
+  `UID` it read is not exported by shells. An `XDG_RUNTIME_DIR` that another
+  user can enter is passed over the same way, with a warning at `daemon
+  start`: under WSLg it is `/mnt/wslg/runtime-dir`, mode `0777`. That state
+  directory must be on storage of the machine: on a home shared over NFS, set
+  `XDG_RUNTIME_DIR` or pass `--socket-path`. With neither directory there is
+  no default: pass `--socket-path`. `daemon start` refuses to start where
+  something already listens, before it touches the pid file, and replaces at
+  its path only a socket of its own user, whose mode it sets without
+  following a link. The pid file is a lock the daemon holds while it runs
+  (`flock`), mode `0600`, opened without following a symbolic link and
+  refused when it has another name (a hard link); one other users could open
+  is replaced before its lock is asked for. `daemon stop` signals the process
+  the kernel reports on the socket when the pid file records it under that
+  lock, and waits up to ten seconds for it to finish; it no longer runs the
+  `kill` program found through `PATH`. `daemon status` says when something
+  listens on the socket without holding the lock. Migration: stop a daemon of
+  8.0.0 or earlier before upgrading; `daemon stop` prints the pid that listens
+  on its socket, to check with `ps -p <pid>` and stop with `kill <pid>`.
+- **Breaking: `bridge-mcp tool` hands a call only to a daemon of the same
+  user.** A socket served by another user (root included) is sent nothing:
+  the CLI says so on stderr and runs the call itself. Connecting and sending
+  give up after five seconds. The answer is read up to 64 MiB, or eight times
+  `limits.max_output_bytes` when that is more, and must carry the id of the
+  request; past that point every failure is exit 1, never a second run of the
+  call in-process. The limit is the CLI's own: give the CLI and the daemon the
+  same configuration.
+- **Breaking: over HTTP, a call names no file of the machine that runs the
+  bridge.** These are answered with a tool error (`isError`), and nothing is
+  run: `save_output` on any tool, whatever its value but `null` (an empty
+  string included);
+  `ssh_upload`, `ssh_download`, `ssh_sync`, `ssh_recording_replay` and
+  `ssh_recording_verify`, whatever their arguments; `ssh_files_write` when
+  an entry gives a `local_path`; and a call that `mcp_call_tool` carries with
+  its arguments in an array. The error names the tool and the argument. In
+  8.0.0 and earlier the HTTP transport served them like any other. Stdio,
+  the daemon socket and the CLI are unchanged: there the caller is the user
+  the bridge runs as. Migration: over HTTP, shorten an output with
+  `jq_filter`, `columns` or `limit`, or page it with `ssh_output_fetch`;
+  move a transfer to a client on stdio or to the CLI. The schemas listed
+  over HTTP still declare these arguments. See Security.
+- **Breaking: over HTTP, the tools that open a port are refused.**
+  `ssh_tunnel_create`, `ssh_k8s_port_forward` and `ssh_traefik_introspect` are
+  answered with a tool error that names the argument of the port
+  (`local_port`, `ports`, `api_port`), whatever their arguments, and nothing
+  is run.
+  `ssh_tunnel_list` and `ssh_tunnel_close` are served: the HTTP process
+  holds no tunnel of another. Stdio, the daemon socket and the CLI are
+  unchanged. Migration: open a tunnel or a port-forward from a client on
+  stdio or from the CLI. tools/list over HTTP still lists the three tools.
+  The tools that run a command the caller writes, a command that could
+  listen, are destructive and so refused over HTTP as well (see above). See
+  Security.
+- **Breaking: a `jq_filter` or `yq_filter` reads its input and nothing of the
+  process that runs it.** `env` and `halt` (and `halt_error`, which calls it)
+  answer an error line saying they are not available in a filter of
+  bridge-mcp, where they returned the environment of the bridge and ended
+  its process; `stderr` and `debug` pass their input on and write nothing to
+  the log. Every other filter of jaq runs as before. On every transport and
+  in the CLI. See Security.
+- **Breaking: a `jq_filter` or `yq_filter` runs in a process of its own, with
+  bounds.** The bridge starts its own executable as `bridge-mcp filter-child`
+  (hidden, not a stable interface; on Linux `ps -o comm` names it `exe`) for
+  each filter, with an environment that holds nothing of the bridge, and
+  kills it when a bound is reached or the call is dropped. A filter that
+  passes a bound now fails the call with `<argument> stopped: <bound>` (an
+  invalid request), where it ran inside the bridge until it ended: the
+  command timeout, at most 20 seconds; a private memory of 256 MiB plus 32
+  bytes per byte of input and filter; a stack of 32 MiB; 32 MiB of input and
+  filter together. A filter whose outputs pass `limits.max_output_bytes` now
+  fails with a message that says so, where its outputs were all computed and
+  then cut. The children of one bridge hold at most 1280 MiB of memory
+  limits together, and at most four run at once; a call waits up to its time
+  bound for room, then fails with an error of the bridge (not an invalid
+  request), which a client may retry. On Linux each child asks the kernel to
+  pick it first when memory runs out (`oom_score_adj` 1000). Under systemd,
+  where `OOMPolicy=stop` stops a whole service when any of its processes is
+  killed for memory, a unit that runs the bridge should set
+  `OOMPolicy=continue`. A machine where the child cannot start fails the
+  call; nothing runs a filter in the bridge. The memory limits are enforced
+  on Linux; macOS accepts them and does not enforce them, so there only the
+  time and CPU bounds and the kill hold. See Security.
+- **Library API, breaking:** `domain::jq_filter::apply_jq_filter`,
+  `apply_jq_filter_tsv`, `domain::yq_filter::apply_yq_filter` and
+  `apply_yq_filter_tsv` are removed: a filter runs in a filter process only.
+  `mcp::standard_tool::apply_reduction` is `async` and takes the
+  `LimitsConfig` that bounds the filter, and `apply_reduction_recorded` is
+  `async`. A program that embeds the library and runs filters names a
+  `bridge-mcp` executable with `filter_process::use_program` before its
+  first filter.
+- **`tokio-stream` is no longer a dependency of the `http` feature**; `rmcp`
+  is one of the crate (`=3.11.0`, features `server` and `transport-io`, plus
+  its Streamable HTTP server with `http`).
+- **An `as` conversion in production code is refused by the build.**
+  `clippy::as_conversions` and `clippy::todo` are on for the
+  crate, and are errors in `make lint` and in CI. The 51 conversions that
+  were written `as` go through `kernel::convert`, `char::from` or
+  `i32::cast_unsigned`. Three have no other spelling and stay `as`, each
+  under an `#[expect]` that says why: an integer to a float and a float to
+  an integer, in `kernel::convert` with their proof, and a fieldless enum
+  to its discriminant (`LogLevel::severity`). Nothing a caller sees
+  changes, except that the elapsed time of `ssh_exec_multi` and
+  `ssh_metrics_multi` now stops at `u64::MAX` milliseconds where it
+  wrapped, after 584 million years.
+- **No index and no bare arithmetic is left in production code, and the
+  build refuses new ones.** `clippy::indexing_slicing` and
+  `clippy::arithmetic_side_effects` are on for the crate, and are errors in
+  `make lint` and in CI: an index out of range or a division by zero
+  panics, and the release binary aborts on a panic; an overflow panics in a
+  debug build and wraps without a word in the release one. The 211 places
+  they named are
+  rewritten. A parser takes its fields by slice pattern, `get`, `split_once`
+  or `split_at_checked`; a counter or a difference saturates, or is counted
+  by an iterator; the walk over a Telnet chunk and the window of a page are
+  in `kernel` with their proofs. Two deadlines keep `Instant::now() +
+  MAX_WAIT` under an `#[expect]` that names the five-minute constant, the
+  only exceptions. The lints do not see a range taken into a `str`. Nothing
+  a caller sees changes, except `ParsedTable::select_columns` (under Fixed)
+  and `metrics`: its totals of characters and tokens and its counters by
+  tool stay at `u64::MAX` where they wrapped, after 1.8e19 characters of
+  output, and the percentages and token estimates of its summary are
+  computed on 128 bits: the share saved was wrong from 1.8e17 characters on,
+  and the token estimates from 1.8e18.
+- **A progress token that is neither a string nor a 64-bit integer gets no
+  progress.** The revision makes `_meta.progressToken` a string or a number
+  and the SDK's model holds a string or a signed 64-bit integer, which is
+  also how the SDK reads the `_meta` of a request. A call carrying another
+  value (`1.5`, `true`, an object, an integer from 2^63 up) is served as
+  before and is sent no `notifications/progress`, where the value used to be
+  echoed as it came. A whole number below 2^53 written as a float (`7.0`)
+  is echoed as the integer (`7`).
+- **Breaking (lib API):** `mcp::tool_handlers::utils::elapsed_ms` is removed.
+  `kernel::convert::elapsed_ms` takes the elapsed `Duration` and replaces it
+  and the six private copies of it.
+- **Breaking (lib API):** a transport hands over the two byte streams of a
+  connection, says who its client is, and reads no message itself.
+  `mcp::transport::Session` holds
+  `reader: Box<dyn AsyncRead + Send + Unpin>`,
+  `writer: Box<dyn AsyncWrite + Send + Unpin>` and `principal: Principal`; it
+  is `#[non_exhaustive]` and built with `Session::new`. The traits
+  `SessionReader` and `SessionWriter` are removed, with `StdioSessionReader`,
+  `StdioSessionWriter`, `UnixSessionReader` and `UnixSessionWriter`. A
+  `Transport` written against 8.0.0 returns its streams from `accept` in
+  place of its own reader and writer. `BridgeHandler::new(server, caller)`
+  binds the server to one such connection and `BridgeHandler::serve_stream`
+  serves it; `BridgeHandler::answer_only(server, caller_of)` binds it to a
+  transport that serves each request on its own, `caller_of` (a
+  `mcp::CallerOf`) telling the caller of each.
+- **Breaking (lib API):** what belongs to a caller names it.
+  `domain::Principal` is new (`Stdio`, `Peer { uid }`, `Bearer`, built by
+  `Principal::bearer`). `TaskStore::create_task` takes the owner of the
+  task, and `TaskStore::get_task`, `get_result` and `cancel_task` take the
+  caller before the id and return `None` for the task of somebody else.
+  `SessionContext::new` takes the principal before the channel, and
+  `SessionContext` gains the field `principal`.
+- **Breaking (lib API):** the JSON-RPC layer the SDK replaces is removed
+  from the library.
+  - Dispatch: `McpServer::handle_request`, `McpServer::parse_incoming`,
+    `ActiveRequests` with `SessionContext::active_requests` and
+    `McpServer::allocate_session_active_requests_for_test`. A program that
+    embedded the server and fed it requests serves a connection with
+    `BridgeHandler::serve_stream`, or mounts `BridgeHandler` in an `rmcp`
+    transport of its own.
+  - Envelope checks: `request_meta::missing_required_envelope_field`,
+    `ENVELOPE_EXEMPT_METHODS`, `MISSING_CLIENT_CAPABILITIES_MSG` and
+    `MISSING_PROTOCOL_VERSION_MSG`. `RequestMeta` and `request_meta::keys`
+    stay.
+  - Inbound messages and the errors of the framing: `protocol::JsonRpcRequest`
+    (and its re-export at the crate root), `JsonRpcMessage`,
+    `JsonRpcErrorData`, `SubscriptionsListenParams`, the constants
+    `HEADER_MISMATCH` and `MISSING_REQUIRED_CLIENT_CAPABILITY`,
+    `JsonRpcError::{parse_error, invalid_request, method_not_found,
+    unsupported_protocol_version, missing_required_client_capability,
+    header_mismatch}`.
+    `subscriptions::SubscriptionFilter` no longer implements `Serialize` and
+    `Deserialize`.
+  - `protocol::WriterMessage` and `protocol::JsonRpcNotification`, with
+    every constructor of the latter: a notification is the SDK's
+    `rmcp::model::ServerNotification`, and the channel a handler notifies
+    its client through carries it (`mcp::notifications::Outbox`). This
+    changes the type of `ToolContext::notification_tx` and
+    `SessionContext::notification_tx`, and of the sender taken by
+    `SessionContext::new`, `SubscriptionRegistry::register` and
+    `remove_for_tx`, `McpLogger::new` and `ProgressReporter::new`. The new
+    module `mcp::notifications` builds every notification of the server
+    (`progress`, `log_message`, `task_status`, `tools_list_changed`,
+    `prompts_list_changed`, `resources_list_changed`, `resource_updated`):
+    send what one of them returns where 8.0.0 sent
+    `WriterMessage::Notification(JsonRpcNotification::…)`.
+  - What the registry of subscriptions no longer needs, now that the SDK
+    writes the id of a subscription into its notifications:
+    `SubscriptionRegistry::register` takes the filter and the channel and no
+    id, `SubscriptionRegistry::filter_of` and `NotificationTopic::method`
+    are removed, and so is the re-export `protocol::META_SUBSCRIPTION_ID`
+    (the key is `request_meta::keys::SUBSCRIPTION_ID`).
+  - `ProgressReporter::new` takes the token as an
+    `rmcp::model::ProgressToken`, which `notifications::progress_token`
+    reads from the value of `_meta.progressToken`.
+  - `protocol::JsonRpcResponse` and `protocol::JsonRpcError`, with every
+    constructor of both (`success`, `error`, `success_or_serialize_error`,
+    `tool_result`; `invalid_params`, `internal_error`, `cancelled`,
+    `with_data`): an answer is the SDK's. A handler of the server returns a
+    result of `rmcp::model` or an `rmcp::ErrorData`, and the SDK writes the
+    envelope around it. An error is built with the constructors of
+    `rmcp::ErrorData`, and the three that carry more than a code and a
+    sentence with the new module `mcp::refusals`.
+    `protocol::tool_result_value` still gives the JSON of a `ToolCallResult`
+    as `tools/call` answers it, and `protocol::CANCELLED_ERROR_CODE` stays.
+    Types of `rmcp::model` are now part of the public API of the library
+    (`mcp::refusals`, `mcp::notifications`, `ProgressReporter::new`), so a
+    major release of `rmcp` is a major release of this crate.
+  - What nothing called any more: `protocol::InitializeParams` (and its
+    re-export at the crate root), `ClientCapabilities` and
+    `RootsCapability`, the params of the `initialize` this server refuses,
+    and `protocol::InitializeResult`, its result.
+- **The fuzz targets `fuzz_jsonrpc_parse` and `fuzz_completions_params`
+  write to a connection served like stdio**, where they called the removed
+  parser and dispatcher. The first now checks that no line makes the
+  connection stop serving, and that a line is answered with a result only
+  when it is one JSON object naming `jsonrpc`, `id` and `method` once each.
+- **A log record is one line.** The control characters of a field value (a
+  line break, an escape sequence) are written escaped (`\n`, `\u{1b}`) in
+  the log on stderr. Field names, the message and the colours of a terminal
+  log are unchanged.
+- **The SDK logs its faults and nothing else.** The SDK writes to its log
+  each request with its arguments and each result at `DEBUG`, each
+  notification and the reason of a cancellation at `INFO`, and each error
+  one of its handlers answers at `WARN`: whole, the content of a file a tool writes and
+  the output of a command with them. The log of this server goes to stderr,
+  which an MCP client keeps, and to the OTLP collector when one is
+  configured. So the log of the SDK (the targets under `rmcp`) is capped at
+  `ERROR`, for stderr and for the export, whatever `RUST_LOG` asks: its
+  faults are logged, and nothing a client sent is logged by it. A `RUST_LOG`
+  that names `rmcp` is accepted and changes nothing below `ERROR`; the
+  server says so once on stderr at start-up. A span of the SDK is capped
+  like its events, so a directive that selects by the name of one
+  (`[serve_inner]=debug`) selects nothing. No setting lifts the cap. What
+  this server itself logs of a request (the tool, the host, the command) is
+  unchanged, and follows `RUST_LOG`.
+- **A `RUST_LOG` that is not a filter is said so.** `tracing-subscriber`
+  refuses the whole value for one directive it cannot read (a level that
+  does not exist, a space after a comma), and the server then logged at
+  `info` without a word. It still logs at `info`, and now says so in one
+  line on stderr at start-up, with the reason.
+
+### Fixed
+
+- **The telnet login sent `[REDACTED]` as the password.** A configured
+  password is held in a type that prints as `[REDACTED]` wherever it is
+  written, and the telnet adapter built its login from what the type prints:
+  the device was sent those ten characters, and no telnet host with a password
+  of its own could be logged in to. The login now sends the configured
+  password. `telnet` is a cargo feature that no release binary is built with.
+- **`ParsedTable::select_columns` stopped the process on a row shorter than
+  the header (library API).** The cells were read by index, and the release
+  binary aborts on a panic. A missing cell now reads empty, as it already did
+  in `row_from`. No table the server parses holds such a row: its three
+  parsers pad every row to the width of the header, so only a caller of the
+  library that builds a `ParsedTable` by hand could meet it.
+- **`ssh_ldap_user_info` and `ssh_ldap_group_members` searched for another
+  name when the name held a character outside ASCII.** The value of the
+  filter was escaped byte by byte, and each byte of a UTF-8 character was
+  written as a character of its own: `José` was searched as `JosÃ©` and
+  found nobody. A name is now escaped character by character: `( ) * \`
+  and NUL are rewritten, and every other character is itself.
+- **CORS answered for the last entry of `http.allowed_origins` only.** Each
+  entry replaced the one before it, so `Access-Control-Allow-Origin` always
+  named the last origin of the list (`https://[::1]` with the default list),
+  whatever page asked: a browser client served from any other allowlisted
+  origin could not read an answer. The header now repeats the origin of the
+  request when `http.allowed_origins` admits it, by the comparison the origin
+  check makes (an entry without a port admits any port), and is absent
+  otherwise. In 8.0.0 and earlier.
+  **It opens the server to pages it turned away by accident.** A browser
+  sends a preflight before a `POST /mcp`, and the preflight of a page of any
+  origin but the last of the list failed like its answers: with the default
+  list, no page served from `http://localhost:<port>` or
+  `http://127.0.0.1:<port>` could send a call at all, although
+  `http.allowed_origins` admits them. It now can, as the list says: with
+  OAuth off, a page on any local port calls every tool the HTTP transport
+  serves and reads the answer (TM-209 of `docs/threat-model.md`). To admit
+  one page and no other, give its origin with its port
+  (`http://localhost:5173`): an entry with a port admits that port alone.
+- **A subscription stopped receiving its notifications when another
+  connection that held a subscription under the same request id ended.** A
+  dead subscription was pruned by its id, which a client chooses, so two
+  connections could share one. It is pruned by its channel.
+- **`tasks/get` could answer a completed task without its `result`.** The
+  handler read the task, then its payload, and a task that expired between
+  the two readings was answered `completed` (or `failed`) with neither
+  `result` nor `error`, which the revision requires. The two are read
+  together, and a task that has expired is `-32602` (Task not found), as on
+  the next poll. In 8.0.0 and earlier.
+
+### Security
+
+- **A value could forge a log line.** The id of a request, an argument of a
+  tool or the error text of a remote host was written to the log as it came:
+  one holding a line break ended its record and started what read as
+  another, at the level and with the text of its author's choice. See "A log
+  record is one line" above.
+- **A destructive-tool confirmation is refused on a transport that cannot
+  ask for one, before any answer is read.** Over HTTP a destructive tool is
+  refused while `security.require_elicitation_on_destructive` is on, but the
+  refusal came after the answers of the request were read: a call carrying
+  an accepted confirmation and its signed `requestState` was run. The state
+  named no caller, so a state signed for a stdio or daemon client of an
+  instance sharing its `MCP_REQUEST_STATE_KEY` with the HTTP one, replayed
+  over HTTP within its five minutes for the same tool and arguments,
+  confirmed the call there. Present since the confirmation became a round
+  trip (3.0.0). A `requestState` presented over HTTP is now answered
+  `-32602` by every tool the confirmation gate guards. The three listing
+  tools (`mcp_list_tool_groups`, `mcp_search_tools`, `mcp_describe_tool`)
+  run nothing on a host and ignore it, as on every transport.
+- **A task belongs to the caller that started it.** The id of a task was all
+  it took to use it: any client of the same server that had the id read the
+  status and the result of the task with `tasks/get` and cancelled it with
+  `tasks/cancel`. A task is now recorded with its caller. To anybody else
+  `tasks/get`, `tasks/update` and `tasks/cancel` answer `-32602` "Task not
+  found", the answer of an id no task has, and the task is left running;
+  `tasks/update` no longer acknowledges the id of a task of somebody else.
+  The caller is the one client of a stdio server; on the daemon socket, the
+  user the kernel reports at the other end (every program of one user is the
+  same caller, on any connection, and root, which the socket also admits, is
+  another caller than the owner); over HTTP, the subject of the validated
+  OAuth token at its issuer. Over HTTP without OAuth, or with a token whose
+  `sub` is empty, the caller is nobody and owns nothing. In practice this
+  separates root from the owner on the daemon socket: over HTTP no call is
+  turned into a task. Since tasks exist.
+- **The work of a task ends when the server forgets the task.** A task past
+  its TTL (`limits.max_task_ttl_ms`, one hour by default) is dropped by the
+  store within a minute, and its worker was left alone: one still waiting
+  for a command slot ran its tool when the slot came, one already running
+  went on. Its owner could no longer read or cancel it, `tasks/get` and
+  `tasks/cancel` answering "Task not found", and a dropped task no longer
+  counted against `limits.max_tasks`, so the workers left behind were
+  bounded by nothing. The store now stops the work of every task it drops,
+  as `tasks/cancel` stops it: a worker that waits never starts, and one
+  that runs is cancelled. Since tasks exist.
+- **A signed `requestState` is bound to the caller it was issued to.** The
+  field of the state that names its principal was signed and checked, and
+  empty on every transport. It now holds the caller defined above: the
+  confirmation of a destructive tool, or a result sealed for a summary,
+  presented by another caller with the same tool and arguments, is answered
+  `-32602` and runs nothing. A state issued before the upgrade is refused
+  once: the client starts the round trip again.
+- **Another local user could answer for the daemon, and `daemon stop` could
+  signal a process it did not start.** Without `XDG_RUNTIME_DIR` the socket
+  was `/tmp/bridge-mcp.sock`, a name any user can take first, and the CLI
+  wrote each call (its command, its passwords) to whatever listened there and
+  printed the answer and exit code it got back. The pid file was written with
+  a plain write next to the socket, so a symbolic link planted there redirected
+  the write, and `daemon stop` sent `SIGTERM` to the pid it read, whatever
+  process that was. Now the default socket is in a directory only the user
+  can enter, the CLI checks the user at the other end before it writes, the
+  pid file is never followed to another file, by a symbolic link or a hard
+  link, and `stop` signals only a process that listens on the socket, runs
+  as the user, and holds the daemon's lock (TM-301, TM-307, TM-511 of the
+  threat model). In 8.0.0 and earlier. A daemon started with `--socket-path`
+  in a directory other users can write can still be kept from starting.
+- **A caller of the HTTP transport wrote and read files of the machine that
+  runs the bridge.** `save_output` wrote the output of a tool to any path
+  the user of the bridge could write, creating its directories and
+  replacing the file there, and the output of a tool that reads a remote
+  file is whatever that file holds: a shell startup file, an
+  `authorized_keys` or the configuration of the bridge could be replaced by
+  a client meant to reach the configured hosts only. With the
+  `file_transfer` group enabled, `ssh_upload` and `ssh_sync` sent any file
+  that user could read to a host, and `ssh_download` wrote one; with the
+  `recording` group, `ssh_recording_replay` and `ssh_recording_verify` read
+  any path. The caller is a client holding an OAuth token or, with OAuth
+  off, any process of the machine that reaches the loopback port. A request
+  over HTTP now names no file of that machine (see Changed), and the refusal
+  comes before anything of the call runs. `save_output` with a session and
+  in the CLI is as before: it follows a symbolic link and replaces an
+  existing file, for the user the bridge runs as (TM-103 and TM-501 of the
+  threat model). In 8.0.0 and earlier.
+- **A request over HTTP could open a port.** With the `tunnels` group
+  enabled, `ssh_tunnel_create` opened a listener on 127.0.0.1 of the
+  bridge machine, for any destination the SSH host reaches and for every
+  local user; with `kubernetes`, `ssh_k8s_port_forward` and
+  `ssh_traefik_introspect` ran a `kubectl port-forward` on the host, the
+  bridge machine itself when a host entry names it. A request over HTTP
+  is now refused these three tools (see Changed; TM-104 and TM-804 of the
+  threat model), and the tools that run a command the caller writes, which
+  could start a listener, are refused as destructive (TM-201). With a
+  session, a tunnel still checks no destination. In 8.0.0 and earlier.
+- **A `jq_filter` read the environment of the bridge, and could end its
+  process.** The filter of a tool's output runs inside the bridge with the
+  standard library of jaq: `env` returned the environment of the process,
+  where `MCP_REQUEST_STATE_KEY` (which signs every `requestState`), cloud
+  credentials such as `AZURE_ACCESS_TOKEN` or those of AWS, and
+  `MCP_RECORDING_KEY` may be; `halt` and `halt_error` ended the process at
+  once (`std::process::exit`), with no answer, no drain of the audit log, and
+  every other request of a daemon or HTTP server lost; `stderr` and `debug`
+  wrote the caller's text to the bridge's log. Any caller that can run a tool
+  whose output is JSON, or any tool with `yq_filter`, could do it: over HTTP,
+  a client that is not the user of the bridge. Now a filter reads its input
+  and nothing of the process (see Changed; TM-109 of the threat model).
+  Since `jq_filter` exists.
+- **A `jq_filter` or `yq_filter` could stall or end the bridge.** The same
+  callers could send a filter that never ends (`def f: f; f`), that builds a
+  value larger than the memory of the machine (`reduce range(40) as $i
+  ("x"; . + .)`), that recurses past the stack of its thread (`def f: 1 + f;
+  f`, or a filter text nested 100,000 deep), or that reaches a panic of the
+  engine (`"ab" * 9223372036854775807`). Run on the runtime of the bridge,
+  the first held a thread of the runtime and its memory for good; the others
+  ended the process (a stack overflow aborts, and the release build aborts on
+  a panic), and with it every session of a daemon or HTTP server. Now each
+  filter runs in a process of its own, under a time, CPU, memory and stack
+  bound, and ends that process only (see Changed; TM-109 of the threat
+  model). Since `jq_filter` exists; `yq_filter` since 1.10.0.
+- **Dependencies with an advisory.** `cargo audit` and `cargo deny` failed on
+  four entries of the lock; three are updated:
+  - russh 0.64.1 to 0.65.4 (RUSTSEC-2026-0495, in its SSH agent server,
+    which the bridge does not use: it is only an agent client). 0.65.1 to
+    0.65.4 also fix the client: the host key must be of an algorithm the
+    bridge asks for, the queue of replies before authentication is bounded,
+    and a channel-open answer is accepted only for an open the bridge sent.
+    Inside russh, rsa 0.10.0-rc.18 becomes 0.10.0, patched for
+    RUSTSEC-2023-0071;
+  - kube and kube-client 4.2.0 to 4.2.1 (RUSTSEC-2026-0600, in the
+    `openssl-tls` connector; the bridge builds kube with `rustls-tls`);
+  - url 2.5.8 to 2.5.9 (RUSTSEC-2026-0592, `Url::origin` on a nested `blob:`
+    URL; the bridge calls it nowhere, its dependencies may).
+
+  chrono has no patched version (RUSTSEC-2026-0543, unmaintained, no known
+  flaw): it is in the ignore lists of `deny.toml` and `.cargo/audit.toml`
+  until 2027-01-27, because rmcp, russh-sftp and schemars use it as well.
+  RUSTSEC-2023-0071 stays ignored for rsa 0.9.10, which jsonwebtoken and
+  psrp-rs use (TM-603 of the threat model).
+- **A value could forge a column or a row of a TSV result.** The rows of
+  `output_format=tsv` and `ssh_runbook_list`, and the cells of the tables
+  that tools build from a command's text (`columns`, `limit` and the list
+  tools), held each value as it came: a tab in a value added a column, a
+  line feed added a row, so a remote host (a container name, a log field, a
+  `kubectl` label) or a runbook file could make the table the client reads
+  say what it chose. A tab, line feed, carriage return and backslash inside a value are
+  now written `\t`, `\n`, `\r` and `\\`, as jq's `@tsv` writes them, by one
+  writer (`domain::tsv`): an output of N values is N lines with one tab
+  fewer than it has cells (see Changed; TM-416 of the threat model). A
+  table read from a command's text is still cut into rows at each line
+  feed, and into columns at each tab when its header holds one, before
+  the writer sees a cell: the escaping covers what is inside a cell.
+  `output_format=tsv` since 1.10.0, the tables since they exist.
+- **`serve-http` ran destructive tools for any caller with the confirmation
+  policy off.** With `security.require_elicitation_on_destructive: false`
+  and OAuth disabled, `ssh_exec` and every other destructive tool ran with
+  no confirmation for whoever reached the bind address, a local process on
+  a loopback bind included. `serve-http` now refuses to start in that case
+  (see Changed; TM-214 of the threat model). With OAuth on and the setting
+  off, any holder of a valid token still runs them unconfirmed (TM-203).
+- **The tools that run a command or a statement the caller writes ran with
+  no confirmation.** `ssh_exec_multi`, `ssh_session_exec`, `ssh_pty_exec`,
+  `ssh_canary_exec`, `ssh_rolling_exec`, `ssh_fleet_diff`, `ssh_docker_exec`,
+  `ssh_podman_exec`, `ssh_crictl_exec`, `ssh_k8s_exec` and `ssh_cron_add`,
+  which run a command, `ssh_db_query`, `ssh_postgresql_query`,
+  `ssh_mysql_query` and `ssh_redis_cli`, which run an SQL statement or a
+  Redis command, and `ssh_ldap_add`, whose LDIF may delete or modify entries,
+  were annotated as an ordinary write, so the confirmation
+  `ssh_exec` asks for never fired for them: a client steered by text a host
+  returned ran through them any command or statement the policy admits, and
+  over HTTP so did any caller that reached the bind address, with OAuth off.
+  With a superuser role an SQL statement runs a program on the database
+  server (PostgreSQL `COPY ... TO PROGRAM`), and a Redis command deletes or
+  overwrites keys (`DEL`, `RENAME`, `SET`, `RESTORE`).
+  `ssh_exec_multi` (group `core`) and `ssh_session_exec` (`sessions`) are on
+  by default. They are now annotated destructive (see Changed; TM-101 and
+  TM-201 of the threat model). In 8.0.0 and earlier.
+
 ## [8.0.0] - 2026-11-07
 
 **8.0.0 is a major release because of its breaking changes, and it fixes the

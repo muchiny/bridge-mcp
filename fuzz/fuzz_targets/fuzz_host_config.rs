@@ -1,8 +1,8 @@
 #![no_main]
 
+use bridge_mcp::HostConfig;
 use bridge_mcp::config::{HostKeyVerification, OsType, Protocol, ShellType};
 use bridge_mcp::domain::yaml::parse_yaml;
-use bridge_mcp::HostConfig;
 use libfuzzer_sys::fuzz_target;
 
 // The old target called `serde_saphyr::from_str::<HostConfig>` BARE and then

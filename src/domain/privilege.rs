@@ -285,7 +285,7 @@ pub fn elevate_with_password(
     // Built in one allocation: `format!("{password}\n")` starts at capacity 0
     // and the newline push would reallocate, freeing the block that held the
     // plaintext without wiping it.
-    let mut line = String::with_capacity(password.len() + 1);
+    let mut line = String::with_capacity(password.len().saturating_add(1));
     line.push_str(password);
     line.push('\n');
     Elevated {

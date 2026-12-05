@@ -102,9 +102,10 @@ fuzz_target!(|data: &[u8]| {
     let Some(pattern_bytes) = take(&mut rest, pattern_len) else {
         return;
     };
-    let (Ok(pattern), Ok(command)) =
-        (std::str::from_utf8(pattern_bytes), std::str::from_utf8(rest))
-    else {
+    let (Ok(pattern), Ok(command)) = (
+        std::str::from_utf8(pattern_bytes),
+        std::str::from_utf8(rest),
+    ) else {
         return;
     };
 
@@ -166,8 +167,7 @@ fuzz_target!(|data: &[u8]| {
     empty.whitelist = Vec::new();
     let granted_by_nothing = CommandValidator::new(&empty).validate(command).is_ok();
     assert_eq!(
-        granted_by_nothing,
-        !gated,
+        granted_by_nothing, !gated,
         "with an EMPTY whitelist, {command:?} must be refused in strict and \
          standard mode and allowed in permissive (the blacklist is empty here). \
          `no rule configured` is not `no restriction`"

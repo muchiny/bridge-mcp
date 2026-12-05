@@ -61,7 +61,7 @@ async fn stdio_serve_responds_to_discover() {
     let mut stdout = BufReader::new(stdout);
 
     // Send server/discover — the 2026-07-28 entry point. `initialize` now
-    // answers -32022 and would fail the serverInfo assertion below.
+    // answers -32601 and would fail the serverInfo assertion below.
     let req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\
         \"params\":{\"_meta\":{\
         \"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\
@@ -97,6 +97,94 @@ async fn stdio_serve_responds_to_discover() {
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = child.start_kill();
+}
+
+/// The log of the real process under the most verbose `RUST_LOG` an operator
+/// can write, one that names the SDK: this server's own DEBUG lines are in
+/// it, and nothing the SDK writes of a request is.
+///
+/// The SDK logs a whole request at DEBUG and its whole result with it; the
+/// unit tests of the ceiling prove that against a subscriber built in the
+/// test. This one proves `main` installs that subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_most_verbose_log_of_the_real_server_holds_nothing_the_sdk_writes_of_a_request() {
+    use tokio::io::AsyncReadExt;
+
+    /// The arguments of a call: the SDK logs them, this server does not.
+    const SAID: &str = "CANARY-process-4c9e";
+
+    let tmp = TempDir::new().expect("tempdir");
+    let config = write_test_config(tmp.path());
+
+    let mut child = Command::new(BINARY)
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .env("RUST_LOG", "trace,rmcp=trace")
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bridge-mcp serve");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    // Read while the server runs: a log this verbose fills the pipe.
+    let mut stderr = child.stderr.take().expect("stderr");
+    let logging = tokio::spawn(async move {
+        let mut log = String::new();
+        stderr
+            .read_to_string(&mut log)
+            .await
+            .expect("the log is text");
+        log
+    });
+
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mcp_search_tools",
+            "arguments": { "query": SAID },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    });
+    stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .expect("write tools/call");
+    stdin.flush().await.expect("flush");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("the server must answer within 10s")
+        .expect("read stdout");
+    assert!(line.contains(SAID), "the result quotes the query: {line}");
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let _ = child.start_kill();
+    let log = tokio::time::timeout(Duration::from_secs(10), logging)
+        .await
+        .expect("the log ends with the process")
+        .expect("the reader does not panic");
+
+    assert!(!log.contains(SAID), "{log}");
+    assert!(
+        log.contains("RUST_LOG names `rmcp`"),
+        "the operator is told what the directive does not do: {log}"
+    );
+    assert!(log.contains("Tool call"), "{log}");
+    assert!(
+        log.contains("DEBUG"),
+        "this server's own DEBUG lines are written: {log}"
+    );
 }
 
 /// Guards the OTHER half of T12's bounded session drain, and it is a half

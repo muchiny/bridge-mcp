@@ -1092,16 +1092,10 @@ async fn call(
     .await
     .map_err(|_| ())?;
     let text = match outcome {
-        Ok(r) => r
-            .content
-            .first()
-            .map(|c| match c {
-                crate::mcp::protocol::ToolContent::Text { text } => {
-                    text.chars().take(140).collect()
-                }
-                _ => "non-text".to_string(),
-            })
-            .unwrap_or_default(),
+        Ok(r) => r.content.first().map_or_default(|c| match c {
+            crate::mcp::protocol::ToolContent::Text { text } => text.chars().take(140).collect(),
+            _ => "non-text".to_string(),
+        }),
         Err(e) => e.to_string().chars().take(140).collect(),
     };
     let commands = ctx.connection_pool.mock_calls()[before..]
@@ -1158,8 +1152,7 @@ async fn every_tool_keeps_each_argument_one_quoted_word() {
             windows_tools += 1;
             sent = call(&registry, &pwsh, name, args_with(name, schema, None, false))
                 .await
-                .map(|(c, _)| c)
-                .unwrap_or_default();
+                .map_or_default(|(c, _)| c);
             (&pwsh, &[PS_METACHARS])
         } else {
             (&posix, &[METACHARS, DASHED])

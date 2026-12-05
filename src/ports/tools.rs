@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 
 use super::protocol::ToolCallResult;
 use crate::config::Config;
@@ -95,7 +95,7 @@ impl MrtrSlot {
     /// How many requests were recorded.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.pending.lock().map(|p| p.len()).unwrap_or_default()
+        self.pending.lock().map_or_default(|p| p.len())
     }
 
     /// Whether nothing was recorded.
@@ -109,8 +109,7 @@ impl MrtrSlot {
     pub fn take(&self) -> serde_json::Map<String, Value> {
         self.pending
             .lock()
-            .map(|mut p| std::mem::take(&mut *p))
-            .unwrap_or_default()
+            .map_or_default(|mut p| std::mem::take(&mut *p))
     }
 }
 
@@ -155,20 +154,18 @@ pub struct ToolContext {
     /// `None` disables cancellation — the default for test contexts and any
     /// handler invoked outside an MCP request lifecycle.
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
-    /// Per-session writer channel for server-initiated JSON-RPC messages
-    /// (progress, elicitation, sampling, logging notifications).
-    ///
-    /// Tool handlers that need to initiate a server → client interaction
-    /// ([`crate::mcp::protocol::WriterMessage::Notification`] for a progress
-    /// update) send on this channel. It is `None` in
-    /// test contexts and for handlers invoked outside a live MCP session.
+    /// Channel of the notifications this call sends its client (progress,
+    /// logs). It carries nothing but notifications: what a tool needs FROM
+    /// its client (a confirmation, a summary) is returned in the result of
+    /// the call, never sent. It is `None` in test contexts and for handlers
+    /// invoked outside a live MCP request.
     ///
     /// This replaces the legacy `McpServer::notification_tx` global slot
     /// with a per-session sender so that multi-session transports (the
     /// daemon Unix socket) route notifications back to the originating
     /// connection instead of racing against a shared last-writer-wins
     /// slot.
-    pub notification_tx: Option<mpsc::Sender<crate::mcp::protocol::WriterMessage>>,
+    pub notification_tx: Option<crate::mcp::notifications::Outbox>,
     /// Client-provided progress token for `notifications/progress`.
     ///
     /// Present when the MCP client passed a `_meta.progressToken` on the
@@ -180,7 +177,9 @@ pub struct ToolContext {
     /// through that helper so the client UI can render real-time
     /// completion instead of a single black-box wait.
     ///
-    /// `None` when the client did not request progress reporting.
+    /// `None` when the client did not request progress reporting. The
+    /// value is as the client sent it: what is neither a string nor an
+    /// integer gets no reporter.
     pub progress_token: Option<serde_json::Value>,
     /// Snapshot of `MCPServer::client_supports_elicitation` taken at the
     /// time the request was dispatched. When `false`, the
@@ -249,8 +248,10 @@ impl ToolContext {
     }
 
     /// Build a [`ProgressReporter`](crate::mcp::progress::ProgressReporter) for the current request, or `None`
-    /// when the client did not provide a `progressToken` or the session
-    /// has no notification channel attached. `total` is the number of
+    /// when the client did not provide a `progressToken`, provided one
+    /// that is neither a string nor an integer
+    /// ([`progress_token`](crate::mcp::notifications::progress_token)), or
+    /// the request has no notification channel attached. `total` is the number of
     /// expected steps and enables percentage display on the client side
     /// — pass `None` for indeterminate progress.
     ///
@@ -270,8 +271,8 @@ impl ToolContext {
         &self,
         total: Option<u64>,
     ) -> Option<crate::mcp::progress::ProgressReporter> {
-        let token = self.progress_token.clone()?;
         let tx = self.notification_tx.clone()?;
+        let token = crate::mcp::notifications::progress_token(self.progress_token.as_ref()?)?;
         Some(crate::mcp::progress::ProgressReporter::new(
             token, tx, total,
         ))
@@ -917,18 +918,12 @@ mod tests {
             .info("ssh_runbook", "step 1/3 complete");
 
         let msg = rx.try_recv().expect("notification on channel");
-        match msg {
-            crate::mcp::protocol::WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/message");
-                let params = n.params.unwrap();
-                assert_eq!(params["level"], "info");
-                assert_eq!(params["logger"], "ssh_runbook");
-                assert_eq!(params["data"], "step 1/3 complete");
-            }
-            crate::mcp::protocol::WriterMessage::Response(_) => {
-                panic!("expected Notification")
-            }
-        }
+        let n = crate::mcp::notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/message");
+        let params = &n["params"];
+        assert_eq!(params["level"], "info");
+        assert_eq!(params["logger"], "ssh_runbook");
+        assert_eq!(params["data"], "step 1/3 complete");
     }
 
     #[test]
@@ -950,23 +945,34 @@ mod tests {
         reporter.report(2, Some("done"));
 
         // Two notifications must land on the channel.
-        let m1 = rx.try_recv().expect("first notification");
-        let m2 = rx.try_recv().expect("second notification");
-        match (m1, m2) {
-            (
-                crate::mcp::protocol::WriterMessage::Notification(n1),
-                crate::mcp::protocol::WriterMessage::Notification(n2),
-            ) => {
-                assert_eq!(n1.method, "notifications/progress");
-                assert_eq!(n2.method, "notifications/progress");
-                let p1 = n1.params.unwrap();
-                let p2 = n2.params.unwrap();
-                assert_eq!(p1["progressToken"], "tok-99");
-                assert_eq!(p1["progress"], 1);
-                assert_eq!(p1["total"], 2);
-                assert_eq!(p2["progress"], 2);
-            }
-            _ => panic!("expected two progress notifications"),
+        let n1 = crate::mcp::notifications::wire(&rx.try_recv().expect("first notification"));
+        let n2 = crate::mcp::notifications::wire(&rx.try_recv().expect("second notification"));
+        assert_eq!(n1["method"], "notifications/progress");
+        assert_eq!(n2["method"], "notifications/progress");
+        let p1 = &n1["params"];
+        let p2 = &n2["params"];
+        assert_eq!(p1["progressToken"], "tok-99");
+        assert_eq!(p1["progress"], serde_json::json!(1.0));
+        assert_eq!(p1["total"], serde_json::json!(2.0));
+        assert_eq!(p2["progress"], serde_json::json!(2.0));
+    }
+
+    /// The revision makes a progress token a string or a number, and the
+    /// model the notification is built in holds a string or an integer. What
+    /// is neither gets no reporter.
+    #[test]
+    fn test_progress_reporter_returns_none_for_what_is_not_a_token() {
+        for token in [
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!({ "token": "tok-99" }),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mut ctx = mock::create_test_context();
+            ctx.notification_tx = Some(tx);
+            ctx.progress_token = Some(token.clone());
+            assert!(ctx.progress_reporter(Some(2)).is_none(), "{token}");
+            assert!(rx.try_recv().is_err(), "{token}");
         }
     }
 

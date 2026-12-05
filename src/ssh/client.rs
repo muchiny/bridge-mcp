@@ -13,6 +13,7 @@ use tracing::warn;
 use crate::config::{AuthConfig, HostConfig, HostKeyVerification, LimitsConfig, SocksVersion};
 use crate::domain::output_truncator::truncate_chars;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::known_hosts;
 use crate::ssh::sftp::SftpClient;
 
@@ -878,8 +879,7 @@ impl SshClient {
 
         let (stdout, stderr, exit_code) = Self::read_command_output(&mut channel, limits).await?;
 
-        #[expect(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -914,7 +914,7 @@ impl SshClient {
             loop {
                 match channel.wait().await {
                     Some(ChannelMsg::Data { data }) => {
-                        total_bytes += data.len();
+                        total_bytes = total_bytes.saturating_add(data.len());
                         // Past the cap, keep reading but stop keeping. The
                         // channel still has to be drained for the exit status,
                         // and the bytes already held are the ones the caller
@@ -927,7 +927,7 @@ impl SshClient {
                     }
                     Some(ChannelMsg::ExtendedData { data, ext }) => {
                         if ext == 1 {
-                            total_bytes += data.len();
+                            total_bytes = total_bytes.saturating_add(data.len());
                             if total_bytes <= limits.max_output_bytes {
                                 stderr.extend_from_slice(&data);
                             } else {

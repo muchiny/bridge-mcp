@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
+use bridge_mcp::HelmCommandBuilder;
 use bridge_mcp_fuzz::assert_arrives_as_text;
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::HelmCommandBuilder;
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "helm"))`. That is a string the builder writes itself, in every branch,

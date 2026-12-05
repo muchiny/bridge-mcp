@@ -31,7 +31,7 @@ impl_common_args!(SshPostgresqlQueryArgs);
 #[mcp_standard_tool(
     name = "ssh_postgresql_query",
     group = "postgresql",
-    annotation = "mutating"
+    annotation = "destructive"
 )]
 pub struct PostgresqlQueryTool;
 

@@ -4,16 +4,23 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::time::Instant;
 
+use rmcp::ErrorData;
+use rmcp::model::{
+    CallToolResponse, CompleteResult, GetPromptResult, GetTaskResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ReadResourceResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, Semaphore, mpsc};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
-use tracing::{Instrument, debug, error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, ConfigWatcher};
 use crate::domain::output_truncator::truncate_chars;
-use crate::domain::{ExecuteCommandUseCase, OutputCache, TaskStore, TunnelManager};
+use crate::domain::{ExecuteCommandUseCase, OutputCache, Principal, TaskStore, TunnelManager};
 use crate::error::Result;
+use crate::kernel::convert::usize_to_u64;
+use crate::kernel::page::page_window;
 use crate::mcp::instructions;
 use crate::ports::ExecutorRouter;
 use crate::ports::{MrtrSlot, ToolContext};
@@ -25,27 +32,37 @@ use crate::ssh::SessionManager;
 
 use super::completion_provider::{DefaultCompletionProvider, MAX_COMPLETIONS};
 use super::logger::McpLogger;
+use super::notifications::{self, Outbox};
 use super::progress::ProgressReporter;
-use super::protocol::{JsonRpcMessage, RootEntry, RootsListResult};
-use super::request_meta::{ENVELOPE_EXEMPT_METHODS, RequestMeta, missing_required_envelope_field};
-use super::request_state::{RequestStateSigner, params_digest};
+use super::protocol::{RootEntry, RootsListResult};
+use super::refusals;
+use super::request_state::{RequestStateSigner, StateError, params_digest};
 use super::session_context::SessionContext;
-use super::subscriptions::{NotificationTopic, SubscriptionRegistry, SubscriptionsListenParams};
+use super::subscriptions::{NotificationTopic, SubscriptionRegistry};
 use super::transport::{Session, Transport, stdio::StdioTransport};
+
+mod answer;
+mod sdk;
+use answer::Answer;
+pub(crate) use sdk::LOG_CEILING as SDK_LOG_CEILING;
+#[cfg(feature = "http")]
+pub(crate) use sdk::SUBSCRIPTIONS_PER_CONNECTION;
+pub use sdk::{BridgeHandler, CallerOf};
+#[cfg(all(test, feature = "http"))]
+pub(crate) use sdk::{RESOURCE_BYTES_ON_A_SUBSCRIPTION, RESOURCES_ON_A_SUBSCRIPTION};
 
 use super::history::CommandHistory;
 use super::prompt_registry::{PromptRegistry, create_default_prompt_registry};
 use super::protocol::{
-    BUILD_META_KEY, BUILD_REV, CANCELLED_ERROR_CODE, CacheHints, CacheScope, CompletionRef,
-    CompletionResult, CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult,
-    DISCOVER_TTL_MS, DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon,
-    InputRequiredResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LogLevel, LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams,
-    PromptsGetResult, PromptsListResult, ResourceTemplatesListResult, ResourcesCapability,
-    ResourcesListResult, ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME,
-    SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams,
-    TaskGetParams, TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams,
-    ToolCallResult, ToolContent, ToolsCapability, ToolsListResult, WriterMessage,
+    BUILD_META_KEY, BUILD_REV, CacheHints, CacheScope, CompletionRef, CompletionResult,
+    CompletionsCapability, CompletionsCompleteParams, CompletionsCompleteResult, DISCOVER_TTL_MS,
+    DetailedTask, DiscoverMeta, DiscoverResult, DiscoverResultType, Icon, InputRequiredResult,
+    LoggingCapability, PROTOCOL_VERSION, PromptsCapability, PromptsGetParams, PromptsGetResult,
+    PromptsListResult, ResourceTemplatesListResult, ResourcesCapability, ResourcesListResult,
+    ResourcesReadParams, ResourcesReadResult, SERVER_ICON_URL, SERVER_NAME, SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, ServerInfo, TaskCancelParams, TaskGetParams,
+    TaskNotificationParams, TaskStatus, TaskUpdateParams, ToolCallParams, ToolCallResult,
+    ToolContent, ToolsCapability, ToolsListResult,
 };
 use super::registry::{ToolRegistry, create_filtered_registry};
 use super::resource_registry::{ResourceRegistry, create_default_resource_registry};
@@ -118,22 +135,14 @@ const SESSION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(
 /// anything slower is exactly what must not hold the process.
 const RESOURCE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long [`McpServer::serve`] then waits after cancelling the sessions'
-/// reader loops, before aborting the tasks outright.
+/// How long [`McpServer::serve`] then waits after cancelling the sessions,
+/// before aborting their tasks outright.
 ///
-/// Longer than [`SESSION_DRAIN_GRACE`] on purpose: a cancelled reader loop
-/// still runs the session's OWN bounded teardown, which is 2 s for the
-/// natural drain of its writer plus 1 s after cancelling it (see
-/// `serve_session_with_context`). A shorter bound here would abort sessions
-/// that were about to finish flushing.
-///
-/// **And one arm of that loop never sees the token at all**, which is the
-/// other thing this second bound is for: a reader parked on
-/// `concurrent_limit.acquire_owned()` is inside the loop BODY, not in its
-/// `select!`, so a cancellation is invisible to it. Only the `abort` at the
-/// end of `McpServer::drain_sessions_bounded` ends that one. That arm has no
-/// test — reaching it needs `limits.max_concurrent_commands` requests in
-/// flight at the instant of the shutdown.
+/// Longer than [`SESSION_DRAIN_GRACE`] on purpose: a cancelled connection
+/// still gets the SDK's own bounded end, which gives the calls in flight
+/// 2 s to answer before it cancels them and closes the connection (rmcp
+/// 3.11.0, `serve_inner`). A shorter bound here would abort connections that
+/// were about to finish writing.
 const SESSION_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Decide which subscribed URIs get `notifications/resources/updated` on
@@ -182,40 +191,6 @@ fn watch_once(
         .iter()
         .map(|uri| subscriptions.publish_resource_updated(uri))
         .sum()
-}
-
-/// What `subscriptions/listen` decided, for the dispatch layer to act on.
-///
-/// MCP 2026-07-28 gives `subscriptions/listen` **no immediate result**.
-/// The server acknowledges with a notification, keeps the request `id`
-/// alive for the lifetime of the subscription, and answers it only at
-/// graceful teardown ("it SHOULD respond to the original
-/// `subscriptions/listen` request with an empty result before closing the
-/// stream"). Returning a result at registration time would do two wrong
-/// things at once: close a request that must stay open, and invent a
-/// `{"subscriptionId": N}` shape the spec does not define.
-///
-/// So the handler yields an intention and each transport honours it. This
-/// lives at the shared dispatch chokepoint deliberately — stdio and HTTP
-/// both go through it, so neither has to re-derive the rule, and neither
-/// can drift from the other.
-pub(crate) enum ListenOutcome {
-    /// Registered. The request `id` stays open and unanswered; the
-    /// teardown response belongs to the stream owner, not to this handler.
-    Streaming {
-        /// Byte-for-byte the JSON-RPC `id` of the listen request.
-        subscription_id: Value,
-    },
-    /// Refused before any subscription existed. The transport writes this
-    /// response immediately, exactly as for any other rejected request.
-    Rejected(Box<JsonRpcResponse>),
-}
-
-impl ListenOutcome {
-    /// Build a [`ListenOutcome::Rejected`] carrying `error` for `id`.
-    fn rejected(id: Option<Value>, error: JsonRpcError) -> Self {
-        Self::Rejected(Box::new(JsonRpcResponse::error(id, error)))
-    }
 }
 
 /// What the destructive-confirmation gate decided about a `tools/call`.
@@ -323,24 +298,6 @@ enum Confirmation {
     Refused(String),
 }
 
-/// The authenticated principal to bind a `requestState` to.
-///
-/// Empty today on every transport that reaches the gate, and structurally so
-/// rather than by oversight:
-///
-/// - stdio and the daemon socket authenticate nobody. There is no principal to
-///   bind, and the check is vacuously satisfied.
-/// - HTTP authenticates via OAuth, but ordinary POSTs dispatch with no
-///   `SessionContext` at all, so the gate refuses destructive tools outright
-///   before any state is issued. It never reaches this function.
-///
-/// The field is bound into the MAC regardless, so the cross-principal check
-/// activates the day a transport supplies one instead of needing to be
-/// remembered then. This is the line to change.
-const fn request_principal(_session: Option<&SessionContext>) -> &'static str {
-    ""
-}
-
 pub struct McpServer {
     config: Arc<RwLock<Config>>,
     validator: Arc<CommandValidator>,
@@ -362,9 +319,9 @@ pub struct McpServer {
     ///
     /// A notification type is delivered only to the subscriptions that
     /// named it; a session that never sent `subscriptions/listen`
-    /// receives nothing. Entries are dropped when the session ends
-    /// (`serve_session`) or when their channel closes (publish-time
-    /// pruning).
+    /// receives nothing. An entry is dropped when its stream ends (the
+    /// client cancels it, or its connection ends) or when its channel
+    /// closes (publish-time pruning).
     subscriptions: SubscriptionRegistry,
     /// Completion provider for argument auto-completion.
     completion_provider: DefaultCompletionProvider,
@@ -380,103 +337,10 @@ pub struct McpServer {
     /// Tool calls dispatched and not yet finished, so the shutdown can say so.
     ///
     /// On the server and not on `SessionContext`, because the shutdown is the
-    /// reader and it has only `self: Arc<Self>`: `serve_session_with_context`
-    /// has dropped every `SessionContext` before [`Self::serve`] reaches the
-    /// close steps, and the tasks worker outlives its session anyway. See
-    /// [`InFlightCalls`].
+    /// reader and it has only `self: Arc<Self>`: every `SessionContext` is
+    /// gone before [`Self::serve`] reaches the close steps, and the tasks
+    /// worker outlives its session anyway. See [`InFlightCalls`].
     in_flight: InFlightCalls,
-}
-
-/// Per-session map of in-flight JSON-RPC request ids to their
-/// `CancellationToken`.
-///
-/// FIND-038 (audit 2026-05-09): the previous implementation kept a
-/// server-singleton map keyed on the JSON-RPC `id` alone. Because the
-/// `id` is caller-chosen and is NOT scoped to a session, a concurrent
-/// client B could send `notifications/cancelled { requestId: "<A's id>" }`
-/// and cancel an in-flight request belonging to client A.
-///
-/// Allocating a fresh `ActiveRequests` per session in
-/// `serve_session()` makes lookups session-local: a cancel notification
-/// arriving on session B can only ever drain session B's map.
-///
-/// `std::sync::Mutex` (not `tokio::sync::Mutex`) because we only hold the
-/// lock for hashmap insert/remove — no `.await` inside the critical
-/// section.
-#[derive(Clone, Default)]
-pub struct ActiveRequests(
-    Arc<std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
-);
-
-impl ActiveRequests {
-    /// Build a fresh empty active-requests map.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(HashMap::new())))
-    }
-
-    /// Register a new in-flight request and return its `CancellationToken`.
-    ///
-    /// The caller must call [`Self::unregister`] when the request completes
-    /// (success or error) to avoid the map growing unbounded.
-    #[must_use]
-    pub fn register(&self, request_id: String) -> tokio_util::sync::CancellationToken {
-        let token = tokio_util::sync::CancellationToken::new();
-        if let Ok(mut map) = self.0.lock() {
-            map.insert(request_id, token.clone());
-        }
-        token
-    }
-
-    /// Remove a request from the in-flight map.
-    ///
-    /// No-op if the request was already removed (e.g. cancelled before
-    /// completion). Tolerates a poisoned mutex silently — losing track of
-    /// one request is not worth a panic in a long-running server.
-    pub fn unregister(&self, request_id: &str) {
-        if let Ok(mut map) = self.0.lock() {
-            map.remove(request_id);
-        }
-    }
-
-    /// Cancel an in-flight request by ID.
-    ///
-    /// Returns `true` if a matching request was found and cancelled,
-    /// `false` if the ID is unknown (already completed or never existed).
-    ///
-    /// The map entry is removed atomically with the cancel signal so a
-    /// follow-up [`Self::unregister`] call from the spawned task becomes
-    /// a no-op.
-    pub fn cancel(&self, request_id: &str) -> bool {
-        let token = match self.0.lock() {
-            Ok(mut map) => map.remove(request_id),
-            Err(_) => return false,
-        };
-        if let Some(token) = token {
-            token.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Number of currently-registered in-flight requests. Test helper.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.0.lock().map_or(0, |m| m.len())
-    }
-
-    /// Whether `id` is still registered. Test helper.
-    ///
-    /// The doc above this said "snapshot of currently-registered request ids",
-    /// which describes a function that returns a collection — this one answers
-    /// a single membership question. `len()` cannot stand in for it: a count is
-    /// equally satisfied by the WRONG id being present, and the question an
-    /// accepted `subscriptions/listen` raises is whether THIS id survived.
-    #[cfg(test)]
-    fn contains(&self, id: &str) -> bool {
-        self.0.lock().is_ok_and(|m| m.contains_key(id))
-    }
 }
 
 /// Character cap on the serialized-arguments summary embedded in the
@@ -645,31 +509,21 @@ impl McpServer {
         (server, audit_task)
     }
 
-    /// Allocate a fresh per-session `ActiveRequests` handle.
-    ///
-    /// Test helper used by `tests/cross_session_cancel.rs` to verify
-    /// that two sessions on the same `McpServer` instance get independent
-    /// `ActiveRequests` instances (FIND-038 audit 2026-05-09).
-    /// Integration tests live in their own crate so this helper cannot
-    /// be `#[cfg(test)]`; it is gated `#[doc(hidden)]` instead so it
-    /// stays out of the public docs.
-    #[doc(hidden)]
-    #[must_use]
     /// Build a `ToolContext` the way an ordinary request would, for tests that
     /// need to assert what it does and does not carry.
     ///
     /// Public because `tests/per_session_state.rs` asserts that roots never
     /// come from the session — a property with no other observable surface now
-    /// that the session slot they used to live in is gone.
+    /// that the session slot they used to live in is gone. Integration tests
+    /// live in their own crate, so this helper cannot be `#[cfg(test)]`; it
+    /// is `#[doc(hidden)]` instead.
+    #[doc(hidden)]
+    #[must_use]
     pub async fn create_tool_context_for_test(
         &self,
         session: Option<&SessionContext>,
     ) -> ToolContext {
         self.create_tool_context(None, None, session).await
-    }
-
-    pub fn allocate_session_active_requests_for_test(&self) -> ActiveRequests {
-        ActiveRequests::new()
     }
 
     /// Allocate a fresh per-session `runtime_max_output_chars` slot.
@@ -765,15 +619,22 @@ impl McpServer {
             return SealedResume::None;
         }
 
-        let principal = request_principal(session);
+        // A state is issued to the caller of a session, and a request
+        // without one has no caller it could be checked against. It is left
+        // to the gate, which refuses the state.
+        let Some(session) = session else {
+            return SealedResume::None;
+        };
         let digest = params_digest(&json!({
             "name": call_params.name,
             "arguments": call_params.arguments,
         }));
-        let context = match self
-            .request_state
-            .verify(state, principal, "tools/call", &digest)
-        {
+        let context = match self.request_state.verify(
+            state,
+            &session.principal.binding(),
+            "tools/call",
+            &digest,
+        ) {
             Ok(context) => context,
             Err(err) => {
                 warn!(reason = ?err, "Rejected a requestState carrying a sealed result");
@@ -850,6 +711,9 @@ impl McpServer {
         session: Option<&SessionContext>,
         result: &ToolCallResult,
     ) -> Option<InputRequiredResult> {
+        // The state is bound to the caller it is issued to: only a session
+        // names one.
+        let session = session?;
         if ctx.mrtr.is_empty() {
             return None;
         }
@@ -866,7 +730,7 @@ impl McpServer {
         }
 
         let state = self.request_state.issue(
-            request_principal(session),
+            &session.principal.binding(),
             "tools/call",
             digest,
             json!({ Self::SEALED_RESULT: sealed }),
@@ -918,8 +782,12 @@ impl McpServer {
         call_params: &ToolCallParams,
         session: Option<&SessionContext>,
     ) -> ConfirmGate {
+        let Some(session) = session else {
+            return self.gate_without_a_session(call_params).await;
+        };
         let tool_name = call_params.name.as_str();
-        let principal = request_principal(session);
+        // Whom every state of this call is issued to, and checked against.
+        let principal = session.principal.binding();
         // The "identifier for the originating request" the spec asks be bound
         // into the state. Tool name AND arguments: same tool with different
         // arguments is a different operation, so a confirmation for
@@ -936,9 +804,9 @@ impl McpServer {
         // opinion about what it should be allowed to do.
         let answers = match call_params.request_state.as_deref() {
             Some(state) => {
-                if let Err(err) = self
-                    .request_state
-                    .verify(state, principal, "tools/call", &digest)
+                if let Err(err) =
+                    self.request_state
+                        .verify(state, &principal, "tools/call", &digest)
                 {
                     warn!(
                         tool = tool_name,
@@ -966,9 +834,7 @@ impl McpServer {
         }
 
         let mut roots = Vec::new();
-        if Self::ROOT_SCOPED_TOOLS.contains(&tool_name)
-            && session.is_some_and(SessionContext::supports_roots)
-        {
+        if Self::ROOT_SCOPED_TOOLS.contains(&tool_name) && session.supports_roots() {
             if let Some(answer) = answers.get(Self::ROOTS_KEY) {
                 // A malformed `ListRootsResult` yields no roots, which means no
                 // scoping — the same place a client that declares nothing ends
@@ -976,12 +842,13 @@ impl McpServer {
                 // call because the client's answer was odd would be worse than
                 // the scoping it buys.
                 roots = serde_json::from_value::<RootsListResult>(answer.clone())
-                    .map(|r| r.roots)
-                    .unwrap_or_default();
+                    .map_or_default(|r| r.roots);
             } else {
+                // `params` is optional on `roots/list` and this request has
+                // none to give: the SDK's model writes it without the member.
                 pending.insert(
                     Self::ROOTS_KEY.to_string(),
-                    json!({ "method": "roots/list", "params": {} }),
+                    json!({ "method": "roots/list" }),
                 );
             }
         }
@@ -990,7 +857,7 @@ impl McpServer {
             return ConfirmGate::Proceed { roots };
         }
         let state = self.request_state.issue(
-            principal,
+            &principal,
             "tools/call",
             &digest,
             json!({ "tool": tool_name }),
@@ -998,25 +865,68 @@ impl McpServer {
         ConfirmGate::NeedInput(Box::new(InputRequiredResult::with_requests(pending, state)))
     }
 
+    /// The gate of a request that has no session: its caller can be asked
+    /// nothing, and no answer of its own is read.
+    ///
+    /// This is what makes the HTTP transport refuse destructive tools
+    /// outright: its requests are dispatched with no session. With
+    /// `security.require_elicitation_on_destructive` off it lets them
+    /// through, which is why `http::serve` does not start that way
+    /// without OAuth (`refuse_unconfirmed_destructive`). It fails closed
+    /// twice over.
+    ///
+    /// - A state is issued to the caller of a session and to nobody else, so
+    ///   one presented here was issued to somebody else, if it was issued at
+    ///   all: a confirmation obtained on a transport that may ask is not
+    ///   honoured, replayed with its state, on one that may not.
+    /// - A tool that needs a confirmation is refused, as nobody can give it.
+    async fn gate_without_a_session(&self, call_params: &ToolCallParams) -> ConfirmGate {
+        let tool_name = call_params.name.as_str();
+        if call_params.request_state.is_some() {
+            warn!(
+                tool = tool_name,
+                "Rejected a requestState presented by a caller that can be asked nothing"
+            );
+            return ConfirmGate::BadState(StateError::WrongPrincipal.client_message());
+        }
+        if self.requires_confirmation(tool_name).await {
+            return ConfirmGate::Refuse(format!(
+                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
+                 enabled, but no session context is available — the operation cannot be confirmed."
+            ));
+        }
+        ConfirmGate::Proceed { roots: Vec::new() }
+    }
+
+    /// Whether the policy asks a caller to confirm a destructive tool
+    /// (`security.require_elicitation_on_destructive`): the gate reads it
+    /// here, and so does `http::serve` before it starts.
+    pub(crate) async fn destructive_confirmation_required(&self) -> bool {
+        self.config
+            .read()
+            .await
+            .security
+            .require_elicitation_on_destructive
+    }
+
+    /// Whether `tool_name` runs only once its caller has confirmed it: it is
+    /// destructive, and the policy asks for the confirmation.
+    async fn requires_confirmation(&self, tool_name: &str) -> bool {
+        self.destructive_confirmation_required().await
+            && super::registry::tool_annotations(tool_name)
+                .destructive_hint
+                .unwrap_or(false)
+    }
+
     /// The destructive-confirmation half of [`Self::check_destructive_elicitation`].
     async fn confirmation_needed(
         &self,
         call_params: &ToolCallParams,
-        session: Option<&SessionContext>,
+        session: &SessionContext,
         answers: &serde_json::Map<String, Value>,
     ) -> Confirmation {
-        let require = {
-            let cfg = self.config.read().await;
-            cfg.security.require_elicitation_on_destructive
-        };
-        if !require {
-            return Confirmation::NotRequired;
-        }
         let tool_name = call_params.name.as_str();
-        if !super::registry::tool_annotations(tool_name)
-            .destructive_hint
-            .unwrap_or(false)
-        {
+        if !self.requires_confirmation(tool_name).await {
             return Confirmation::NotRequired;
         }
 
@@ -1047,16 +957,6 @@ impl McpServer {
             });
         }
 
-        // Fail closed without a session, exactly as before. The gate cannot
-        // prove the caller can be asked, so it does not run the tool. Note this
-        // is what makes the HTTP transport refuse destructive tools outright
-        // today: ordinary POSTs dispatch with no session.
-        let Some(session) = session else {
-            return Confirmation::Refused(format!(
-                "Tool `{tool_name}` is destructive and `require_elicitation_on_destructive` is \
-                 enabled, but no session context is available — the operation cannot be confirmed."
-            ));
-        };
         // "Servers MUST NOT send an `inputRequests` that the client has not
         // declared support for in its capabilities. For example, if a client
         // does not declare support for `elicitation`, the server MUST NOT
@@ -1233,7 +1133,7 @@ impl McpServer {
     /// shutdown signal, which today means the daemon socket. Stdio ends on
     /// EOF and its session drain stays open-ended by design, because for it
     /// "nobody is talking any more" is the normal state and not a shutdown.
-    /// The steps: the sessions (2 s, then their reader loops are
+    /// The steps: the sessions (2 s, then their connections are
     /// cancelled, then 4 s, then aborted), the cleanup loops (aborted),
     /// `close_all` on the tunnel / session / connection managers (2 s each,
     /// see `RESOURCE_CLOSE_GRACE`), the transport, and last the audit
@@ -1264,15 +1164,15 @@ impl McpServer {
     /// trap from the first test that drove the block to its end.
     ///
     /// **What can still be lost, and it is not any of the above:** every
-    /// dispatched request runs in a bare `tokio::spawn` — the per-request
-    /// task in `serve_session_with_context` and the
-    /// `io.modelcontextprotocol/tasks` worker in `handle_tools_call_async`
-    /// alike. Neither is in a vec or a `JoinSet`, both hold a
+    /// dispatched request runs in a task of its own — the per-request task
+    /// the SDK spawns and the `io.modelcontextprotocol/tasks` worker in
+    /// `handle_tools_call_async` alike. Neither is joined here, both hold a
     /// `ToolContext` and therefore a clone of the `Arc<AuditLogger>`, and
     /// one still running when this function closes the channel logs to
-    /// `tracing` and not to the file. The request task is covered for about
-    /// the 2 s + 4 s of the session drain (its `Sender` clone is what the
-    /// session waits on); the tasks worker is not waited on at all.
+    /// `tracing` and not to the file. A request task is given the few
+    /// seconds the SDK waits for calls in flight when a connection ends,
+    /// then its token is cancelled; the tasks worker is not waited on at
+    /// all.
     ///
     /// Which leaves an asymmetry worth stating rather than discovering:
     /// **`ssh_exec command='sleep 20'` is abandoned after a few seconds,
@@ -1314,10 +1214,9 @@ impl McpServer {
         // `notifications/resources/updated` to live subscriptions.
         let cleanup_handles = self.spawn_global_tasks();
 
-        // Start config watcher. The watcher holds a closure that reads
-        // the *current* `notification_tx` from the server each time a
-        // reload fires — this keeps A.2 regression-free for stdio
-        // (single session) and A.3 will make it per-session aware.
+        // Start the config watcher. On a reload it publishes
+        // `tools/list_changed` and `resources/list_changed` through the
+        // subscription registry, to the connections that asked for them.
         let _config_watcher = config_path.and_then(|path| self.spawn_config_watcher(path));
 
         info!("Bridge MCP server starting...");
@@ -1329,7 +1228,7 @@ impl McpServer {
         // the spawned `serve_session` task before it has read a single
         // byte from stdin.
         let mut sessions: JoinSet<()> = JoinSet::new();
-        // Backstop for the session reader loops. Not a cancellation of the
+        // Backstop for the sessions. Not a cancellation of the
         // sessions: nothing fires it unless the bounded drain below gives up.
         let session_shutdown = tokio_util::sync::CancellationToken::new();
         while let Some(session) = transport.accept().await {
@@ -1347,8 +1246,8 @@ impl McpServer {
         // the other.
         //
         // On the daemon socket it means "you were asked to stop", and a
-        // session whose client is connected and silent parks on
-        // `reader.recv()` for ever — so an unbounded join here let
+        // session whose client is connected and silent waits for its
+        // next line for ever — so an unbounded join here let
         // `daemon stop` leave a daemon that NO signal could then kill:
         // measured on the real binary, `Daemon stopped.` printed, the log
         // stopping at the line above, the process still alive 16 s later, a
@@ -1434,12 +1333,10 @@ impl McpServer {
     /// [`Self::drain_sessions`] with a bound, for a transport that said it
     /// was asked to stop.
     ///
-    /// Same three steps, same reasoning and in the same order as the
-    /// per-session writer backstop in [`Self::serve_session_with_context`]:
-    /// wait for the natural drain FIRST, because a client that is still
-    /// reading its replies should get them; only then cancel the reader
-    /// loops; and bound that too, because a session must not be able to hang
-    /// teardown by ignoring the cancellation either.
+    /// Three steps. Wait for the natural drain FIRST, because a client that
+    /// is still reading its replies should get them; only then cancel the
+    /// connections; and bound that too, because a session must not be able
+    /// to hang teardown by ignoring the cancellation either.
     ///
     /// `JoinSet::shutdown` is the last resort, and it is an `abort` — which
     /// is acceptable here and nowhere near the audit writer: a session task
@@ -1458,7 +1355,7 @@ impl McpServer {
 
         warn!(
             grace_s = SESSION_DRAIN_GRACE.as_secs(),
-            "Sessions did not end on their own; cancelling their reader loops"
+            "Sessions did not end on their own; cancelling them"
         );
         backstop.cancel();
 
@@ -1810,850 +1707,53 @@ impl McpServer {
         .ok()
     }
 
-    /// Methods that must never queue behind the command-concurrency
-    /// semaphore.
+    /// Serve one client connection until its input ends, or until `backstop`
+    /// is cancelled.
     ///
-    /// G-1 (audit 2026-08-19): `limits.max_concurrent_commands` exists to
-    /// cap concurrent *command execution*. Applying it to every method
-    /// froze whole sessions, because the reader loop acquires the permit
-    /// BEFORE it spawns the handler — so N parked `tasks/result` long polls
-    /// (N = the limit, 5 by default) meant the client's next message was
-    /// never read at all. Measured: N=4 still answered a control-plane
-    /// probe; N=5 answered neither the probe nor `tasks/cancel` — the one
-    /// request that could have released the parked polls — and was still
-    /// dead after 208 s. (The audit's probe was `ping`; 2026-07-28 deleted
-    /// that method, so the exemption is now `tasks/*` only. The freeze it
-    /// prevents is unchanged.)
-    ///
-    /// `tasks/result` was deleted in 3.0.0, so that exact scenario is no
-    /// longer reachable; the measurement is recorded as the historical
-    /// reason the exemption exists, not as a description of any method
-    /// this server still dispatches. The exemption itself still earns its
-    /// keep: task WORKERS legitimately hold all N permits during normal
-    /// operation, and the control plane must stay answerable through it.
-    ///
-    /// No `tasks/*` method does remote work, so exempting them costs no
-    /// concurrency budget. Task-augmented `tools/call` work is governed
-    /// instead by the permit the task worker itself takes in
-    /// `handle_tools_call_async`.
-    fn is_concurrency_exempt(method: &str) -> bool {
-        method.starts_with("tasks/")
-    }
-
-    /// Drive one full client session: spawn a per-session writer task,
-    /// then run the reader loop dispatching JSON-RPC requests.
-    ///
-    /// The writer is moved into its own `tokio::spawn` so it can run
-    /// concurrently with the reader; notifications and responses are
-    /// multiplexed through the `mpsc::Sender<WriterMessage>` that
-    /// [`Self::notification_tx`] caches for this session.
-    ///
-    /// Allocates the per-session bundle — pending-requests map (Vuln 8),
-    /// active-requests map (FIND-038), notification tx, runtime override slot
-    /// (FIND-033), roots vec (FIND-037) — and hands it to
-    /// [`Self::serve_session_with_context`], which is the whole of the
-    /// behaviour. The split exists so a test can hold a handle on that bundle;
-    /// see that function's docs.
+    /// The official SDK does the serving: it reads one JSON-RPC message per
+    /// line, checks it, dispatches each request to its own task, handles
+    /// `notifications/cancelled` for the requests of this connection only,
+    /// and writes the answers ([`BridgeHandler::serve_stream`]). Each
+    /// connection gets a handler of its own, so what a connection sets
+    /// (the output limit of `ssh_config_set`) and what it subscribes to stay
+    /// its own.
     ///
     /// `backstop` is [`Self::serve`]'s session-shutdown token: it is only
-    /// cancelled if the bounded drain there gives up, and it is the ONLY way
-    /// out of the reader loop other than the client closing its end.
+    /// cancelled if the bounded drain there gives up, and it is the only way
+    /// out other than the client closing its end.
     async fn serve_session(
         self: Arc<Self>,
         session: Session,
         backstop: tokio_util::sync::CancellationToken,
     ) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(100);
-        let session_ctx = SessionContext::new(tx);
-        self.serve_session_with_context(session, session_ctx, rx, backstop)
-            .await;
-    }
-
-    /// [`Self::serve_session`] with the per-session bundle supplied by the
-    /// caller.
-    ///
-    /// THE SEAM EXISTS FOR ONE GUARANTEE THAT HAD NO OTHER WITNESS. An
-    /// accepted `subscriptions/listen` must keep its request `id` registered
-    /// in `active_requests` for the lifetime of the subscription — that is
-    /// what lets `notifications/cancelled` find and close it. `serve_session`
-    /// built the bundle internally and never exposed it, so no test could
-    /// name the map, and the obligation sat unpinned. Not for want of trying:
-    /// there is nothing to assert on from the outside, because the guarantee
-    /// is precisely that something INVISIBLE stays present.
-    ///
-    /// Same shape and same remedy as `live_subscription_count`, added so a
-    /// test could prove the HTTP stream guard actually fires.
-    ///
-    /// Taking the `Receiver` too, rather than creating the channel here, keeps
-    /// `notification_tx` and the writer's `rx` two halves of ONE channel — a
-    /// seam that let a caller pass a bundle wired to a different channel would
-    /// be a way to build a session whose notifications go nowhere.
-    ///
-    /// A test that keeps a whole `SessionContext` clone also keeps a
-    /// `notification_tx` clone, which is a sender the teardown census counts:
-    /// the writer will not see `None` and teardown takes its bounded 2s path.
-    /// Clone the one field under test (`ActiveRequests` is `Clone` and holds
-    /// no sender) rather than the bundle.
-    #[allow(clippy::too_many_lines)]
-    async fn serve_session_with_context(
-        self: Arc<Self>,
-        session: Session,
-        session_ctx: SessionContext,
-        mut rx: mpsc::Receiver<WriterMessage>,
-        backstop: tokio_util::sync::CancellationToken,
-    ) {
-        let tx = session_ctx.notification_tx.clone();
-
-        // Writer task: consume the channel, forward every message to
-        // the session's writer half. The writer is moved in here; it
-        // cannot be shared (SessionWriter is Send but not Sync).
-        let mut session_writer = session.writer;
-        // The writer had exactly two exits: `rx.recv()` yielding `None`, and a
-        // send error. Neither is under the server's control. A sink that never
-        // fails a send — which is every long-lived stream whose peer has
-        // stopped reading without closing, and both test writers — leaves the
-        // task alive for as long as any `Sender` clone survives, and the
-        // teardown below could only DETACH it.
-        //
-        // The token is a third exit, used only as a backstop: teardown still
-        // waits for the natural drain first, because cancelling immediately
-        // would discard messages already queued for a client that is still
-        // reading them.
-        let writer_shutdown = tokio_util::sync::CancellationToken::new();
-        let writer_token = writer_shutdown.clone();
-        let writer_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = writer_token.cancelled() => break,
-                    msg = rx.recv() => match msg {
-                        Some(msg) => {
-                            if let Err(e) = session_writer.send(msg).await {
-                                error!(error = %e, "Session writer failed, closing");
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                }
-            }
-        });
-
-        // Reader loop: pull parsed messages from the session reader
-        // and dispatch them exactly like the legacy stdin loop.
-        let mut reader = session.reader;
         info!("MCP session started");
-
-        // `reader.recv()` had exactly ONE exit: the client closing its end.
-        // A client that stays connected and says nothing parks this loop for
-        // ever, and `serve`'s drain waits on it — which is how `daemon stop`
-        // could leave a daemon alive that no signal would then kill. The
-        // token is a second exit, used only as a backstop: `serve` waits for
-        // the natural end first, exactly as this function's own writer
-        // teardown does, and cancels only if that wait runs out.
-        //
-        // `biased;` with the token first: once teardown has decided to stop,
-        // a client that keeps writing must not be able to keep the loop
-        // alive by starving the other branch.
-        while let Some(msg_result) = tokio::select! {
-            biased;
-            () = backstop.cancelled() => {
-                info!("Session reader cancelled by shutdown backstop");
-                None
-            }
-            msg = reader.recv() => msg,
-        } {
-            let message = match msg_result {
-                Ok(m) => m,
-                Err(e) => {
-                    // The reader hands back the JSON-RPC error to answer with,
-                    // already discriminated: `-32700` for malformed JSON,
-                    // `-32600` for an array body. Re-deriving it here would
-                    // flatten both into a parse error again.
-                    error!(code = e.code, reason = %e.message, "Rejecting incoming line");
-                    let response = JsonRpcResponse::error(None, e);
-                    let _ = tx.send(WriterMessage::Response(Box::new(response))).await;
-                    continue;
-                }
-            };
-
-            let Some(request) = Self::route_incoming_message(message, &session_ctx) else {
-                continue;
-            };
-
-            // Acquire permit (blocks if at concurrency limit).
-            // Control-plane methods are exempt — see
-            // `is_concurrency_exempt` for why blocking here is a
-            // whole-session freeze and not just a queue.
-            let permit = if Self::is_concurrency_exempt(&request.method) {
-                None
-            } else if let Ok(permit) = self.concurrent_limit.clone().acquire_owned().await {
-                Some(permit)
-            } else {
-                error!("Semaphore closed unexpectedly");
-                break;
-            };
-
-            let server = Arc::clone(&self);
-            let tx = tx.clone();
-
-            // Register the request so `notifications/cancelled`
-            // can find its `CancellationToken`. We normalize
-            // the id to a String the same way
-            // `route_incoming_message` does.
-            let request_id: Option<String> = request.id.as_ref().map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
-            let cancel_token = request_id
-                .as_ref()
-                .map(|id| session_ctx.active_requests.register(id.clone()));
-            // Kept alongside the token moved into the handler below
-            // so the send site can confirm the token ACTUALLY fired
-            // — see `should_write_back`.
-            let cancel_token_for_suppression = cancel_token.clone();
-            let rid_cleanup = request_id;
-            let session_ctx_for_task = session_ctx.clone();
-
-            // Attach request-scoped tracing fields. `.instrument()`
-            // (not `.entered()`) because `EnteredSpan` is not
-            // `Send` and can't cross await points in a spawned
-            // task.
-            let span = tracing::info_span!(
-                "mcp.request",
-                id = ?rid_cleanup,
-                method = %request.method,
-            );
-            tokio::spawn(
-                async move {
-                    let Some(response) = server
-                        .handle_request_with_cancel(
-                            request,
-                            cancel_token,
-                            Some(&session_ctx_for_task),
-                        )
-                        .await
-                    else {
-                        // A live `subscriptions/listen`: MCP
-                        // 2026-07-28 requires the request `id` to
-                        // stay alive for the lifetime of the
-                        // subscription and to be answered only at
-                        // graceful teardown, so nothing is written
-                        // now. The id is deliberately left
-                        // registered in `active_requests` too —
-                        // unregistering it is exactly the "keep the
-                        // id alive" rule inverted, and keeping it
-                        // is what lets `notifications/cancelled`
-                        // close the subscription.
-                        drop(permit);
-                        return;
-                    };
-                    let token_was_cancelled = cancel_token_for_suppression
-                        .as_ref()
-                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
-                    if McpServer::should_write_back(&response, token_was_cancelled) {
-                        let _ = tx.send(WriterMessage::Response(Box::new(response))).await;
-                    } else {
-                        debug!(
-                            id = ?rid_cleanup,
-                            "Suppressing response for a cancelled request"
-                        );
-                    }
-                    if let Some(rid) = rid_cleanup {
-                        session_ctx_for_task.active_requests.unregister(&rid);
-                    }
-                    drop(permit);
-                }
-                .instrument(span),
-            );
-        }
-
-        info!("Client disconnected, session ending");
-
-        // Drop every subscription this session opened. This is also the
-        // first step of the G-15 teardown below: a live subscription holds
-        // its own clone of `tx`, so the channel cannot close while any
-        // remain. The spec's "never deliver an unrequested notification
-        // type" invariant is only maintainable if dead subscriptions cannot
-        // linger behind a reused channel.
-        //
-        // NO GRACEFUL-CLOSURE RESPONSE IS SENT HERE, AND THAT IS THE
-        // CONFORMANT CHOICE — not an omission, which is what it looks like.
-        //
-        // Subscriptions says a server that ends a subscription "on its own
-        // initiative (for example, during shutdown)" SHOULD answer the
-        // original `subscriptions/listen` with `{"resultType": "complete",
-        // "_meta": {"io.modelcontextprotocol/subscriptionId": <id>}}` before
-        // closing the stream. That response is what distinguishes a clean end
-        // from a drop: "a transport that closes without it indicates an
-        // unexpected disconnect, which the client MAY treat as a trigger to
-        // reconnect."
-        //
-        // This line is reached when `reader.recv()` returned `None` — stdin
-        // EOF, socket closed, client gone. That is the spec's THIRD ending,
-        // "the underlying transport closes", of which it says outright: "an
-        // abrupt transport drop, which carries no response". Emitting here
-        // would tell a client that reconnects on an unclean close that the
-        // close was clean, which is the one thing this response exists to
-        // discriminate — and it would write to a channel whose reader has
-        // already gone.
-        //
-        // The server has no path of its OWN today: `serve()` ends its accept
-        // loop and then blocks draining live sessions, so a session only ever
-        // ends because its client ended it, and the HTTP side's
-        // `SubscriptionStreamGuard` fires when the response body is dropped,
-        // which is the same event. The SHOULD has no site to apply to. When
-        // one is added — a shutdown signal that closes live sessions — that is
-        // where the completion result belongs, and `remove_for_tx` will need
-        // to return the ids it removed rather than a count.
-        //
-        // `a_transport_drop_closes_a_subscription_without_a_response` pins
-        // this, so a future graceful-closure implementation cannot quietly
-        // acquire the abrupt-drop case as well.
-        self.subscriptions.remove_for_tx(&tx);
-
-        // G-15: the writer task's `rx.recv()` yields `None` only when EVERY
-        // sender clone is gone. The audit counted three — the local `tx`,
-        // the clone inside `session_ctx`, and the clone owned by
-        // `FanoutGuard`. The fanout was deleted with the subscriptions work,
-        // so two remain here, plus any the registry held until the sweep
-        // above.
-        //
-        // The census is larger than "three clones", and the difference
-        // matters: `SessionContext::notification_tx` is a bare `Sender`, not
-        // an `Arc`, and `SessionContext` derives `Clone` — so EVERY clone of
-        // the bundle mints another sender. Per-request scoping
-        // (`with_request_meta`), each dispatched request's
-        // `session_ctx_for_task`, each batch task, each request's
-        // `ProgressReporter` and `McpLogger`, and the detached task worker in
-        // `handle_tools_call_async` all hold one. (This list named
-        // `spawn_fetch_roots` until the audit-honesty wave; that function was
-        // deleted with the MRTR cut and `grep -rn spawn_fetch_roots src/`
-        // returned this comment and nothing else.)
-        // The last of those is the longest-lived by far — it parks on
-        // `concurrent_limit.acquire_owned()` BEFORE running the tool, so it
-        // can outlive the client by the length of the queue ahead of it. It
-        // is the concrete reason the bounded wait below exists.
-        drop(tx);
-        drop(session_ctx);
-
-        // Wait for the natural drain first: the writer should see `None` once
-        // the last straggler drops its clone, and flush whatever is queued on
-        // the way out.
-        let mut writer_handle = writer_handle;
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_handle)
-            .await
-            .is_ok()
-        {
-            return;
-        }
-
-        // It did not. Previously this branch just logged and ABANDONED the
-        // task, which is how a writer whose sink never fails outlives its
-        // session indefinitely. Tell it to stop, then bound that too — a
-        // wedged sink must not be able to hang teardown either.
-        warn!("Session writer did not drain within 2s, cancelling it");
-        writer_shutdown.cancel();
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_handle)
-            .await
-            .is_err()
-        {
-            warn!("Session writer ignored cancellation, aborting");
-            writer_handle.abort();
-        }
+        BridgeHandler::new(self, session.principal)
+            .serve_stream(session.reader, session.writer, &backstop)
+            .await;
+        info!("MCP session ended");
     }
 
     /// How many subscriptions are live, across all sessions.
     ///
-    /// Exists so an HTTP test can prove the STREAM GUARD actually fires. That
-    /// guarantee has no other observable: the guard runs on `Drop`, and
-    /// without a count the only way to "test" it would be to assert the guard
-    /// exists, which asserts nothing about whether it runs.
+    /// Exists so an HTTP test can prove that a subscription ends with the
+    /// response stream that carries it. That guarantee has no other
+    /// observable: the registration is dropped when the SDK cancels the
+    /// request, and without a count nothing would show that it was.
     ///
-    /// `feature = "http"` as well as `test`, for the same reason as
-    /// `remove_subscriptions_for_tx` below: that HTTP test is the only caller,
-    /// so a default-feature test build compiled this with nobody calling it.
+    /// `feature = "http"` as well as `test`: that HTTP test is the only
+    /// caller, so a default-feature test build compiled this with nobody
+    /// calling it.
     #[cfg(all(test, feature = "http"))]
     pub(crate) fn live_subscription_count(&self) -> usize {
         self.subscriptions.len()
     }
 
-    /// Drop every subscription registered against `tx`.
-    ///
-    /// `serve_session` reaches the registry directly, because it owns the
-    /// session and the teardown. The HTTP transport does not: an accepted
-    /// `subscriptions/listen` there lives for exactly as long as its SSE
-    /// response body, so the cleanup belongs to a guard owned by the STREAM.
-    /// This is the seam that lets the guard do it without exposing the
-    /// registry itself.
-    ///
-    /// Gated on the feature that owns the only caller: `serve_session` reaches
-    /// `remove_for_tx` directly, so without the HTTP transport compiled in this
-    /// method has no callers at all and `dead_code` fires on a default build.
-    #[cfg(feature = "http")]
-    pub(crate) fn remove_subscriptions_for_tx(&self, tx: &mpsc::Sender<WriterMessage>) -> usize {
-        self.subscriptions.remove_for_tx(tx)
-    }
-
-    /// Whether a finished request's response should be written back.
-    ///
-    /// MCP: after a `notifications/cancelled`, the receiver SHOULD NOT send
-    /// a result or an error for the cancelled request id. Returning the
-    /// -32800 envelope violated that. The envelope is still built inside
-    /// `handle_tools_call` — the HTTP transport has no cancellation
-    /// notification path and needs a terminal answer — so the suppression
-    /// lives here, at the stdio write site.
-    fn should_send_response(response: &JsonRpcResponse) -> bool {
-        response
-            .error
-            .as_ref()
-            .is_none_or(|e| e.code != CANCELLED_ERROR_CODE)
-    }
-
-    /// Whether a finished request's response should be written back, given
-    /// whether its own per-request `CancellationToken` actually fired.
-    ///
-    /// `should_send_response` alone keys on the error CODE. That is correct
-    /// today only because `CANCELLED_ERROR_CODE` has exactly one producer:
-    /// the token registered for this request id, fired by
-    /// `notifications/cancelled` (see `handle_cancellation_notification`).
-    /// Requiring `token_was_cancelled` too means a future -32800 producer
-    /// unrelated to a real cancellation cannot silently vanish here.
-    fn should_write_back(response: &JsonRpcResponse, token_was_cancelled: bool) -> bool {
-        Self::should_send_response(response) || !token_was_cancelled
-    }
-
-    /// Parse one line as a single JSON-RPC message.
-    ///
-    /// Returns the JSON-RPC error to answer with, rather than a
-    /// `serde_json::Error`, because the two failures here are NOT the same
-    /// failure and the caller cannot tell them apart from a parse error alone:
-    /// a syntactically valid array is well-formed JSON that this protocol has
-    /// no shape for, and answering `-32700 Parse error` to it would tell a
-    /// client its JSON was malformed when it was not.
-    ///
-    /// JSON-RPC batching was removed in revision 2025-06-18 and 2026-07-28
-    /// does not bring it back: `JSONRPCMessage` is `JSONRPCRequest |
-    /// JSONRPCNotification | JSONRPCResponse` — three object types, no array
-    /// form — and the word "batch" does not appear anywhere in the published
-    /// schema. Until 3.0.0 this function accepted an array on stdio and the
-    /// daemon socket while the HTTP transport refused one, which made the
-    /// server's own answer depend on which door the client knocked at.
-    pub fn parse_incoming(trimmed: &str) -> std::result::Result<JsonRpcMessage, JsonRpcError> {
-        let trimmed = trimmed.trim_start();
-        if trimmed.starts_with('[') {
-            return Err(JsonRpcError::invalid_request(
-                "an MCP message must be a single JSON-RPC request or notification; \
-                 JSON-RPC batching was removed in revision 2025-06-18",
-            ));
-        }
-        serde_json::from_str(trimmed)
-            .map_err(|e| JsonRpcError::parse_error(format!("Invalid JSON: {e}")))
-    }
-
-    /// Route a single incoming message: client response or client request.
-    ///
-    /// Returns `Some(JsonRpcRequest)` if it's a request to be dispatched,
-    /// or `None` if it was handled inline (e.g., a client response or notification).
-    ///
-    /// The `session_pending` argument is the per-session pending-requests
-    /// map (Vuln 8 audit 2026-05-09). Client responses to server-initiated
-    /// requests are resolved against THIS session's map only — a different
-    /// client on the same daemon cannot resolve a request another session
-    /// initiated.
-    ///
-    /// The `session_active_requests` argument is the per-session
-    /// active-requests map (FIND-038 audit 2026-05-09). Client cancel
-    /// notifications are dispatched against THIS session's map only — a
-    /// different client cannot cancel a request another session is
-    /// running.
-    /// Synchronous by design (audit 2026-08-02): this runs inside
-    /// `serve_session`'s reader loop, so anything awaited here stalls the
-    /// only task able to read the client's next message. Work that needs
-    /// to await — including the `roots/list` round-trip — is spawned.
-    fn route_incoming_message(
-        message: JsonRpcMessage,
-        session: &SessionContext,
-    ) -> Option<JsonRpcRequest> {
-        // A message with no method is a RESPONSE, and this server no longer
-        // issues anything for a client to respond to.
-        //
-        // It used to be routed to the pending-requests map that resolved
-        // server-initiated `elicitation/create`, `sampling/createMessage` and
-        // `roots/list` calls. 2026-07-28 deleted that pattern — server-to-client
-        // requests travel as `inputRequests` inside an `InputRequiredResult`
-        // now, and their answers come back as `inputResponses` on the client's
-        // RETRY of its own request, which is an ordinary request with a method.
-        //
-        // Dropped rather than answered: JSON-RPC 2.0 has no reply to a
-        // Response, and a client sending one is either speaking an older
-        // revision or confused.
-        if message.method.is_none() {
-            debug!(
-                id = ?message.id,
-                "Ignoring a JSON-RPC response: this server initiates no requests"
-            );
-            return None;
-        }
-
-        // Handle client notifications (no response needed per JSON-RPC 2.0)
-        if message.method.as_deref() == Some("notifications/cancelled") {
-            Self::handle_cancellation_notification(
-                &session.active_requests,
-                message.params.as_ref(),
-            );
-            return None;
-        }
-
-        // Anything still here with no `id` is a JSON-RPC Notification we do
-        // not act on — `notifications/progress` against a server-issued
-        // progressToken is the reachable case. JSON-RPC 2.0 §4.1 forbids
-        // replying to a Notification; the old code fell through and built a
-        // request whose response carried no id at all.
-        if message.id.is_none() {
-            debug!(
-                method = message.method.as_deref().unwrap_or("<none>"),
-                "Ignoring unhandled JSON-RPC notification (no id, no response sent)"
-            );
-            return None;
-        }
-
-        // It's a client request — convert to JsonRpcRequest
-        Some(JsonRpcRequest {
-            jsonrpc: message.jsonrpc,
-            id: message.id,
-            method: message.method.unwrap_or_default(),
-            params: message.params,
-        })
-    }
-
-    /// Handle a single JSON-RPC request and return the response.
-    ///
-    /// This is the public stable API — it always calls the dispatch with
-    /// `cancel_token = None`, meaning cancellation is not wired for this
-    /// request. The stdio `run()` loop uses the internal
-    /// `handle_request_with_cancel` variant to honor MCP
-    /// `notifications/cancelled`.
-    ///
-    /// Server-to-client features (elicitation, sampling) are unavailable on
-    /// this code path because no per-session pending-requests map is
-    /// supplied. Use [`Self::serve`] / `Self::serve_session` (private) for full
-    /// MCP feature support.
-    /// The `tasks/*` methods a client may only use after declaring the
-    /// extension ON THE REQUEST.
-    ///
-    /// Named methods, never the `tasks/` PREFIX. `tasks/list` and
-    /// `tasks/result` were deleted in 3.0.0 and must keep answering `-32601`
-    /// to everyone: a prefix gate would tell a non-declaring client to declare
-    /// a capability that would not make those methods exist. The prefix is
-    /// right for `is_concurrency_exempt`, which is about scheduling; it is
-    /// wrong here, where the answer has to distinguish "you may not" from
-    /// "there is no such thing".
-    const TASK_METHODS_REQUIRING_EXTENSION: [&'static str; 3] =
-        ["tasks/get", "tasks/update", "tasks/cancel"];
-
-    pub async fn handle_request(&self, request: JsonRpcRequest) -> JsonRpcResponse {
-        let id = request.id.clone();
-        self.handle_request_with_cancel(request, None, None)
-            .await
-            .unwrap_or_else(|| {
-                // Only `subscriptions/listen` yields no response, and only
-                // once it has actually registered — which needs a session.
-                // This entry point passes `None`, so listen is refused with
-                // -32600 long before that point and this arm is dead.
-                //
-                // AN EARLIER VERSION OF THIS COMMENT PREDICTED OTHERWISE, and
-                // the prediction is worth keeping because it was wrong in an
-                // instructive way. It said the HTTP transport would be given a
-                // session and that this arm would go live "the moment it
-                // lands". It landed. The arm is still dead — because HTTP does
-                // not reach listen through THIS signature at all. It calls
-                // `handle_request_with_cancel` directly, honours
-                // `ListenOutcome::Streaming` itself, and answers with an SSE
-                // body. Giving a transport a session was never what would
-                // revive this arm; only `handle_request` itself starting to
-                // supply one would.
-                //
-                // It MUST stay an error and MUST NOT become a fabricated
-                // success. Returning a synthesized `result` here would
-                // silently reintroduce the exact defect this refactor
-                // removed — an immediate answer to a request the spec says
-                // must stay open until graceful teardown. A caller that
-                // needs a live subscription has to go through a path that
-                // can honour `ListenOutcome::Streaming`, not through here.
-                // No `unreachable!()`: panicking a third-party transport is
-                // worse than answering it honestly.
-                JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_request(
-                        "subscriptions/listen requires a session-aware transport",
-                    ),
-                )
-            })
-    }
-
-    /// Dispatch a JSON-RPC request with an optional cancellation token
-    /// and an optional per-session notification sender.
-    ///
-    /// The token is propagated to `handle_tools_call` (synchronous path),
-    /// where it reaches the `ToolContext` so long-running handlers can race
-    /// their SSH work against `token.cancelled()`.
-    ///
-    /// The `notification_tx` channel lets tool handlers send
-    /// server-initiated messages (elicitation, sampling, progress,
-    /// logging) back to *this specific client session* — which is the
-    /// critical bit for multi-session transports like the daemon Unix
-    /// socket, where a global sender would race across clients.
-    ///
-    /// Other methods ignore the token either because they are fast
-    /// (tools/list, prompts/get, resources/read) or because they have their
-    /// own cancellation mechanism (tools/call async via `tasks/cancel`).
-    ///
-    /// Returns `None` for the one method that has no immediate response:
-    /// a successful `subscriptions/listen` keeps its request `id` open for
-    /// the lifetime of the subscription (see [`ListenOutcome`]).
-    /// The dispatch itself. Wrapped by [`Self::handle_request_with_cancel`],
-    /// which stamps `serverInfo` on whatever this returns — do not call this
-    /// directly, or the result goes out unidentified.
-    async fn dispatch_request(
-        &self,
-        request: JsonRpcRequest,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session: Option<&SessionContext>,
-    ) -> Option<JsonRpcResponse> {
-        let id = request.id.clone();
-
-        // Per-request `_meta` envelope (MCP 2026-07-28). Parsed ONCE here,
-        // at the single dispatch chokepoint, and attached to a per-request
-        // clone of the session bundle. Every downstream consumer already
-        // receives `Option<&SessionContext>`, so no handler signature
-        // changes. Parsing must happen before `handle_tools_call`, which
-        // consumes `params` by value into `ToolCallParams`.
-        let request_meta = RequestMeta::from_params(request.params.as_ref());
-
-        // C3: 2026-07-28 marks TWO `_meta` keys `Required: Yes` on every
-        // client-to-server request — `protocolVersion` and
-        // `clientCapabilities` — and the absence of either makes the request
-        // MALFORMED: "A request missing any required field is malformed; the
-        // server MUST reject it with JSON-RPC error code `-32602` (Invalid
-        // params). On HTTP, the response status MUST be `400 Bad Request`."
-        // So this is a malformed-request refusal, not a capability-specific
-        // one. `clientInfo` and `logLevel` are `Required: No` and are not
-        // gated here.
-        //
-        // The predicate reads `request.params` rather than the scoped session
-        // below, and that is load-bearing rather than stylistic: the scoped
-        // session is built with `session.map(..)`, so on the HTTP transport
-        // and the stdio BATCH path — both of which reach here through
-        // `handle_request` with `session: None` — the envelope is never
-        // parsed at all. A gate hung off `SessionContext` would be inert
-        // exactly where the HTTP `400` is required.
-        //
-        // Ahead of the `-32021` tasks gate on purpose. `-32021` answers "you
-        // did not declare capability X" and presumes a well-formed envelope;
-        // when the envelope itself is absent, "add the envelope" is the
-        // actionable first step, and the message names the key.
-        if let Some(msg) =
-            missing_required_envelope_field(&request.method, id.is_some(), request.params.as_ref())
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(msg),
-            ));
-        }
-
-        // The envelope's protocol revision was PARSED AND THEN READ BY
-        // NOBODY. `RequestMeta::protocol_version` had no production consumer
-        // at all — the only `unsupported_protocol_version` call site reads
-        // `params.protocolVersion`, the LEGACY handshake field — so a Modern
-        // client declaring `"1999-01-01"` was served normally on both
-        // transports, and the release notes claiming otherwise were false on
-        // both.
-        //
-        // This arm answers DECLARED-and-unsupported only. The ABSENT case is
-        // no longer its problem: it is a malformed envelope and C3 above
-        // already refused it `-32602`, per the per-request protocol fields
-        // table that marks `protocolVersion` `Required: Yes`. An earlier
-        // revision of this comment left absence permissive on the reasoning
-        // that "nothing in this tree establishes it as mandatory" — the table
-        // does, and it was simply not read.
-        //
-        // The two errors stay distinct because they tell a client different
-        // things. `-32602` says "you sent no version"; `-32022` says "you sent
-        // one I do not speak" and carries `data.supported` so the client can
-        // pick another. Collapsing them would hand a recoverable client the
-        // unrecoverable message.
-        //
-        // The same two methods are exempt, for the same reason and one extra.
-        // `server/discover` must answer a DISCOVERY RESULT even to a client
-        // declaring a version this server does not speak, because that result
-        // is where the client reads `supportedVersions` and picks one — the
-        // probe says "if the server returns a discovery result, it is modern
-        // and the client should select a mutually supported version".
-        // Refusing it would deny the client the very list it needs to
-        // recover. `initialize` already answers -32022 from its own arm,
-        // carrying the Legacy-shaped `requested`.
-        if !ENVELOPE_EXEMPT_METHODS.contains(&request.method.as_str())
-            && let Some(declared) = request_meta.protocol_version.as_deref()
-            && !SUPPORTED_PROTOCOL_VERSIONS.contains(&declared)
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::unsupported_protocol_version(declared),
-            ));
-        }
-
-        let scoped_session = session.map(|s| s.with_request_meta(request_meta));
-        let session = scoped_session.as_ref();
-
-        // The tasks extension is gated per REQUEST: "Servers MUST return this
-        // error for non-declaring clients issuing `tasks/get`,
-        // `tasks/update`, and `tasks/cancel` requests", and "Servers MUST NOT
-        // infer capabilities from prior requests" — so a declaration made on
-        // an earlier request, or at a handshake, grants nothing here.
-        //
-        // Ahead of the match, so that a `tasks/*` method cannot be added below
-        // without meeting this list.
-        if Self::TASK_METHODS_REQUIRING_EXTENSION.contains(&request.method.as_str())
-            && !Self::request_declares_tasks_extension(session)
-        {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::missing_required_client_capability(&json!({
-                    "extensions": { super::protocol::extensions::TASKS: {} }
-                })),
-            ));
-        }
-
-        // `subscriptions/listen` is the only method with no immediate
-        // result, so it is dispatched before the response-returning match
-        // rather than inside it. Handling it here — at the shared
-        // chokepoint — fixes stdio and any future streaming transport at
-        // once, instead of leaving each transport to re-derive the rule.
-        if request.method == "subscriptions/listen" {
-            return match self
-                .handle_subscriptions_listen(id, request.params, session)
-                .await
-            {
-                ListenOutcome::Rejected(response) => Some(*response),
-                ListenOutcome::Streaming { subscription_id } => {
-                    debug!(
-                        subscription_id = %subscription_id,
-                        "subscriptions/listen registered; holding its request id open until teardown"
-                    );
-                    None
-                }
-            };
-        }
-
-        Some(match request.method.as_str() {
-            "server/discover" => self.handle_discover(id, session).await,
-            "initialize" => Self::handle_initialize(id, request.params.as_ref()),
-            "tools/list" => self.handle_tools_list(id, request.params.as_ref()).await,
-            "tools/call" => {
-                self.handle_tools_call(id, request.params, cancel_token, session)
-                    .await
-            }
-            "prompts/list" => self.handle_prompts_list(id),
-            "prompts/get" => self.handle_prompts_get(id, request.params).await,
-            "resources/list" => self.handle_resources_list(id).await,
-            "resources/read" => self.handle_resources_read(id, request.params).await,
-            // No `tasks/result` and no `tasks/list` arm: MCP 2026-07-28 has
-            // neither method. `tasks/result`'s payload is inlined into the
-            // `tasks/get` below; `tasks/list` was removed deliberately, so
-            // that a server cannot leak one caller's task ids to another
-            // (spec 5.15, cross-caller correlation). Both names now fall
-            // through to -32601 like any other unknown method.
-            "tasks/get" => self.handle_tasks_get(id, request.params).await,
-            "tasks/update" => self.handle_tasks_update(id, request.params).await,
-            "tasks/cancel" => self.handle_tasks_cancel(id, request.params).await,
-            // The 2025-06-18 schema (and Modern after it) names this
-            // method `completion/complete`, singular. The plural spelling
-            // was a 2.2.0 compatibility alias for one release; 3.0.0 is
-            // Modern-only, so it is gone.
-            "completion/complete" => self.handle_completions_complete(id, request.params),
-            "resources/templates/list" => self.handle_resource_templates_list(id),
-            _ => {
-                error!(method = %request.method, "Unknown method");
-                JsonRpcResponse::error(id, JsonRpcError::method_not_found(&request.method))
-            }
-        })
-    }
-
-    /// Dispatch a request and stamp server identity on the result.
-    ///
-    /// 2026-07-28: *"Servers **SHOULD** include the following
-    /// `io.modelcontextprotocol/*` field in every result's `_meta`, unless
-    /// specifically configured not to do so, to identify themselves without
-    /// relying on any prior connection state"* — the field being
-    /// `io.modelcontextprotocol/serverInfo`.
-    ///
-    /// "Every result" is the whole point, and is why this wraps the dispatch
-    /// instead of living inside it: the protocol is stateless, a client may
-    /// interleave unrelated requests on one transport, and nothing else on the
-    /// wire says which server answered. Before this, only `server/discover`
-    /// identified itself — so a client that cached discovery and then only
-    /// called tools had no per-response evidence of who it was talking to.
-    ///
-    /// Stamped here, at the single chokepoint both transports funnel through,
-    /// rather than at the ~43 result sites, for the same reason `resultType`
-    /// is stamped in `JsonRpcResponse::success`: a universal rule enforced
-    /// per-site is a rule one site will miss silently.
-    pub(crate) async fn handle_request_with_cancel(
-        &self,
-        request: JsonRpcRequest,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session: Option<&SessionContext>,
-    ) -> Option<JsonRpcResponse> {
-        self.dispatch_request(request, cancel_token, session)
-            .await
-            .map(Self::stamp_server_info)
-    }
-
-    /// Insert `_meta["io.modelcontextprotocol/serverInfo"]` into a result that
-    /// does not already carry it.
-    ///
-    /// Three deliberate non-actions:
-    ///
-    /// - An ERROR response is untouched. The rule says "every result's
-    ///   `_meta`", and an error carries no `result` member to hold one.
-    /// - `server/discover` is untouched, because its result already sets the
-    ///   key — with the rich form (description, icons, website). `or_insert`
-    ///   never overwrites, so discovery keeps the identity it built.
-    /// - A non-object `result`, or an `_meta` that is somehow not an object,
-    ///   is left alone rather than reshaped.
-    fn stamp_server_info(mut response: JsonRpcResponse) -> JsonRpcResponse {
-        let Some(Value::Object(result)) = response.result.as_mut() else {
-            return response;
-        };
-        let meta = result
-            .entry("_meta")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Value::Object(meta) = meta {
-            meta.entry(super::request_meta::keys::SERVER_INFO)
-                .or_insert_with(Self::result_server_info);
-        }
-        response
-    }
-
-    /// The identity stamped on an ordinary result.
-    ///
-    /// Deliberately the MINIMAL `Implementation`: name, version, and the build
-    /// provenance that distinguishes two binaries of the same version. The
-    /// description, `websiteUrl` and icons that `server/discover` carries are
-    /// display material for a client deciding whether to connect at all —
-    /// repeating them on every `tools/call` result would add a few hundred
-    /// bytes per response to say nothing new.
-    ///
-    /// Built with `json!` rather than by serialising a [`ServerInfo`] so it
-    /// cannot fail and needs no fallback arm;
-    /// `an_ordinary_result_identifies_the_same_server_as_discovery` pins that
-    /// the two agree on name and version.
-    fn result_server_info() -> Value {
-        json!({
-            "name": SERVER_NAME,
-            "version": SERVER_VERSION,
-            "_meta": build_provenance_meta(),
-        })
+    /// The task store, for the HTTP test that a task is answered to the
+    /// bearer it belongs to: no request of that transport starts a task, so
+    /// the test has no other way to have one.
+    #[cfg(all(test, feature = "http"))]
+    pub(crate) fn task_store_for_test(&self) -> &TaskStore {
+        &self.task_store
     }
 
     /// Build the server extensions map based on current configuration.
@@ -2661,13 +1761,18 @@ impl McpServer {
     /// Auto-detects: tasks (always), output-pagination (always, since
     /// `OutputCache` is always created), multi-host (if >1 host configured).
     async fn build_server_extensions(&self) -> Option<HashMap<String, Value>> {
+        let host_count = self.config.read().await.hosts.len();
+        Some(Self::server_extensions(host_count))
+    }
+
+    /// The extensions declared by a server configured with `host_count` hosts.
+    fn server_extensions(host_count: usize) -> HashMap<String, Value> {
         use super::protocol::extensions;
 
         let mut exts = HashMap::new();
         exts.insert(extensions::TASKS.to_string(), json!({}));
         exts.insert(extensions::OUTPUT_PAGINATION.to_string(), json!({}));
 
-        let host_count = self.config.read().await.hosts.len();
         if host_count > 1 {
             exts.insert(
                 extensions::MULTI_HOST.to_string(),
@@ -2675,7 +1780,44 @@ impl McpServer {
             );
         }
 
-        Some(exts)
+        exts
+    }
+
+    /// The capabilities this server declares, given its extensions map.
+    ///
+    /// Synchronous and free of `self` on purpose: the SDK binding
+    /// (`sdk::BridgeHandler::get_info`) reads the declaration from a
+    /// synchronous method, and it must be the very declaration
+    /// `server/discover` hands out, not a second literal kept in step by hand.
+    fn capabilities(extensions: Option<HashMap<String, Value>>) -> ServerCapabilities {
+        ServerCapabilities {
+            tools: Some(ToolsCapability { list_changed: true }),
+            prompts: Some(PromptsCapability { list_changed: true }),
+            resources: Some(ResourcesCapability {
+                // G-6 (audit 2026-08-19) set this to `false` because
+                // nothing in the crate emitted
+                // `notifications/resources/updated`, and left a standing
+                // instruction: "flip this back to `true` in the same
+                // commit that adds the emitter". That emitter exists now
+                // — `spawn_resource_update_watch` polls at
+                // `RESOURCE_WATCH_INTERVAL` and publishes through
+                // `SubscriptionRegistry` — so the flag is honest again.
+                //
+                // The per-URI `resources/subscribe` RPC is gone with it
+                // (MCP 2026-07-28: "It replaces the former
+                // `resources/subscribe` RPC"); a client now asks for
+                // updates through `subscriptions/listen`'s
+                // `resourceSubscriptions`. The capability flag survives
+                // that folding: it says whether resource-update
+                // notifications exist at all, not which method opens
+                // them.
+                subscribe: true,
+                list_changed: true,
+            }),
+            completions: Some(CompletionsCapability {}),
+            logging: Some(LoggingCapability {}),
+            extensions,
+        }
     }
 
     /// Assemble the shared handshake payload: capabilities, server identity,
@@ -2704,34 +1846,7 @@ impl McpServer {
         };
 
         DiscoveryPayload {
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: true }),
-                prompts: Some(PromptsCapability { list_changed: true }),
-                resources: Some(ResourcesCapability {
-                    // G-6 (audit 2026-08-19) set this to `false` because
-                    // nothing in the crate emitted
-                    // `notifications/resources/updated`, and left a standing
-                    // instruction: "flip this back to `true` in the same
-                    // commit that adds the emitter". That emitter exists now
-                    // — `spawn_resource_update_watch` polls at
-                    // `RESOURCE_WATCH_INTERVAL` and publishes through
-                    // `SubscriptionRegistry` — so the flag is honest again.
-                    //
-                    // The per-URI `resources/subscribe` RPC is gone with it
-                    // (MCP 2026-07-28: "It replaces the former
-                    // `resources/subscribe` RPC"); a client now asks for
-                    // updates through `subscriptions/listen`'s
-                    // `resourceSubscriptions`. The capability flag survives
-                    // that folding: it says whether resource-update
-                    // notifications exist at all, not which method opens
-                    // them.
-                    subscribe: true,
-                    list_changed: true,
-                }),
-                completions: Some(CompletionsCapability {}),
-                logging: Some(LoggingCapability {}),
-                extensions: self.build_server_extensions().await,
-            },
+            capabilities: Self::capabilities(self.build_server_extensions().await),
             server_info: ServerInfo {
                 name: SERVER_NAME.to_string(),
                 version: SERVER_VERSION.to_string(),
@@ -2783,9 +1898,8 @@ impl McpServer {
     /// precondition.
     async fn handle_discover(
         &self,
-        id: Option<Value>,
         session: Option<&SessionContext>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<rmcp::model::DiscoverResult> {
         // Modern carries client identity per request; there is deliberately
         // no server-wide `client_info` to read instead. Shares
         // `SessionContext::request_client_name` with `create_tool_context`
@@ -2810,7 +1924,7 @@ impl McpServer {
             cache_scope: CacheScope::Private,
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
     /// Handle the Legacy `initialize` handshake.
@@ -2819,8 +1933,9 @@ impl McpServer {
     /// `notifications/initialized` no longer exist — `server/discover` opens
     /// the connection instead (see `handle_discover`).
     ///
-    /// The arm is kept, rather than falling through to `-32601 Method not
-    /// found`, because a Legacy client cannot fall *forward* on its own. The
+    /// The arm is kept, rather than falling through to the generic `-32601
+    /// Method not found`, because a Legacy client cannot fall *forward* on its
+    /// own and the generic refusal names no revision. The
     /// spec's compatibility contract is a client-side probe
     /// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
     /// Compatibility"): *"Clients supporting both modern and legacy MCP
@@ -2841,40 +1956,37 @@ impl McpServer {
     /// *contain*, not which code it carries; `data.supported` is that naming,
     /// in machine-readable form.
     ///
-    /// **Which code is transport-dependent, and this function is only correct
-    /// for stdio.** The Compatibility Matrix addresses this exact row —
-    /// Legacy client, Modern server — and splits it by transport: *"stdio: the
-    /// server rejects `initialize` with a JSON-RPC error; the exact code is
-    /// implementation-defined (`initialize` is an unknown method and the
-    /// request also lacks the required `_meta` fields). HTTP: the request is
-    /// missing the required headers and is rejected per server validation with
-    /// `400 Bad Request`."*
+    /// **The code is `-32601`, on every transport.** The Compatibility Matrix
+    /// addresses this exact row — Legacy client, Modern server — and splits it
+    /// by transport: *"stdio: the server rejects `initialize` with a JSON-RPC
+    /// error; the exact code is implementation-defined (`initialize` is an
+    /// unknown method and the request also lacks the required `_meta` fields).
+    /// HTTP: the request is missing the required headers and is rejected per
+    /// server validation with `400 Bad Request`."*
     ///
-    /// So on stdio the code is unconstrained and `-32022` is a free, strictly
-    /// more informative choice. Over HTTP the matrix resolves it to Server
-    /// Validation, i.e. `-32020 HeaderMismatch` — a Legacy `initialize` POST
-    /// carries no `Mcp-Method`, and a missing required standard header is a
-    /// validation failure that **MUST** be answered `400` plus that code.
+    /// Over HTTP the status is `404`, whatever headers the POST carries:
+    /// *"If the server does not implement the requested RPC method, it
+    /// **MUST** respond with `404 Not Found` and a JSON-RPC error with code
+    /// `-32601` (`Method not found`)."* `refuse_initialize` in
+    /// `transport::http` answers it with this function, in front of the SDK.
+    /// Until the SDK served that transport, a Legacy `initialize` POST, which
+    /// carries no `Mcp-Method`, was refused by header validation first (`400`,
+    /// `-32020`), the row of the matrix quoted above.
     ///
-    /// Not because `-32022` would VIOLATE something: that clause used to stand
-    /// here and it overshot. A Legacy client at 2025-06-18 or later does send
-    /// `MCP-Protocol-Version`, so its POST trips both MUSTs at once — missing
-    /// header AND unsupported version — and the spec states no precedence
-    /// between them. The matrix is what settles it, not a prohibition.
+    /// In 8.0.0 and earlier this arm answered `-32022`, on the reasoning that stdio
+    /// leaves the code free and that code is more informative. Over HTTP it
+    /// went out as `200`, i.e. as a server that implements `initialize` and
+    /// merely dislikes the version — the official conformance suite
+    /// (`sep-2575-http-server-method-not-found-404-initialize`) fails that.
+    /// One code on both transports, and the informative part moved into the
+    /// message and `data` (`refusals::initialize_removed`), which is where
+    /// the SHOULD above puts it.
     ///
-    /// `check_modern_headers` in `transport::http` implements that, rejecting
-    /// before dispatch reaches this arm.
-    ///
-    /// This paragraph carried the `-32020` claim UNCITED for a release cycle,
-    /// which is how invented protocol ships. The code is
-    /// `HEADER_MISMATCH = -32020` in the published schema, and its provenance
-    /// now lives with the constant.
-    ///
-    /// The requested version is read straight off the raw `Value` rather than
-    /// through `InitializeParams`, so a payload that fails deserialization —
-    /// missing `clientInfo`, missing `capabilities` — still echoes back what
-    /// the client asked for. Nothing here mutates server or session state.
-    fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
+    /// The requested version is read straight off the raw `Value`, so a
+    /// payload with no `clientInfo` or no `capabilities` is still logged with
+    /// the version its client asked for. Nothing here mutates server or
+    /// session state.
+    pub(crate) fn handle_initialize(params: Option<&Value>) -> ErrorData {
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
@@ -2886,28 +1998,14 @@ impl McpServer {
              (use server/discover)"
         );
 
-        JsonRpcResponse::error(id, JsonRpcError::unsupported_protocol_version(requested))
+        refusals::initialize_removed(requested)
     }
 
-    async fn handle_tools_list(
-        &self,
-        id: Option<Value>,
-        params: Option<&Value>,
-    ) -> JsonRpcResponse {
-        use super::registry::tool_group;
+    async fn handle_tools_list(&self, params: Option<&Value>) -> Answer<ListToolsResult> {
         use crate::config::types::ToolListingMode;
 
         let page_size = 50;
         let listing = self.config.read().await.tool_groups.listing;
-
-        // Filtering by annotation hints and tool group
-        let filter_read_only = params
-            .and_then(|p| p.get("readOnlyHint"))
-            .and_then(Value::as_bool);
-        let filter_destructive = params
-            .and_then(|p| p.get("destructiveHint"))
-            .and_then(Value::as_bool);
-        let filter_group = params.and_then(|p| p.get("group")).and_then(|v| v.as_str());
 
         // Progressive mode: only the discovery meta-tools + the generic
         // dispatcher are listed — the full registry (~2K chars of schema
@@ -2926,28 +2024,6 @@ impl McpServer {
         meta_defs.extend(all_tools);
         all_tools = meta_defs;
 
-        if let Some(group_name) = filter_group {
-            all_tools.retain(|t| tool_group(&t.name) == group_name);
-        }
-        if let Some(read_only) = filter_read_only {
-            all_tools.retain(|t| {
-                t.annotations
-                    .as_ref()
-                    .and_then(|a| a.read_only_hint)
-                    .unwrap_or(false)
-                    == read_only
-            });
-        }
-        if let Some(destructive) = filter_destructive {
-            all_tools.retain(|t| {
-                t.annotations
-                    .as_ref()
-                    .and_then(|a| a.destructive_hint)
-                    .unwrap_or(false)
-                    == destructive
-            });
-        }
-
         // Cursor-based pagination (only when cursor is provided)
         let cursor = params
             .and_then(|p| p.get("cursor"))
@@ -2957,29 +2033,19 @@ impl McpServer {
             // `unwrap_or(0)` silently turned a garbage cursor into "start
             // over", which is indistinguishable from a legitimate first page.
             let Ok(start) = cursor_val.parse::<usize>() else {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!(
-                        "Invalid pagination cursor: {cursor_val}"
-                    )),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid pagination cursor: {cursor_val}"),
+                    None,
+                ));
             };
-            // Saturating: a cursor of `usize::MAX` parses cleanly, and the
-            // plain `start + page_size` overflowed before `.min()` could clamp
-            // it — panic in debug, silent wrap in release (audit D-F7,
+            // A cursor of `usize::MAX` parses cleanly: `page_window` is
+            // proved to answer a window inside the list for every start, where
+            // a plain `start + page_size` overflowed before `.min()` could
+            // clamp it — panic in debug, silent wrap in release (audit D-F7,
             // 2026-08-20).
-            let end = start.saturating_add(page_size).min(all_tools.len());
-            let page = if start < all_tools.len() {
-                all_tools[start..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            let next = if end < all_tools.len() {
-                Some(end.to_string())
-            } else {
-                None
-            };
-            (page, next)
+            let (window, next) = page_window(start, page_size, all_tools.len());
+            let page = all_tools.get(window).map_or_default(<[_]>::to_vec);
+            (page, next.map(|after| after.to_string()))
         } else {
             // No cursor: return all tools (no pagination)
             (all_tools, None)
@@ -2991,28 +2057,27 @@ impl McpServer {
             next_cursor,
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
     #[allow(clippy::too_many_lines)]
     async fn handle_tools_call(
         &self,
-        id: Option<Value>,
         params: Option<Value>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         session: Option<&SessionContext>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<CallToolResponse> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let mut call_params: ToolCallParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -3034,12 +2099,26 @@ impl McpServer {
                     call_params.arguments = inner_args;
                 }
                 Err(msg) => {
-                    return JsonRpcResponse::success_or_serialize_error(
-                        id,
-                        &ToolCallResult::error(msg),
-                    );
+                    return answer::tool_result(&ToolCallResult::error(msg));
                 }
             }
+        }
+
+        // A request with no session names no file of the machine that runs
+        // the bridge and opens no port. Read on the rewritten call, like the
+        // gate below: the dispatcher above would otherwise carry a refused
+        // call past it.
+        if session.is_none()
+            && let Some(refused) =
+                super::local_paths::refused(&call_params.name, call_params.arguments.as_ref())
+        {
+            warn!(
+                tool = %call_params.name,
+                reason = ?refused,
+                "Refused a call that names a file of this machine or opens a port, and \
+                 has no session"
+            );
+            return answer::tool_result(&ToolCallResult::error(refused.message(&call_params.name)));
         }
 
         // Progressive-discovery meta-tools are dispatched before the registry
@@ -3053,20 +2132,18 @@ impl McpServer {
                 &self.registry,
             )
             .unwrap_or_else(|| ToolCallResult::error("unreachable: meta-tool dispatch"));
-            return JsonRpcResponse::success_or_serialize_error(id, &result.without_apps());
+            return answer::tool_result(&result.without_apps());
         }
 
         // Create progress reporter if the client sent a progressToken.
         // Use the per-session `notification_tx` only — there is no
         // cross-session fallback (FIND-034 audit 2026-05-09).
-        let progress_reporter = call_params
-            .meta
-            .as_ref()
-            .and_then(|m| m.progress_token.clone())
-            .and_then(|token| {
-                let tx = session.map(|s| s.notification_tx.clone())?;
-                Some(ProgressReporter::new(token, tx, Some(3)))
-            });
+        let progress_reporter = session.and_then(|session| {
+            let token = call_params.meta.as_ref()?.progress_token.as_ref()?;
+            let token = notifications::progress_token(token)?;
+            let tx = session.notification_tx.clone();
+            Some(ProgressReporter::new(token, tx, Some(3)))
+        });
 
         // Destructive-op gate: when `security.require_elicitation_on_destructive`
         // is set, ask the client to confirm via `elicitation/create` before
@@ -3084,10 +2161,10 @@ impl McpServer {
         match self.resume_sealed_result(&call_params, session) {
             SealedResume::None => {}
             SealedResume::Done(result) => {
-                return JsonRpcResponse::tool_result(id, &result);
+                return answer::tool_result(&result);
             }
             SealedResume::BadState(detail) => {
-                return JsonRpcResponse::error(id, JsonRpcError::invalid_params(detail));
+                return Err(ErrorData::invalid_params(detail, None));
             }
         }
 
@@ -3101,20 +2178,17 @@ impl McpServer {
             // path. `resultType: "input_required"` is what tells the client to
             // gather the input and retry under a new id.
             ConfirmGate::NeedInput(result) => {
-                return JsonRpcResponse::success_or_serialize_error(id, &*result);
+                return answer::input_required(&result);
             }
             ConfirmGate::Refuse(msg) => {
-                return JsonRpcResponse::success_or_serialize_error(
-                    id,
-                    &ToolCallResult::error(msg),
-                );
+                return answer::tool_result(&ToolCallResult::error(msg));
             }
             // A bad `requestState` is a malformed parameter, not a tool that
             // ran and failed, so it is a JSON-RPC error rather than an
             // `isError` result — the same line `tools/call` already draws for
             // an unknown tool name.
             ConfirmGate::BadState(detail) => {
-                return JsonRpcResponse::error(id, JsonRpcError::invalid_params(detail));
+                return Err(ErrorData::invalid_params(detail, None));
             }
         };
 
@@ -3133,13 +2207,14 @@ impl McpServer {
         // propagate the request-level `cancel_token` here because the task
         // lives beyond the enclosing request.
         if super::task_policy::is_long_running(&call_params.name)
+            && let Some(session) = session
             && Self::request_declares_tasks_extension(session)
         {
             // The progress token is deliberately NOT forwarded: it is not
             // part of this call's signature at all. See the context built
             // below.
             return self
-                .handle_tools_call_async(call_params.name, call_params.arguments, id, session)
+                .handle_tools_call_async(call_params.name, call_params.arguments, session)
                 .await;
         }
 
@@ -3150,20 +2225,19 @@ impl McpServer {
 
         // Modern (2026-07-28) per-request logging: the level arrives in
         // THIS call's `_meta`, not from a connection-scoped
-        // `logging/setLevel`. `Warning` is the default when the client
-        // sends none. The task-augmented path deliberately gets no
-        // logger: its enclosing request has already returned, so its
-        // progress is reported through `notifications/tasks/status`.
-        let request_logger: Option<Arc<McpLogger>> = session.map(|s| {
-            let level = call_params
-                .meta
-                .as_ref()
-                .and_then(|m| m.logging_level)
-                .unwrap_or(LogLevel::Warning);
-            Arc::new(McpLogger::new(
+        // `logging/setLevel`. A request that names no level gets no logger
+        // at all: "The server MUST NOT emit `notifications/message` for a
+        // request that does not include this field." Through 8.0.0 an absent
+        // level meant `Warning`, so a failing tool logged to a client that
+        // had asked for nothing. The task-augmented path deliberately gets
+        // no logger: its enclosing request has already returned, so its
+        // progress is reported through `notifications/tasks`.
+        let request_logger: Option<Arc<McpLogger>> = session.and_then(|s| {
+            let level = call_params.meta.as_ref().and_then(|m| m.logging_level)?;
+            Some(Arc::new(McpLogger::new(
                 Arc::new(AtomicU8::new(level.severity())),
                 s.notification_tx.clone(),
-            ))
+            )))
         });
 
         let mut ctx = self
@@ -3262,7 +2336,7 @@ impl McpServer {
                 // Record metrics
                 self.metrics.record_tool_call(&tool_name, &host_for_metrics);
                 self.metrics
-                    .record_tool_output(&tool_name, output_chars as u64);
+                    .record_tool_output(&tool_name, usize_to_u64(output_chars));
 
                 // Contextual log: give Claude structured info about the execution
                 if let Some(logger) = request_logger.as_ref() {
@@ -3291,10 +2365,10 @@ impl McpServer {
                 if let Some(asking) =
                     self.seal_for_input(&ctx, &tool_name, &call_digest, session, &result)
                 {
-                    return JsonRpcResponse::success_or_serialize_error(id, &asking);
+                    return answer::input_required(&asking);
                 }
 
-                JsonRpcResponse::tool_result(id, &result)
+                answer::tool_result(&result)
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -3322,23 +2396,23 @@ impl McpServer {
                 // `-32800` "Request Cancelled" code so clients can tell it
                 // apart from a plain tool failure.
                 if matches!(e, crate::error::BridgeError::Cancelled) {
-                    return JsonRpcResponse::error(id, JsonRpcError::cancelled(None));
+                    return Err(refusals::cancelled());
                 }
 
                 // An unregistered tool name is a bad `name` PARAMETER, not a
                 // tool that ran and failed. The `isError` envelope is
                 // reserved for the latter, so an unknown name gets -32602.
                 if let crate::error::BridgeError::McpUnknownTool { ref tool } = e {
-                    return JsonRpcResponse::error(
-                        id,
-                        JsonRpcError::invalid_params(super::registry::unknown_tool_message(tool)),
-                    );
+                    return Err(ErrorData::invalid_params(
+                        super::registry::unknown_tool_message(tool),
+                        None,
+                    ));
                 }
 
                 // Everything else — a tool that executed and failed — stays
                 // in the tool-result envelope.
                 let error_result = ToolCallResult::error(e.to_string());
-                JsonRpcResponse::success_or_serialize_error(id, &error_result)
+                answer::tool_result(&error_result)
             }
         }
     }
@@ -3357,30 +2431,34 @@ impl McpServer {
     ///
     /// A session with no `request_meta` at all (the non-MCP internal call
     /// path) declares nothing, so it is `false` — never a handle.
-    fn request_declares_tasks_extension(session: Option<&SessionContext>) -> bool {
+    fn request_declares_tasks_extension(session: &SessionContext) -> bool {
         session
-            .and_then(|s| s.request_meta.as_ref())
+            .request_meta
+            .as_ref()
             .is_some_and(|meta| meta.declares_extension(super::protocol::extensions::TASKS))
     }
 
     /// Handle a server-elected task: create the task, spawn a background
     /// worker, and return the flat task handle immediately.
+    ///
+    /// The task is its caller's (`session.principal`): nobody else is told of
+    /// it, by `tasks/*` or by a notification. Only a request with a session
+    /// starts one, so a task always has an owner.
     #[allow(clippy::too_many_lines)]
     async fn handle_tools_call_async(
         &self,
         tool_name: String,
         arguments: Option<Value>,
-        id: Option<Value>,
-        session: Option<&SessionContext>,
-    ) -> JsonRpcResponse {
+        session: &SessionContext,
+    ) -> Answer<CallToolResponse> {
         // Get the handler first to validate the tool exists. Must agree with
         // the synchronous path: an unregistered name is -32602, not an
         // isError tool result.
         let Some(handler) = self.registry.get(&tool_name) else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(super::registry::unknown_tool_message(&tool_name)),
-            );
+            return Err(ErrorData::invalid_params(
+                super::registry::unknown_tool_message(&tool_name),
+                None,
+            ));
         };
         let handler = Arc::clone(handler);
 
@@ -3388,19 +2466,20 @@ impl McpServer {
         // `None`: the server picks the TTL unilaterally (spec 5.9). The
         // client used to propose one through `params.task.ttl` and the store
         // capped it; there is no client proposal left to cap.
-        let Some((task_id, cancel_token)) = self.task_store.create_task().await else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::internal_error("Task limit reached, try again later"),
-            );
+        let owner = &session.principal;
+        let Some((task_id, cancel_token)) = self.task_store.create_task(owner).await else {
+            return Err(ErrorData::internal_error(
+                "Task limit reached, try again later",
+                None,
+            ));
         };
 
         // Get the initial task info for the response
-        let Some(task_info) = self.task_store.get_task(&task_id).await else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::internal_error("Task created but expired immediately (TTL too low)"),
-            );
+        let Some(task_info) = self.task_store.get_task(owner, &task_id).await else {
+            return Err(ErrorData::internal_error(
+                "Task created but expired immediately (TTL too low)",
+                None,
+            ));
         };
 
         // Clone dependencies for the background worker.
@@ -3415,25 +2494,22 @@ impl McpServer {
         // permit instead.
         //
         // This is only safe because every `tasks/*` method is exempt from
-        // that same semaphore (see `is_concurrency_exempt`):
+        // that same semaphore (see the `tasks/*` handlers in `sdk.rs`):
         // workers legitimately holding all five permits is now the normal
         // busy state, and the control plane must stay answerable through it.
         let concurrent_limit = Arc::clone(&self.concurrent_limit);
         // Per-session tx ONLY (FIND-034 audit 2026-05-09): the task
         // notification must reach the SAME client that created the task,
-        // never any other live session. If no session is attached
-        // (legacy non-MCP code path), the notification is silently
-        // dropped — same effect as before.
-        let task_notification_tx = session.map(|s| s.notification_tx.clone());
+        // never any other live session.
+        let task_notification_tx = session.notification_tx.clone();
 
         // Emit `notifications/tasks` for the initial non-existent → working
         // transition. The worker emits the matching terminal notification.
         // A `working` task has no payload to carry.
-        if let Some(tx) = task_notification_tx.as_ref() {
-            let params = TaskNotificationParams::new(task_info.clone(), None);
-            let msg = WriterMessage::Notification(JsonRpcNotification::task_notification(&params));
-            let _ = tx.try_send(msg);
-        }
+        tell_of_task(
+            &task_notification_tx,
+            &TaskNotificationParams::new(task_info.clone(), None),
+        );
 
         // Propagate the task's cancel_token into the ToolContext so the
         // handler can do clean shutdown (e.g. evicting the SSH connection
@@ -3452,7 +2528,7 @@ impl McpServer {
         // `ssh_runbook_execute` is one of the four handlers that do call
         // `progress_reporter`.
         let ctx = self
-            .create_tool_context(Some(cancel_token.clone()), None, session)
+            .create_tool_context(Some(cancel_token.clone()), None, Some(session))
             .await;
 
         // Rendered out here, where `arguments` is still readable, and
@@ -3532,13 +2608,11 @@ impl McpServer {
                 // over there, cannot occur here: the handler was resolved
                 // before the spawn.
                 Err(crate::error::BridgeError::Cancelled) => {
-                    let error_value = serde_json::to_value(JsonRpcError::cancelled(None))
-                        .unwrap_or_else(|_| {
-                            json!({
-                                "code": CANCELLED_ERROR_CODE,
-                                "message": "Request cancelled by client",
-                            })
-                        });
+                    let cancelled = refusals::cancelled();
+                    let error_value = json!({
+                        "code": cancelled.code.0,
+                        "message": cancelled.message,
+                    });
                     (
                         task_store
                             .fail_task(
@@ -3579,13 +2653,11 @@ impl McpServer {
             // complete task state and final results without polling the
             // `tasks/get` method." A notification a client must follow with a
             // poll would be a notification that saved nobody anything.
-            if let Some(info) = info
-                && let Some(tx) = task_notification_tx.as_ref()
-            {
-                let params = TaskNotificationParams::new(info, payload);
-                let msg =
-                    WriterMessage::Notification(JsonRpcNotification::task_notification(&params));
-                let _ = tx.try_send(msg);
+            if let Some(info) = info {
+                tell_of_task(
+                    &task_notification_tx,
+                    &TaskNotificationParams::new(info, payload),
+                );
             }
         });
 
@@ -3597,34 +2669,30 @@ impl McpServer {
         // The handle is FLAT: `taskId`/`status`/`ttlMs` sit at the root of
         // `result`, not under a nested `task` object.
         let create_result = DetailedTask::handle(task_info);
-        JsonRpcResponse::success_or_serialize_error(id, &create_result)
+        answer::task_handle(&create_result)
     }
 
-    fn handle_prompts_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    fn handle_prompts_list(&self) -> Answer<ListPromptsResult> {
         let result = PromptsListResult {
             cache: CacheHints::CONFIG_DERIVED,
             prompts: self.prompt_registry.list(),
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &result)
+        answer::answer(&result)
     }
 
-    async fn handle_prompts_get(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    async fn handle_prompts_get(&self, params: Option<Value>) -> Answer<GetPromptResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let get_params: PromptsGetParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -3639,16 +2707,16 @@ impl McpServer {
         {
             Ok(messages) => {
                 let result = PromptsGetResult { messages };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Prompt get failed");
-                JsonRpcResponse::error(id, JsonRpcError::invalid_params(e.to_string()))
+                Err(ErrorData::invalid_params(e.to_string(), None))
             }
         }
     }
 
-    async fn handle_resources_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    async fn handle_resources_list(&self) -> Answer<ListResourcesResult> {
         let ctx = self.create_tool_context(None, None, None).await;
 
         match self.resource_registry.list(&ctx).await {
@@ -3657,31 +2725,27 @@ impl McpServer {
                     cache: CacheHints::CONFIG_DERIVED,
                     resources,
                 };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Resources list failed");
-                JsonRpcResponse::error(id, JsonRpcError::internal_error(e.to_string()))
+                Err(ErrorData::internal_error(e.to_string(), None))
             }
         }
     }
 
-    async fn handle_resources_read(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    async fn handle_resources_read(&self, params: Option<Value>) -> Answer<ReadResourceResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let read_params: ResourcesReadParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
@@ -3695,7 +2759,7 @@ impl McpServer {
                     cache: CacheHints::LIVE_REMOTE,
                     contents,
                 };
-                JsonRpcResponse::success_or_serialize_error(id, &result)
+                answer::answer(&result)
             }
             Err(e) => {
                 error!(error = %e, "Resource read failed");
@@ -3716,16 +2780,19 @@ impl McpServer {
                 // and `-32602` was actively harmful. A dedicated
                 // `-32000..=-32099` code with `error.data.retryAfter` is
                 // filed for 3.0.0.
-                let error = match &e {
+                //
+                // Both `-32602` arms carry `data.uri`, the shape of the spec's
+                // example for a resource that does not exist (Resources,
+                // "Error Handling").
+                Err(match &e {
                     crate::error::BridgeError::McpInvalidRequest(msg) => {
-                        JsonRpcError::invalid_params(msg.clone())
+                        refusals::resource_refused(msg.clone(), &read_params.uri)
                     }
                     crate::error::BridgeError::UnknownHost { .. } => {
-                        JsonRpcError::invalid_params(e.to_string())
+                        refusals::resource_refused(e.to_string(), &read_params.uri)
                     }
-                    _ => JsonRpcError::internal_error(e.to_string()),
-                };
-                JsonRpcResponse::error(id, error)
+                    _ => ErrorData::internal_error(e.to_string(), None),
+                })
             }
         }
     }
@@ -3743,17 +2810,14 @@ impl McpServer {
     /// derived from the registry: one per (templated handler x configured
     /// host). Hosts are sorted so the list is stable across processes
     /// (`config.hosts` is a `HashMap`).
-    fn handle_resource_templates_list(&self, id: Option<Value>) -> JsonRpcResponse {
+    fn handle_resource_templates_list(&self) -> Answer<ListResourceTemplatesResult> {
         use super::protocol::ResourceTemplate;
 
         let Ok(config) = self.config.try_read() else {
-            return JsonRpcResponse::success_or_serialize_error(
-                id,
-                &ResourceTemplatesListResult {
-                    cache: CacheHints::CONFIG_DERIVED,
-                    resource_templates: Vec::new(),
-                },
-            );
+            return answer::answer(&ResourceTemplatesListResult {
+                cache: CacheHints::CONFIG_DERIVED,
+                resource_templates: Vec::new(),
+            });
         };
 
         let mut hosts: Vec<&String> = config.hosts.keys().collect();
@@ -3775,176 +2839,10 @@ impl McpServer {
             }
         }
 
-        JsonRpcResponse::success_or_serialize_error(
-            id,
-            &ResourceTemplatesListResult {
-                cache: CacheHints::CONFIG_DERIVED,
-                resource_templates: templates,
-            },
-        )
-    }
-
-    /// Handle `subscriptions/listen` (MCP 2026-07-28,
-    /// `basic/patterns/subscriptions`).
-    ///
-    /// Registers this session's opt-in filter under the JSON-RPC `id` of
-    /// the request, and emits the
-    /// `notifications/subscriptions/acknowledged` notification carrying
-    /// the subset the server actually honours.
-    ///
-    /// Returns an intention, never an immediate `JsonRpcResponse`. An
-    /// earlier revision answered right away with `{"subscriptionId": N}`,
-    /// justified by "the spec leaves this open". It does not: §Graceful
-    /// Closure resolves it explicitly — the server SHOULD answer the
-    /// original request with an empty result *before closing the stream*,
-    /// and "a conformant server must keep the request `id` alive for the
-    /// lifetime of the subscription and answer it at teardown". The
-    /// teardown result has a defined shape (`resultType: "complete"` plus
-    /// `_meta["io.modelcontextprotocol/subscriptionId"]`) which
-    /// `{"subscriptionId": N}` was not.
-    ///
-    /// The G-1 long-poll worry does not apply either: nothing parks here.
-    /// The handler returns immediately; only the request `id` stays
-    /// unanswered, held by the transport rather than by a blocked task.
-    /// SPEC: verify against
-    /// <https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions>
-    async fn handle_subscriptions_listen(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-        session: Option<&SessionContext>,
-    ) -> ListenOutcome {
-        let Some(session) = session else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_request(
-                    "subscriptions/listen requires an active MCP session",
-                ),
-            );
-        };
-        // The subscription id IS the request id, so a listen without one
-        // has nowhere to correlate its notifications and cannot be honoured.
-        let Some(subscription_id) = id.clone() else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_request(
-                    "subscriptions/listen requires a JSON-RPC id: the subscription is identified by it",
-                ),
-            );
-        };
-        let Some(params) = params else {
-            return ListenOutcome::rejected(
-                id,
-                JsonRpcError::invalid_params("subscriptions/listen requires params.notifications"),
-            );
-        };
-        let listen: SubscriptionsListenParams = match serde_json::from_value(params) {
-            Ok(p) => p,
-            Err(e) => {
-                return ListenOutcome::rejected(
-                    id,
-                    JsonRpcError::invalid_params(format!(
-                        "Invalid subscriptions/listen params: {e}"
-                    )),
-                );
-            }
-        };
-
-        // Echo only what we can honour: a URI whose scheme no resource
-        // handler serves would never produce a single notification.
-        let schemes = self.resource_registry.schemes();
-        let filter = listen.notifications.restricted_to_schemes(&schemes);
-
-        let ack_filter = match serde_json::to_value(&filter) {
-            Ok(v) => v,
-            Err(e) => {
-                return ListenOutcome::rejected(
-                    id,
-                    JsonRpcError::internal_error(format!("Serialization error: {e}")),
-                );
-            }
-        };
-
-        self.subscriptions.register(
-            subscription_id.clone(),
-            filter.clone(),
-            session.notification_tx.clone(),
-        );
-
-        // MUST be the first message on the subscription, and MUST precede
-        // any notification delivered because of it.
-        let _ = session
-            .notification_tx
-            .send(WriterMessage::Notification(
-                JsonRpcNotification::subscriptions_acknowledged(&subscription_id, &ack_filter),
-            ))
-            .await;
-
-        ListenOutcome::Streaming { subscription_id }
-    }
-
-    // =========================================================================
-    // Cancellation notification handler
-    // =========================================================================
-
-    /// Handle a `notifications/cancelled` notification from the client.
-    ///
-    /// Looks up the `requestId` in the **session-local** [`ActiveRequests`]
-    /// map and fires the associated `CancellationToken`. Long-running tool
-    /// handlers see the fired token and bail out cleanly via their
-    /// `tokio::select!` branch (see
-    /// [`crate::mcp::standard_tool::StandardToolHandler::execute`]).
-    ///
-    /// FIND-038 (audit 2026-05-09): the previous implementation looked up
-    /// the request in a server-singleton map, allowing a concurrent client
-    /// to cancel any other client's in-flight request by guessing or
-    /// observing the JSON-RPC `id`. The lookup is now scoped to
-    /// `session_active_requests`, the per-session map allocated in
-    /// `serve_session()`.
-    ///
-    /// Silently ignores:
-    /// - Notifications with no `requestId` (malformed).
-    /// - Notifications for unknown request IDs (already completed, the
-    ///   request belongs to a different session, or the caller mistakenly
-    ///   used a task `taskId` — tasks are cancelled via the separate
-    ///   `tasks/cancel` request).
-    ///
-    /// This follows MCP 2025-11-25 spec guidance:
-    /// *"Invalid cancellation notifications SHOULD be ignored by the
-    ///  receiver."*
-    fn handle_cancellation_notification(
-        session_active_requests: &ActiveRequests,
-        params: Option<&Value>,
-    ) {
-        let Some(request_id_val) = params.and_then(|p| p.get("requestId")) else {
-            debug!("notifications/cancelled with no requestId, ignoring");
-            return;
-        };
-
-        // JSON-RPC ids can be strings or numbers; normalize to String.
-        let request_id: String = match request_id_val {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-
-        // Optional reason for logs.
-        let reason = params
-            .and_then(|p| p.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        if session_active_requests.cancel(&request_id) {
-            info!(
-                request_id = %request_id,
-                reason = %reason,
-                "Cancelled in-flight request"
-            );
-        } else {
-            debug!(
-                request_id = %request_id,
-                "Cancellation for unknown or already-completed request"
-            );
-        }
+        answer::answer(&ResourceTemplatesListResult {
+            cache: CacheHints::CONFIG_DERIVED,
+            resource_templates: templates,
+        })
     }
 
     // =========================================================================
@@ -3961,51 +2859,72 @@ impl McpServer {
     /// `resultType` is `"complete"` on every answer, whatever the status —
     /// it names the result SHAPE, not the progress. A `working` snapshot is
     /// still a complete `tasks/get` result.
-    async fn handle_tasks_get(&self, id: Option<Value>, params: Option<Value>) -> JsonRpcResponse {
+    ///
+    /// `caller` is who asks, `None` when its transport could not tell. A
+    /// task exists for its owner only: for anybody else, and for nobody, the
+    /// answer is the one an id no task has gets.
+    async fn handle_tasks_get(
+        &self,
+        caller: Option<&Principal>,
+        params: Option<Value>,
+    ) -> Answer<GetTaskResult> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let get_params: TaskGetParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
-        // Unknown or TTL-evicted id is -32602. This is also where eviction
-        // surfaces: as an error from a non-blocking call, never as a hang.
-        let Some(info) = self.task_store.get_task(&get_params.task_id).await else {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", get_params.task_id)),
-            );
+        // Unknown or TTL-evicted id is -32602, and so is the task of
+        // somebody else. This is also where eviction surfaces: as an error
+        // from a non-blocking call, never as a hang.
+        //
+        // The task and what it ended with are one reading of the store. As
+        // two, a task that expired between them was found and then had no
+        // payload: a completed task without its `result`, which is not a
+        // result of this method.
+        let found = match caller {
+            Some(caller) => {
+                self.task_store
+                    .get_task_and_result(caller, &get_params.task_id)
+                    .await
+            }
+            None => None,
+        };
+        let Some((info, payload)) = found else {
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", get_params.task_id),
+                None,
+            ));
         };
 
         let status = info.status;
         let snapshot = DetailedTask::snapshot(info);
-        let snapshot = match status {
-            // `result` MUST be present on a completed task. `get_result`
-            // returning None here would mean the store completed a task
-            // without storing anything, which `complete_task` cannot do.
-            TaskStatus::Completed => match self.task_store.get_result(&get_params.task_id).await {
-                Some(result) => snapshot.with_result(result),
-                None => snapshot,
-            },
-            TaskStatus::Failed => match self.task_store.get_result(&get_params.task_id).await {
-                Some(error) => snapshot.with_error(error),
-                None => snapshot,
-            },
+        let snapshot = match (status, payload) {
+            // `result` MUST be present on a completed task, and `error` on a
+            // failed one. The store sets a status and its payload together
+            // (`complete_task`, `fail_task`), so one without the other cannot
+            // be read; if it were, `answer` refuses the snapshot (`-32603`),
+            // which the model of the SDK does not hold.
+            (TaskStatus::Completed, Some(result)) => snapshot.with_result(result),
+            (TaskStatus::Failed, Some(error)) => snapshot.with_error(error),
             // `working` carries no payload; `cancelled` carries none either
             // — `CancelledTask` extends `Task` with no `result` field, so
             // inventing one would be an extension of our own.
-            TaskStatus::Working | TaskStatus::InputRequired | TaskStatus::Cancelled => snapshot,
+            (TaskStatus::Completed | TaskStatus::Failed, None)
+            | (TaskStatus::Working | TaskStatus::InputRequired | TaskStatus::Cancelled, _) => {
+                snapshot
+            }
         };
 
-        JsonRpcResponse::success_or_serialize_error(id, &snapshot)
+        answer::answer(&snapshot)
     }
 
     /// `tasks/update` — deliver `inputResponses` for a task waiting on input.
@@ -4048,66 +2967,74 @@ impl McpServer {
     /// the server then refuses is worse than the no-op.
     async fn handle_tasks_update(
         &self,
-        id: Option<Value>,
+        caller: Option<&Principal>,
         params: Option<Value>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<()> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let update_params: TaskUpdateParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // "Servers SHOULD return a JSON-RPC error if the `taskId` does not
         // correspond to a known task." Checked before the ack, so the no-op
-        // does not silently absorb a typo'd or TTL-evicted id.
-        if self
-            .task_store
-            .get_task(&update_params.task_id)
-            .await
-            .is_none()
-        {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", update_params.task_id)),
-            );
+        // does not silently absorb a typo'd or TTL-evicted id, and does not
+        // tell a caller that the task of somebody else exists.
+        let known = match caller {
+            Some(caller) => self
+                .task_store
+                .get_task(caller, &update_params.task_id)
+                .await
+                .is_some(),
+            None => false,
+        };
+        if !known {
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", update_params.task_id),
+                None,
+            ));
         }
 
         // "On success, the server MUST acknowledge the request with an empty
         // result", and "The `resultType` field MUST be set to `"complete"` on
-        // `UpdateTaskResult`".
-        JsonRpcResponse::success(id, json!({ "resultType": "complete" }))
+        // `UpdateTaskResult`". The handler has nothing to answer with: the
+        // SDK writes the empty result and its discriminator
+        // (`sdk::tests::a_task_is_answered_in_these_messages_whatever_its_state`
+        // pins both).
+        Ok(())
     }
 
     async fn handle_tasks_cancel(
         &self,
-        id: Option<Value>,
+        caller: Option<&Principal>,
         params: Option<Value>,
-    ) -> JsonRpcResponse {
+    ) -> Answer<()> {
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let cancel_params: TaskCancelParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // "On success, the server MUST acknowledge the request with an empty
         // result", and `CancelTaskResult = Result` — so the ack carries the
-        // discriminator and nothing else. It deliberately does NOT echo the
+        // discriminator and nothing else, and the SDK writes it: the handler
+        // answers `()`. It deliberately does NOT echo the
         // task: a client reading a status here would be reading a value the
         // spec calls eventually consistent, and `tasks/get` is where status
         // lives.
@@ -4118,59 +3045,58 @@ impl McpServer {
         // is cooperative, and the client "MAY delete all state associated with
         // the task as soon as it sends a cancellation", so it cannot know the
         // work had already finished.
-        if self
-            .task_store
-            .cancel_task(&cancel_params.task_id)
-            .await
-            .is_none()
-        {
-            return JsonRpcResponse::error(
-                id,
-                JsonRpcError::invalid_params(format!("Task not found: {}", cancel_params.task_id)),
-            );
+        //
+        // The task of somebody else is an unknown id too, and is left
+        // running.
+        let cancelled = match caller {
+            Some(caller) => self
+                .task_store
+                .cancel_task(caller, &cancel_params.task_id)
+                .await
+                .is_some(),
+            None => false,
+        };
+        if !cancelled {
+            return Err(ErrorData::invalid_params(
+                format!("Task not found: {}", cancel_params.task_id),
+                None,
+            ));
         }
 
-        JsonRpcResponse::success(id, json!({ "resultType": "complete" }))
+        Ok(())
     }
 
     // ========================================================================
     // Completions
     // ========================================================================
 
-    fn handle_completions_complete(
-        &self,
-        id: Option<Value>,
-        params: Option<Value>,
-    ) -> JsonRpcResponse {
+    fn handle_completions_complete(&self, params: Option<Value>) -> Answer<CompleteResult> {
         use crate::ports::CompletionProvider;
 
         let Some(params) = params else {
-            return JsonRpcResponse::error(id, JsonRpcError::invalid_params("Missing params"));
+            return Err(ErrorData::invalid_params("Missing params", None));
         };
 
         let complete_params: CompletionsCompleteParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(e) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JsonRpcError::invalid_params(format!("Invalid params: {e}")),
-                );
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid params: {e}"),
+                    None,
+                ));
             }
         };
 
         // We need a sync config snapshot for completion. Use try_read to avoid
         // blocking; if the config lock is held, return empty completions.
         let Ok(config) = self.config.try_read() else {
-            return JsonRpcResponse::success_or_serialize_error(
-                id,
-                &CompletionsCompleteResult {
-                    completion: CompletionResult {
-                        values: Vec::new(),
-                        total: None,
-                        has_more: None,
-                    },
+            return answer::answer(&CompletionsCompleteResult {
+                completion: CompletionResult {
+                    values: Vec::new(),
+                    total: None,
+                    has_more: None,
                 },
-            );
+            });
         };
 
         // Build a minimal ToolContext with just the config for completion lookups.
@@ -4219,16 +3145,31 @@ impl McpServer {
         let has_more = total > MAX_COMPLETIONS;
         let values: Vec<String> = values.into_iter().take(MAX_COMPLETIONS).collect();
 
-        JsonRpcResponse::success_or_serialize_error(
-            id,
-            &CompletionsCompleteResult {
-                completion: CompletionResult {
-                    values,
-                    total: Some(total),
-                    has_more: if has_more { Some(true) } else { None },
-                },
+        answer::answer(&CompletionsCompleteResult {
+            completion: CompletionResult {
+                values,
+                total: Some(total),
+                has_more: if has_more { Some(true) } else { None },
             },
-        )
+        })
+    }
+}
+
+/// Queue the state of a task for the client that started it.
+///
+/// Best effort: a full or closed channel loses the notification, and
+/// `tasks/get` answers the same state. A state that is not a task of the
+/// revision (a completed task without its result) is not sent at all.
+fn tell_of_task(outbox: &Outbox, params: &TaskNotificationParams) {
+    match notifications::task_status(params) {
+        Ok(notification) => {
+            let _ = outbox.try_send(notification);
+        }
+        Err(error) => warn!(
+            %error,
+            task = %params.task.task_id,
+            "the state of a task does not fit the protocol model; not notified"
+        ),
     }
 }
 
@@ -4255,42 +3196,41 @@ mod tests {
         AuditConfig, HttpTransportConfig, LimitsConfig, SecurityConfig, SessionConfig,
         SshConfigDiscovery, ToolGroupsConfig,
     };
+    use crate::mcp::notifications::Inbox;
+    use crate::mcp::request_meta::RequestMeta;
+    use crate::mcp::subscriptions::SubscriptionFilter;
 
-    /// The textual `[` guard in `parse_incoming` is now defence in depth, and
-    /// this test is what keeps it that way.
-    ///
-    /// It used to be the ONLY thing refusing a positional array: the derived
-    /// `Deserialize` for `JsonRpcMessage` filled the struct from a JSON
-    /// sequence by position, so the array below was a complete, dispatchable
-    /// `tools/call` on `ssh_exec` to anything that reached the type without
-    /// passing through this one function. Found by `fuzz_jsonrpc_parse`, and
-    /// closed by the hand-written `Deserialize` in `src/mcp/protocol.rs`.
-    ///
-    /// Both halves are asserted because they fail independently: the type
-    /// refuses the SHAPE, the guard answers `-32600` rather than `-32700`, and
-    /// a client told its JSON was malformed when it was not goes looking in
-    /// the wrong place.
-    #[test]
-    fn a_positional_array_is_refused_by_the_type_and_by_the_guard() {
-        const ARRAY: &str =
-            r#"["2.0",1,"tools/call",{"name":"ssh_exec","arguments":{"command":"id"}}]"#;
-
-        // What the TYPE does with it, guard bypassed. This is the assertion
-        // that used to read the other way round.
-        serde_json::from_str::<JsonRpcMessage>(ARRAY)
-            .expect_err("a sequence must not fill JsonRpcMessage by position");
-
-        // What the SERVER does with it: an invalid request, not a parse error.
-        let err = McpServer::parse_incoming(ARRAY).expect_err("the guard must refuse an array");
-        assert_eq!(err.code, -32600, "got: {err:?}");
-
-        // Leading whitespace does not slip past it.
-        McpServer::parse_incoming(&format!("  \n\t{ARRAY}"))
-            .expect_err("the guard trims before it looks");
-    }
-    use crate::mcp::transport::{SessionReader, SessionWriter};
+    use rmcp::model::ServerResult;
     use serde_json::json;
     use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    /// What a handler answered, as its client reads it: the JSON of its
+    /// result, or the error it refused the request with.
+    #[derive(Debug, Clone)]
+    struct Answered {
+        result: Option<Value>,
+        error: Option<ErrorData>,
+    }
+
+    fn answered<T: Serialize>(answer: Answer<T>) -> Answered {
+        match answer {
+            Ok(result) => Answered {
+                result: Some(serde_json::to_value(result).expect("a result is JSON")),
+                error: None,
+            },
+            Err(error) => Answered {
+                result: None,
+                error: Some(error),
+            },
+        }
+    }
+
+    /// As [`answered`], for a `tools/call`: its answer is one of three
+    /// results, and is read as the SDK writes whichever it is.
+    fn called(answer: Answer<CallToolResponse>) -> Answered {
+        answered(answer.map(ServerResult::from))
+    }
 
     /// Build the `Config` used by `create_test_server()`.
     ///
@@ -4304,7 +3244,7 @@ mod tests {
     /// progressive-listing test) can start from the same baseline and
     /// then flip a single field, instead of duplicating the whole
     /// struct literal.
-    fn test_config() -> Config {
+    pub(super) fn test_config() -> Config {
         Config {
             hosts: HashMap::new(),
             security: SecurityConfig::default(),
@@ -4325,51 +3265,13 @@ mod tests {
         }
     }
 
-    /// A session whose CURRENT request declares the tasks extension.
-    ///
-    /// Goes through `with_request_meta(RequestMeta::from_params(..))`, which
-    /// is exactly what `handle_request_with_cancel` does at the chokepoint —
-    /// so a test using this exercises the real capability seam instead of a
-    /// flag set by hand. Nothing here touches `session.caps`: the handshake
-    /// must not be able to grant this extension.
-    /// Params carrying the tasks-extension declaration the way a Modern
-    /// client sends it: inside this request's own `_meta`.
-    ///
-    /// Dispatcher-level tests must put it HERE rather than on the session,
-    /// because the chokepoint replaces the session's `request_meta` with
-    /// whatever it parses from the request it is handling. That is the whole
-    /// point of a per-request capability, and it makes these tests exercise
-    /// the real seam end to end.
-    /// The MINIMAL conforming envelope: capabilities declared, none supported.
-    ///
-    /// C3 refuses any request whose `_meta.clientCapabilities` is absent, so a
-    /// dispatcher-level test that is not ABOUT the envelope has to carry one.
-    /// `{}` is the smallest conforming value and asserts nothing about what
-    /// the client supports, which is what keeps these tests testing DISPATCH
-    /// rather than accidentally testing capability negotiation.
-    ///
-    /// Deliberately not a bare constant: `params["_meta"] = ..` lets a test
-    /// keep whatever real params it needs and add only the envelope.
-    /// Params carrying a complete, minimal `_meta` envelope: both keys the
-    /// per-request protocol fields table marks `Required: Yes`, and nothing
-    /// else. `clientCapabilities: {}` declares no capabilities — an
-    /// authoritative declaration, not an omission.
-    fn params_declaring_nothing(mut params: Value) -> Value {
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {}
-        });
-        params
-    }
-
-    fn params_declaring_tasks(mut params: Value) -> Value {
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {
-                "extensions": { "io.modelcontextprotocol/tasks": {} }
-            }
-        });
-        params
+    /// A subscription to the updates of one resource, as an accepted
+    /// `subscriptions/listen` registers it (`sdk::BridgeHandler::listen`).
+    fn watching(uri: &str) -> SubscriptionFilter {
+        SubscriptionFilter {
+            resource_subscriptions: vec![uri.to_owned()],
+            ..SubscriptionFilter::default()
+        }
     }
 
     /// A session scoped to a request declaring exactly `caps`.
@@ -4383,36 +3285,20 @@ mod tests {
     /// That is why this builds the context from params instead of mutating
     /// one after the fact — a test that mutated would be describing a
     /// lifetime the server no longer has.
-    /// Params declaring `roots`, for tests that go through
-    /// `route_incoming_message`.
-    ///
-    /// Those tests CANNOT use [`session_declaring`]: the router scopes the
-    /// session to the message it is routing, replacing `request_meta`
-    /// wholesale, so a declaration parked on the session is discarded before
-    /// `supports_roots()` is asked. Declaring on the message is not a
-    /// workaround for that — it is the only place a Modern client ever
-    /// declares anything.
-    fn params_declaring_roots() -> Value {
-        json!({
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                "io.modelcontextprotocol/clientCapabilities": { "roots": {} }
-            }
-        })
-    }
-
-    fn session_declaring(caps: &Value) -> (SessionContext, mpsc::Receiver<WriterMessage>) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(64);
+    fn session_declaring(caps: &Value) -> (SessionContext, Inbox) {
+        let (tx, rx) = mpsc::channel(64);
         let params = json!({
             "_meta": { "io.modelcontextprotocol/clientCapabilities": caps }
         });
-        let session =
-            SessionContext::new(tx).with_request_meta(RequestMeta::from_params(Some(&params)));
+        let session = SessionContext::new(Principal::Stdio, tx)
+            .with_request_meta(RequestMeta::from_params(Some(&params)));
         (session, rx)
     }
 
-    fn session_declaring_tasks() -> (SessionContext, mpsc::Receiver<WriterMessage>) {
-        let (tx, rx) = mpsc::channel::<WriterMessage>(64);
+    /// A session whose request declares the tasks extension, the way a
+    /// client sends it: inside the request's own `_meta`.
+    fn session_declaring_tasks() -> (SessionContext, Inbox) {
+        let (tx, rx) = mpsc::channel(64);
         let params = json!({
             "_meta": {
                 "io.modelcontextprotocol/clientCapabilities": {
@@ -4420,225 +3306,14 @@ mod tests {
                 }
             }
         });
-        let session =
-            SessionContext::new(tx).with_request_meta(RequestMeta::from_params(Some(&params)));
+        let session = SessionContext::new(Principal::Stdio, tx)
+            .with_request_meta(RequestMeta::from_params(Some(&params)));
         (session, rx)
     }
 
-    fn create_test_server() -> McpServer {
+    pub(super) fn create_test_server() -> McpServer {
         let (server, _audit_task) = McpServer::new(test_config());
         server
-    }
-
-    // ================= in-memory session harness (G-1 / G-9) =================
-    //
-    // `serve_session`'s reader loop is one of two places the concurrency
-    // semaphore is taken (the other is the task worker spawned from
-    // `handle_tools_call_async`, G-9) — and the only one that also gates
-    // reading the client's *next* message, so a test that calls the
-    // handlers directly cannot see the reader-loop freeze at all. These
-    // two adapters let a test drive the real reader loop with a scripted
-    // message sequence and read back everything it writes.
-
-    /// Feeds `serve_session` a scripted sequence of client messages.
-    struct ChannelReader {
-        rx: mpsc::UnboundedReceiver<JsonRpcMessage>,
-    }
-
-    #[async_trait::async_trait]
-    impl SessionReader for ChannelReader {
-        async fn recv(&mut self) -> Option<std::result::Result<JsonRpcMessage, JsonRpcError>> {
-            self.rx.recv().await.map(Ok)
-        }
-    }
-
-    /// Collects everything the session writes back.
-    struct ChannelWriter {
-        tx: mpsc::UnboundedSender<WriterMessage>,
-    }
-
-    #[async_trait::async_trait]
-    impl SessionWriter for ChannelWriter {
-        async fn send(&mut self, msg: WriterMessage) -> crate::error::Result<()> {
-            let _ = self.tx.send(msg);
-            Ok(())
-        }
-    }
-
-    /// Build an in-memory `Session` plus the two ends used to drive it:
-    /// a sender that plays the client, and a receiver of server output.
-    fn in_memory_session() -> (
-        Session,
-        mpsc::UnboundedSender<JsonRpcMessage>,
-        mpsc::UnboundedReceiver<WriterMessage>,
-    ) {
-        let (client_tx, client_rx) = mpsc::unbounded_channel::<JsonRpcMessage>();
-        let (server_tx, server_rx) = mpsc::unbounded_channel::<WriterMessage>();
-        let session = Session {
-            reader: Box::new(ChannelReader { rx: client_rx }),
-            writer: Box::new(ChannelWriter { tx: server_tx }),
-        };
-        (session, client_tx, server_rx)
-    }
-
-    /// One JSON-RPC request, shaped exactly as a reader hands it to the loop.
-    fn client_request(id: i64, method: &str, params: Option<Value>) -> JsonRpcMessage {
-        JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(id)),
-            method: Some(method.to_string()),
-            params,
-            result: None,
-            error: None,
-        }
-    }
-
-    /// G-1 regression, straight from the audit's own reproduction.
-    ///
-    /// `tasks/result` used to be a long poll that took a permit from
-    /// `limits.max_concurrent_commands` (default 5) INSIDE the reader loop,
-    /// so N parked polls froze the entire session: the loop blocks on
-    /// `acquire_owned()` before it spawns the handler, so the client's next
-    /// message is never read. The audit measured the boundary exactly —
-    /// N=4 still answered the probe, N=5 answered neither the probe nor
-    /// `tasks/cancel` (the one call that could have released the polls),
-    /// and it was still dead 208 s later.
-    ///
-    /// 3.0.0 deletes the long poll — and then the method: MCP 2026-07-28 has
-    /// no `tasks/result` at all, and `tasks/get` is a non-blocking snapshot.
-    /// The original reproduction (many never-completing tasks, each held open
-    /// by a blocking poll) can no longer be built.
-    ///
-    /// The exemption this guards, `is_concurrency_exempt`, survives both
-    /// changes and is still load-bearing — it keys on the method PREFIX, so
-    /// what needs proving is that `tasks/*` never reaches `acquire_owned()`
-    /// at all. That matters more now, not less: task workers legitimately
-    /// hold every permit during normal operation, so a full semaphore is
-    /// the busy state, not a fault. This re-anchors the original shape onto
-    /// the surviving methods — N `tasks/get` polls at and past the
-    /// concurrency limit (5), with every permit held by an entirely separate
-    /// mechanism, plus a `tasks/cancel`. All must still answer.
-    ///
-    /// The probe is `tasks/cancel` rather than `ping` because 2026-07-28
-    /// deleted `ping`, and `is_concurrency_exempt` no longer matches it —
-    /// a deleted method would be answered `-32601` and would prove the
-    /// reader loop is alive but say nothing about the exemption. It is also
-    /// the audit's own named victim: `tasks/cancel` was the one request
-    /// that could have released the parked polls, and could not be read.
-    ///
-    /// The other cluster's re-anchoring of this same test (a walk over
-    /// N = 1..6 parked polls) could not be carried across: it parks on
-    /// `tasks/result`, calls `create_task(Some(600_000))` and probes with
-    /// `tasks/list`, and 3.0.0 deleted all three. Holding the semaphore
-    /// directly reproduces the same full-semaphore state without them.
-    ///
-    /// This is the ONLY execution coverage of `is_concurrency_exempt`;
-    /// deleting it would leave the exemption pinned by nothing.
-    #[tokio::test]
-    async fn control_plane_survives_a_full_concurrency_semaphore() {
-        let server = Arc::new(create_test_server());
-        assert_eq!(
-            server.concurrent_limit.available_permits(),
-            5,
-            "fixture must keep the default max_concurrent_commands"
-        );
-
-        // Hold every permit: no ordinary (non-exempt) command may run.
-        let permits = Arc::clone(&server.concurrent_limit)
-            .acquire_many_owned(5)
-            .await
-            .unwrap();
-
-        // 6 tasks, one past the 5-permit limit — the same "at and past"
-        // shape the original `parked_polls` table walked.
-        let mut task_ids = Vec::new();
-        for _ in 0..6 {
-            let (task_id, _cancel) = server.task_store.create_task().await.unwrap();
-            task_ids.push(task_id);
-        }
-
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        let mut expected_ids: std::collections::HashSet<Option<Value>> =
-            std::collections::HashSet::new();
-        for (i, task_id) in task_ids.iter().enumerate() {
-            let id = i64::try_from(i).unwrap();
-            client_tx
-                .send(client_request(
-                    id,
-                    "tasks/get",
-                    // The envelope is not decoration here: `tasks/get` is
-                    // capability-gated per request, so without it these polls
-                    // would be answered with `-32021` and the test would be
-                    // measuring the gate instead of the semaphore.
-                    Some(json!({
-                        "taskId": task_id,
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                            "io.modelcontextprotocol/clientCapabilities": {
-                                "extensions": { "io.modelcontextprotocol/tasks": {} }
-                            }
-                        }
-                    })),
-                ))
-                .unwrap();
-            expected_ids.insert(Some(json!(id)));
-        }
-        // The probe: a DIFFERENT exempt method, sent after the polls, so
-        // this proves the exemption is prefix-wide and the reader loop is
-        // still consuming new messages -- not merely that six identical
-        // requests queued before the semaphore filled.
-        client_tx
-            .send(client_request(
-                9999,
-                "tasks/cancel",
-                Some(json!({
-                    "taskId": task_ids[0],
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-                        "io.modelcontextprotocol/clientCapabilities": {
-                            "extensions": { "io.modelcontextprotocol/tasks": {} }
-                        }
-                    }
-                })),
-            ))
-            .unwrap();
-        expected_ids.insert(Some(json!(9999)));
-
-        let mut answered = std::collections::HashSet::new();
-        while answered.len() < expected_ids.len() {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "session froze with every concurrency permit held: only answered \
-                         {answered:?} of {expected_ids:?} so far"
-                    )
-                })
-                .expect("session writer channel closed");
-
-            match msg {
-                WriterMessage::Response(response) => {
-                    assert!(response.error.is_none(), "unexpected error: {response:?}");
-                    answered.insert(response.id.clone());
-                }
-                WriterMessage::Notification(_) => {
-                    panic!("expected a response, got a notification")
-                }
-            }
-        }
-
-        assert_eq!(
-            answered, expected_ids,
-            "every tasks/get poll and the tasks/cancel probe must all be answered \
-             despite every concurrency permit being held"
-        );
-
-        drop(permits);
-        serve.abort();
     }
 
     /// `spawn_cleanup_tasks` must actually spawn one loop per expiring
@@ -4710,7 +3385,7 @@ mod tests {
     #[tokio::test]
     async fn test_resources_capability_advertises_subscribe() {
         let server = create_test_server();
-        let response = server.handle_discover(Some(json!(1)), None).await;
+        let response = answered(server.handle_discover(None).await);
 
         assert!(response.error.is_none());
         let result = response.result.expect("server/discover result");
@@ -4728,159 +3403,16 @@ mod tests {
         );
 
         // The producer the flag promises, exercised end to end.
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(2)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(watching("history://recent"), tx);
         server.history.record_success("host", "uptime", 0, 5);
         let mut last_revision: u64 = 0;
         assert_eq!(
             watch_once(&server.subscriptions, &server.history, &mut last_revision),
             1,
             "resources.subscribe: true must be backed by a producer that fires"
-        );
-    }
-
-    /// A Legacy client that still opens with `initialize` gets `-32022` with
-    /// the supported-version list — not `-32601`, and not a fake handshake.
-    ///
-    /// The arm exists at all because of the 2026-07-28 client-side probe
-    /// (`/specification/2026-07-28/basic/transports/stdio`, "Backward
-    /// Compatibility"): a dual-era client sends `server/discover` first, and
-    /// reads "discovery result = modern", "specific modern protocol error =
-    /// modern but wrong version", "anything else = legacy". A Legacy-only
-    /// client never probes; `-32022` is the only response that tells it which
-    /// revision would have worked.
-    #[tokio::test]
-    async fn test_legacy_initialize_returns_unsupported_protocol_version() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {"elicitation": {}},
-                "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none(), "initialize must not succeed");
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
-        assert_eq!(error.message, "Unsupported protocol version");
-
-        let data = error.data.expect("data payload");
-        assert_eq!(data["supported"], json!(["2026-07-28"]));
-        assert_eq!(data["requested"], json!("2025-11-25"));
-    }
-
-    /// Malformed `initialize` params must not change the answer. The handler
-    /// reads `protocolVersion` straight off the raw `Value`, so a payload that
-    /// would fail `InitializeParams` deserialization still round-trips the
-    /// requested version back to the client.
-    #[tokio::test]
-    async fn test_legacy_initialize_malformed_params_still_echoes_version() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(2)),
-            method: "initialize".to_string(),
-            // No clientInfo, no capabilities — `InitializeParams` cannot parse
-            // this, but `protocolVersion` is still right there.
-            params: Some(json!({"protocolVersion": "2024-11-05"})),
-        };
-
-        let response = server.handle_request(request).await;
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
-        assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
-    }
-
-    /// No params at all: still `-32022`, with an empty `requested`.
-    #[tokio::test]
-    async fn test_legacy_initialize_without_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(3)),
-            method: "initialize".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        let error = response.error.expect("initialize must return an error");
-        assert_eq!(error.code, -32022);
-        assert_eq!(error.data.unwrap()["requested"], json!(""));
-    }
-
-    /// `initialize` must mutate nothing. Before 3.0.0 it wrote three
-    /// `SessionCapabilities` `AtomicBool`s, the per-session
-    /// `runtime_max_output` slot, and a server-wide `client_info` — a Legacy
-    /// client could therefore hand itself elicitation rights through a
-    /// handshake this server no longer honors.
-    ///
-    /// Only the capability flags are asserted here because they are all that
-    /// still exists to assert. `McpServer::client_info` was deleted once this
-    /// arm stopped writing it: Modern carries `clientInfo` per request in the
-    /// `_meta` envelope (`RequestMeta::client_info`), so a server-wide "the
-    /// client" is meaningless for a stateless server serving concurrent
-    /// sessions. That guarantee is now structural — there is no field left to
-    /// record an identity into — which is stronger than this test was.
-    #[tokio::test]
-    async fn test_legacy_initialize_mutates_no_handshake_state() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session = SessionContext::new(tx);
-
-        assert!(!session.supports_elicitation());
-        assert!(!session.supports_roots());
-        assert!(!session.supports_sampling());
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(4)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {
-                    "elicitation": {},
-                    "sampling": {},
-                    "roots": {"listChanged": true}
-                },
-                "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        assert_eq!(response.error.expect("must error").code, -32022);
-        assert!(
-            !session.supports_elicitation(),
-            "a rejected handshake granted elicitation"
-        );
-        assert!(
-            !session.supports_roots(),
-            "a rejected handshake granted roots"
-        );
-        assert!(
-            !session.supports_sampling(),
-            "a rejected handshake granted sampling"
         );
     }
 
@@ -4909,12 +3441,9 @@ mod tests {
     #[tokio::test]
     async fn test_server_discover_full_wire_shape() {
         let server = create_test_server();
-        let response = server
-            .handle_discover(Some(json!("discover-1")), None)
-            .await;
+        let response = answered(server.handle_discover(None).await);
 
         assert!(response.error.is_none(), "server/discover must not error");
-        assert_eq!(response.id, Some(json!("discover-1")));
         let result = response
             .result
             .expect("server/discover must return a result");
@@ -5017,9 +3546,7 @@ mod tests {
         );
 
         // Reason 1, continued: the actual wire value really is "private".
-        let result = server
-            .handle_discover(Some(json!(1)), None)
-            .await
+        let result = answered(server.handle_discover(None).await)
             .result
             .expect("server/discover must return a result");
         assert_eq!(result["cacheScope"], "private");
@@ -5068,42 +3595,11 @@ rbac:
         );
     }
 
-    /// `server/discover` must be reachable through the public dispatcher, not
-    /// just as a direct method call.
-    #[tokio::test]
-    async fn test_server_discover_is_routed() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: "server/discover".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(
-            response.error.is_none(),
-            "server/discover fell through to -32601: {:?}",
-            response.error
-        );
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
-    }
-
     #[tokio::test]
     async fn test_handle_tools_list_returns_all_registered_tools() {
         let server = create_test_server();
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5123,7 +3619,7 @@ rbac:
     async fn test_handle_tools_list_tools_have_required_fields() {
         let server = create_test_server();
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
@@ -5139,13 +3635,11 @@ rbac:
     async fn test_handle_tools_call_missing_params() {
         let server = create_test_server();
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), None, None, None)
-            .await;
+        let response = called(server.handle_tools_call(None, None, None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
         assert!(error.message.contains("Missing"));
     }
 
@@ -5156,13 +3650,11 @@ rbac:
             "invalid": "structure"
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
     }
 
     #[tokio::test]
@@ -5173,9 +3665,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // A name that is not in the registry is an invalid `name` PARAMETER,
         // so it is a JSON-RPC error, not a tool result. The previous comment
@@ -5184,7 +3674,7 @@ rbac:
         let error = response
             .error
             .expect("an unknown tool must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("nonexistent_tool"),
             "error must name the unknown tool, got: {}",
@@ -5217,8 +3707,8 @@ rbac:
         };
         config.security.require_elicitation_on_destructive = true;
         let (server, _task) = McpServer::new(config);
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false.
 
         // ssh_cron_remove is annotated destructive
@@ -5226,9 +3716,11 @@ rbac:
             "name": "ssh_cron_remove",
             "arguments": {"host": "prod", "name": "backup"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5243,7 +3735,7 @@ rbac:
     #[tokio::test]
     async fn test_tools_list_surfaces_meta_tools() {
         let server = create_test_server();
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
         let tools = response.result.unwrap()["tools"]
             .as_array()
             .cloned()
@@ -5265,7 +3757,7 @@ rbac:
         config.tool_groups.listing = crate::config::types::ToolListingMode::Progressive;
         let (server, _audit) = McpServer::new(config);
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
         let tools = response.result.unwrap()["tools"]
             .as_array()
             .cloned()
@@ -5290,9 +3782,7 @@ rbac:
             "name": super::super::meta_tools::LIST_TOOL_GROUPS,
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -5307,9 +3797,7 @@ rbac:
             "name": super::super::meta_tools::SEARCH_TOOLS,
             "arguments": {"query": "docker", "limit": 3}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -5322,7 +3810,7 @@ rbac:
     async fn test_tools_call_dispatches_describe_tool() {
         let server = create_test_server();
         // First find a real tool via list
-        let list_response = server.handle_tools_list(Some(json!(1)), None).await;
+        let list_response = answered(server.handle_tools_list(None).await);
         let first_real = list_response.result.unwrap()["tools"]
             .as_array()
             .unwrap()
@@ -5343,9 +3831,7 @@ rbac:
             "name": super::super::meta_tools::DESCRIBE_TOOL,
             "arguments": {"name": first_real}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
         let result = response.result.unwrap();
         assert_ne!(result["isError"].as_bool(), Some(true));
         let structured = &result["structuredContent"];
@@ -5361,9 +3847,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": super::super::meta_tools::LIST_TOOL_GROUPS}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -5397,9 +3881,11 @@ rbac:
                 "arguments": {"host": "nowhere"}
             }
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(promoted), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(promoted), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.expect("task handle");
         assert_eq!(result["resultType"], "task");
@@ -5409,9 +3895,11 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": "ssh_status", "arguments": {}}
         });
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(plain), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(plain), None, Some(&session))
+                .await,
+        );
         let result = response.result.expect("synchronous result");
         assert_eq!(
             result["resultType"], "complete",
@@ -5428,9 +3916,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         let result = response.result.unwrap();
         assert!(result["isError"].as_bool().unwrap_or(false));
@@ -5445,9 +3931,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": "ssh_does_not_exist"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Normal unknown-tool error path — proves the rewrite fell through
         // to the registry rather than being swallowed by a meta branch. Since
@@ -5458,7 +3942,7 @@ rbac:
         // reach the registry with `mcp_call_tool` as the name and still
         // fail with -32602, but wouldn't mention `ssh_does_not_exist`.
         let error = response.error.expect("unknown inner tool must be -32602");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("ssh_does_not_exist"),
             "must name the inner tool the rewrite dispatched to, got: {}",
@@ -5478,9 +3962,7 @@ rbac:
             "name": super::super::meta_tools::CALL_TOOL,
             "arguments": {"name": super::super::meta_tools::CALL_TOOL}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Since G-22, an unknown tool (including this self-reference falling
         // through to the registry) is a JSON-RPC error, not an isError
@@ -5488,12 +3970,24 @@ rbac:
         let error = response
             .error
             .expect("self-reference must not recurse, must fail as unknown tool");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.to_lowercase().contains("unknown tool"),
             "got: {}",
             error.message
         );
+    }
+
+    /// The policy the gate reads, and `http::serve` before it starts, is the
+    /// one in the config.
+    #[tokio::test]
+    async fn destructive_confirmation_required_follows_the_config() {
+        for required in [true, false] {
+            let mut config = test_config();
+            config.security.require_elicitation_on_destructive = required;
+            let (server, _audit_task) = McpServer::new(config);
+            assert_eq!(server.destructive_confirmation_required().await, required);
+        }
     }
 
     #[tokio::test]
@@ -5504,17 +3998,19 @@ rbac:
         // advertise elicitation MUST be rejected by the gate before
         // execution.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse.
         let params = json!({
             "name": "ssh_cron_remove",
             "arguments": {"host": "nonexistent", "name": "x"}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
         let result = response.result.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
@@ -5581,7 +4077,7 @@ rbac:
             // the timeout is the "did not panic" success path.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(300),
-                server.handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx)),
+                server.handle_tools_call(Some(params), None, Some(&session_ctx)),
             )
             .await;
         }
@@ -5643,6 +4139,73 @@ rbac:
         assert_eq!(sealed.into_result().remote_exit_code, None);
     }
 
+    /// The session of a request of `principal`, whose notifications nobody
+    /// reads.
+    fn session_of(principal: Principal) -> SessionContext {
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        SessionContext::new(principal, tx)
+    }
+
+    /// The principal the tests that are not about the caller work as.
+    fn the_caller() -> Principal {
+        Principal::Peer { uid: 1000 }
+    }
+
+    fn somebody_else() -> Principal {
+        Principal::Peer { uid: 1001 }
+    }
+
+    /// What a summary asks of its client is answered as it was recorded:
+    /// the request to sample is one the model of the SDK holds whole
+    /// (`answer` fails otherwise, where tests run) and writes unchanged.
+    #[tokio::test]
+    async fn a_lifted_summary_request_is_answered_as_it_was_recorded() {
+        let server = create_test_server();
+        let mut ctx = server.create_tool_context_for_test(None).await;
+        ctx.client_supports_sampling = true;
+        ctx.request_summary("Summarise", "disk 91% full", 128);
+
+        let call = summarising_call();
+        let digest = params_digest(&json!({
+            "name": call.name, "arguments": call.arguments
+        }));
+        let session = session_of(the_caller());
+        let asking = server
+            .seal_for_input(
+                &ctx,
+                &call.name,
+                &digest,
+                Some(&session),
+                &finished_result(),
+            )
+            .expect("a recorded request must be lifted");
+        let state = asking.request_state.clone().expect("the sealed result");
+
+        let result = called(answer::input_required(&asking))
+            .result
+            .expect("a result");
+
+        assert_eq!(result["resultType"], "input_required", "{result}");
+        assert_eq!(result["requestState"], json!(state), "{result}");
+        assert_eq!(
+            result["inputRequests"],
+            json!({
+                "sample_0": {
+                    "method": "sampling/createMessage",
+                    "params": {
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": "disk 91% full" },
+                        }],
+                        "systemPrompt": "Summarise",
+                        "maxTokens": 128,
+                    },
+                },
+            }),
+            "{result}"
+        );
+    }
+
     /// A recorded request is lifted into an `input_required` carrying the
     /// finished result sealed in its state.
     #[tokio::test]
@@ -5656,8 +4219,15 @@ rbac:
         let digest = params_digest(&json!({
             "name": call.name, "arguments": call.arguments
         }));
+        let session = session_of(the_caller());
         let asking = server
-            .seal_for_input(&ctx, &call.name, &digest, None, &finished_result())
+            .seal_for_input(
+                &ctx,
+                &call.name,
+                &digest,
+                Some(&session),
+                &finished_result(),
+            )
             .expect("a recorded request must be lifted");
 
         assert_eq!(
@@ -5666,7 +4236,42 @@ rbac:
         );
         let requests = asking.input_requests.expect("the recorded request");
         assert_eq!(requests["sample_0"]["method"], "sampling/createMessage");
-        assert!(asking.request_state.is_some());
+        let state = asking.request_state.expect("the sealed result");
+
+        // The state is its caller's: it verifies for them and for nobody
+        // else.
+        let verify = |principal: &Principal| {
+            server
+                .request_state
+                .verify(&state, &principal.binding(), "tools/call", &digest)
+        };
+        assert!(verify(&the_caller()).is_ok());
+        assert_eq!(verify(&somebody_else()), Err(StateError::WrongPrincipal));
+    }
+
+    /// A request with no session has no caller a state could be issued to:
+    /// nothing is sealed for it, and its result goes out as it is.
+    #[tokio::test]
+    async fn a_result_is_sealed_for_the_caller_of_a_session_only() {
+        let server = create_test_server();
+        let mut ctx = server.create_tool_context_for_test(None).await;
+        ctx.client_supports_sampling = true;
+        ctx.request_summary("Summarise", "disk 91% full", 128);
+
+        let call = summarising_call();
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", None, &finished_result())
+                .is_none()
+        );
+        // The control: what was recorded is still there, and is lifted for a
+        // caller.
+        let session = session_of(the_caller());
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
+                .is_some()
+        );
     }
 
     /// Nothing recorded, nothing lifted: the ordinary result goes out.
@@ -5675,9 +4280,10 @@ rbac:
         let server = create_test_server();
         let ctx = server.create_tool_context_for_test(None).await;
         let call = summarising_call();
+        let session = session_of(the_caller());
         assert!(
             server
-                .seal_for_input(&ctx, &call.name, "d", None, &finished_result())
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
                 .is_none()
         );
     }
@@ -5694,11 +4300,19 @@ rbac:
 
         let huge = ToolCallResult::text("y".repeat(McpServer::MAX_SEALED_RESULT_BYTES + 1));
         let call = summarising_call();
+        let session = session_of(the_caller());
         assert!(
             server
-                .seal_for_input(&ctx, &call.name, "d", None, &huge)
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &huge)
                 .is_none(),
             "a result over the cap must fall back to no summary"
+        );
+        // The control: under the cap, that call of that caller is sealed.
+        ctx.request_summary("Summarise", "x", 128);
+        assert!(
+            server
+                .seal_for_input(&ctx, &call.name, "d", Some(&session), &finished_result())
+                .is_some()
         );
     }
 
@@ -5713,7 +4327,7 @@ rbac:
             "name": call.name, "arguments": call.arguments
         }));
         let state = server.request_state.issue(
-            "",
+            &the_caller().binding(),
             "tools/call",
             &digest,
             json!({ "result": SealedResult::of(&finished_result()) }),
@@ -5726,7 +4340,8 @@ rbac:
                 .unwrap(),
         );
 
-        let SealedResume::Done(result) = server.resume_sealed_result(&call, None) else {
+        let session = session_of(the_caller());
+        let SealedResume::Done(result) = server.resume_sealed_result(&call, Some(&session)) else {
             panic!("a sealed retry must be answered from its state");
         };
         let ToolContent::Text { text } = &result.content[0] else {
@@ -5756,10 +4371,71 @@ rbac:
                 .cloned()
                 .unwrap(),
         );
+        let session = session_of(the_caller());
+        assert!(matches!(
+            server.resume_sealed_result(&call, Some(&session)),
+            SealedResume::None
+        ));
+    }
+
+    /// A sealed result is its caller's. The state that answers their retry
+    /// answers nobody else's: another caller presenting it, with the same
+    /// call and the same answer, is refused, and a request with no session
+    /// is left to the gate, which refuses the state before any tool runs.
+    #[tokio::test]
+    async fn a_sealed_result_does_not_transfer_to_another_caller() {
+        let server = create_test_server();
+        let mut call = summarising_call();
+        let digest = params_digest(&json!({
+            "name": call.name, "arguments": call.arguments
+        }));
+        let state = server.request_state.issue(
+            &the_caller().binding(),
+            "tools/call",
+            &digest,
+            json!({ "result": SealedResult::of(&finished_result()) }),
+        );
+        call.request_state = Some(state);
+        call.input_responses = Some(
+            json!({ "sample_0": { "content": { "type": "text", "text": "x" } } })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+
+        for other in [
+            somebody_else(),
+            Principal::Peer { uid: 0 },
+            Principal::Stdio,
+            Principal::bearer("uid", "1000").unwrap(),
+        ] {
+            let session = session_of(other.clone());
+            assert!(
+                matches!(
+                    server.resume_sealed_result(&call, Some(&session)),
+                    SealedResume::BadState(_)
+                ),
+                "{other:?}"
+            );
+        }
+        // The control: its own caller is answered from it.
+        let session = session_of(the_caller());
+        assert!(matches!(
+            server.resume_sealed_result(&call, Some(&session)),
+            SealedResume::Done(_)
+        ));
+
+        // With no session there is nobody to check the state against.
         assert!(matches!(
             server.resume_sealed_result(&call, None),
             SealedResume::None
         ));
+        let ConfirmGate::BadState(message) =
+            server.check_destructive_elicitation(&call, None).await
+        else {
+            panic!("a state presented without a session must be refused");
+        };
+        assert_eq!(message, StateError::WrongPrincipal.client_message());
     }
 
     /// A sealed result cannot be moved to a different call: the state binds the
@@ -5773,7 +4449,7 @@ rbac:
             "name": origin.name, "arguments": origin.arguments
         }));
         let state = server.request_state.issue(
-            "",
+            &the_caller().binding(),
             "tools/call",
             &digest,
             json!({ "result": SealedResult::of(&finished_result()) }),
@@ -5792,8 +4468,9 @@ rbac:
                 .unwrap(),
         );
 
+        let session = session_of(the_caller());
         assert!(matches!(
-            server.resume_sealed_result(&elsewhere, None),
+            server.resume_sealed_result(&elsewhere, Some(&session)),
             SealedResume::BadState(_)
         ));
     }
@@ -5827,6 +4504,141 @@ rbac:
 
     fn ls_call(path: &str) -> Value {
         json!({ "name": "ssh_ls", "arguments": { "host": "no-such-host-xyz", "path": path } })
+    }
+
+    /// The text of a tool result, as its client reads it.
+    fn text_of(response: &Answered) -> String {
+        let result = response.result.as_ref().expect("a tool result");
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// A request with no session names no file of the machine that runs the
+    /// bridge, whatever tool of the registry it calls: it is refused before
+    /// its handler is reached, so nothing is run and nothing is written. A
+    /// tool that opens a port is refused for that first. The control is the
+    /// same call with a session, which reaches its handler.
+    #[tokio::test]
+    async fn no_tool_saves_its_output_for_a_request_with_no_session() {
+        let server = create_test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let call = |name: &str| {
+            json!({
+                "name": name,
+                "arguments": { "host": "no-such-host", "save_output": saved },
+            })
+        };
+
+        let names: Vec<String> = server
+            .registry
+            .list_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.len() > 400, "every group is enabled: {}", names.len());
+        for name in &names {
+            let response = called(server.handle_tools_call(Some(call(name)), None, None).await);
+            let text = text_of(&response);
+            assert_eq!(
+                response.result.as_ref().unwrap()["isError"],
+                json!(true),
+                "{name}"
+            );
+            let why = if super::super::local_paths::LOCAL_PORT_TOOLS
+                .iter()
+                .any(|(tool, _)| *tool == name.as_str())
+            {
+                "opens a port"
+            } else {
+                "names a file of the machine that runs the bridge"
+            };
+            assert!(
+                text.starts_with(&format!("`{name}` was not run: ")) && text.contains(why),
+                "{name}: {text}"
+            );
+        }
+        for (tool, _) in super::super::local_paths::LOCAL_PORT_TOOLS {
+            assert!(names.iter().any(|name| name == tool), "{tool} is listed");
+        }
+        assert!(!saved.exists(), "nothing is written for a refused call");
+
+        let session = session_of(the_caller());
+        let mut with_a_session = call("ssh_tail");
+        with_a_session["arguments"]["file"] = json!("/var/log/messages");
+        let response = called(
+            server
+                .handle_tools_call(Some(with_a_session), None, Some(&session))
+                .await,
+        );
+        let text = text_of(&response);
+        assert!(
+            !text.contains("was not run") && text.contains("no-such-host"),
+            "with a session the call reaches its handler, which knows no such host: {text}"
+        );
+    }
+
+    /// The dispatcher of the progressive listing carries the call of another
+    /// tool. The refusal reads the call it carries, by name and by position,
+    /// for a local file and for a port.
+    #[tokio::test]
+    async fn the_dispatcher_carries_no_local_file_past_the_refusal() {
+        let server = create_test_server();
+        for (inner, why) in [
+            (
+                json!({ "name": "ssh_upload", "arguments": {
+                    "host": "no-such-host",
+                    "local_path": "/etc/hostname",
+                    "remote_path": "/tmp/hostname",
+                }}),
+                "`local_path` names a file",
+            ),
+            (
+                json!({ "name": "ssh_tail", "arguments": {
+                    "host": "no-such-host",
+                    "file": "/var/log/messages",
+                    "save_output": "/tmp/saved",
+                }}),
+                "`save_output` names a file",
+            ),
+            (
+                json!({ "name": "ssh_tail", "arguments": ["no-such-host", "/var/log/messages"] }),
+                "are not a JSON object",
+            ),
+            (
+                json!({ "name": "ssh_tunnel_create", "arguments": {
+                    "host": "no-such-host",
+                    "local_port": 18022,
+                    "remote_port": 22,
+                }}),
+                "`local_port` opens a port",
+            ),
+        ] {
+            let params = json!({ "name": super::super::meta_tools::CALL_TOOL, "arguments": inner });
+            let response = called(
+                server
+                    .handle_tools_call(Some(params.clone()), None, None)
+                    .await,
+            );
+            let text = text_of(&response);
+            assert!(
+                text.contains("was not run") && text.contains(why),
+                "{params}: {text}"
+            );
+
+            let session = session_of(the_caller());
+            let response = called(
+                server
+                    .handle_tools_call(Some(params.clone()), None, Some(&session))
+                    .await,
+            );
+            assert!(
+                !text_of(&response).contains("was not run"),
+                "with a session the call reaches its tool: {params}"
+            );
+        }
     }
 
     /// THE LIST IS THE CONTRACT. Every handler that calls
@@ -5880,11 +4692,13 @@ rbac:
             "arguments": { "host": "no-such-host-xyz", "path": "/etc/shadow" }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(call), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(call), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         assert_eq!(
@@ -5917,16 +4731,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         assert_eq!(
@@ -5945,16 +4756,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({}));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_ne!(result["resultType"], "input_required", "{result}");
     }
@@ -5967,16 +4775,17 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(json!({ "name": "ssh_status", "arguments": {} })),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(
+                    Some(json!({ "name": "ssh_status", "arguments": {} })),
+                    None,
+                    Some(&session),
+                )
+                .await,
+        )
+        .result
+        .expect("a result");
 
         assert_ne!(result["resultType"], "input_required", "{result}");
     }
@@ -5988,11 +4797,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let state = server
-            .handle_tools_call(Some(json!(1)), Some(ls_call("/etc")), None, Some(&session))
-            .await
-            .result
-            .expect("a result")["requestState"]
+        let state = called(
+            server
+                .handle_tools_call(Some(ls_call("/etc")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result")["requestState"]
             .as_str()
             .expect("a requestState")
             .to_string();
@@ -6003,11 +4814,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///srv/app" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.contains("outside declared workspace roots"),
@@ -6022,16 +4835,13 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {} }));
 
-        let state = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(ls_call("/srv/app/logs")),
-                None,
-                Some(&session),
-            )
-            .await
-            .result
-            .expect("a result")["requestState"]
+        let state = called(
+            server
+                .handle_tools_call(Some(ls_call("/srv/app/logs")), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result")["requestState"]
             .as_str()
             .expect("a requestState")
             .to_string();
@@ -6042,11 +4852,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///srv/app" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             !text.contains("outside declared workspace roots"),
@@ -6067,11 +4879,13 @@ rbac:
             "client_roots": { "roots": [{ "uri": "file:///" }] }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(forged), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(forged), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert_eq!(
             result["resultType"], "input_required",
             "an unsigned root set must be ignored and the client asked: {result}"
@@ -6085,17 +4899,10 @@ rbac:
         let server = server_with_all_groups();
         let (session, _rx) = session_declaring(&json!({ "roots": {}, "elicitation": {} }));
 
-        let result = server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(json!({
+        let result = called(server.handle_tools_call(Some(json!({
                     "name": "ssh_file_write",
                     "arguments": { "host": "no-such-host-xyz", "path": "/srv/app/x", "content": "hi" }
-                })),
-                None,
-                Some(&session),
-            )
-            .await
+                })), None, Some(&session)).await)
             .result
             .expect("a result");
 
@@ -6116,16 +4923,13 @@ rbac:
     }
 
     async fn first_pass(server: &McpServer, session: &SessionContext) -> Value {
-        server
-            .handle_tools_call(
-                Some(json!(1)),
-                Some(destructive_call()),
-                None,
-                Some(session),
-            )
-            .await
-            .result
-            .expect("an input_required result")
+        called(
+            server
+                .handle_tools_call(Some(destructive_call()), None, Some(session))
+                .await,
+        )
+        .result
+        .expect("an input_required result")
     }
 
     /// THE round trip, end to end. First call asks; the retry carrying the
@@ -6149,9 +4953,11 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.expect("a result");
         assert_ne!(
@@ -6183,11 +4989,13 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(forged), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(forged), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert_eq!(
             result["resultType"], "input_required",
             "an unsigned acceptance must be ignored and the user asked: {result}"
@@ -6208,12 +5016,14 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let error = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .error
-            .expect("a forged state must be refused");
-        assert_eq!(error.code, -32602, "{error:?}");
+        let error = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .error
+        .expect("a forged state must be refused");
+        assert_eq!(error.code.0, -32602, "{error:?}");
         assert!(error.message.contains("requestState"), "{}", error.message);
     }
 
@@ -6241,12 +5051,14 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": true } }
         });
 
-        let error = server
-            .handle_tools_call(Some(json!(2)), Some(elsewhere), None, Some(&session))
-            .await
-            .error
-            .expect("a state presented on another call must be refused");
-        assert_eq!(error.code, -32602, "{error:?}");
+        let error = called(
+            server
+                .handle_tools_call(Some(elsewhere), None, Some(&session))
+                .await,
+        )
+        .error
+        .expect("a state presented on another call must be refused");
+        assert_eq!(error.code.0, -32602, "{error:?}");
     }
 
     /// An ACCEPTED form with the box left unticked is not consent. Reading only
@@ -6267,11 +5079,13 @@ rbac:
             "confirm_destructive": { "action": "accept", "content": { "confirm": false } }
         });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert!(result["isError"].as_bool().unwrap_or(false), "{result}");
     }
 
@@ -6290,11 +5104,13 @@ rbac:
         retry["requestState"] = json!(state);
         retry["inputResponses"] = json!({ "confirm_destructive": { "action": "decline" } });
 
-        let result = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await
-            .result
-            .expect("a result");
+        let result = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        )
+        .result
+        .expect("a result");
         assert!(result["isError"].as_bool().unwrap_or(false), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("declined"), "{text}");
@@ -6319,9 +5135,11 @@ rbac:
         // Valid state, and answers for a key we never asked about.
         retry["inputResponses"] = json!({ "something_else": { "action": "accept" } });
 
-        let response = server
-            .handle_tools_call(Some(json!(2)), Some(retry), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(retry), None, Some(&session))
+                .await,
+        );
         assert!(response.error.is_none(), "{:?}", response.error);
         assert_eq!(
             response.result.expect("a result")["resultType"],
@@ -6361,7 +5179,7 @@ rbac:
         //
         // Read out of the RESULT now, not off the notification channel. Under
         // MRTR the prompt is returned rather than sent, so a test that waited
-        // for a `WriterMessage::Request` would wait forever — and the bound it
+        // for a request on that channel would wait forever — and the bound it
         // guards is unchanged.
         let server = create_test_server();
         let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
@@ -6374,11 +5192,13 @@ rbac:
                 "command": "a".repeat(50_000),
             }
         });
-        let result = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await
-            .result
-            .expect("an input_required result");
+        let result = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        )
+        .result
+        .expect("an input_required result");
 
         assert_eq!(result["resultType"], "input_required", "{result}");
         let message = result["inputRequests"]["confirm_destructive"]["params"]["message"]
@@ -6399,8 +5219,8 @@ rbac:
         // is reached VIA mcp_call_tool, the gate still blocks it if the session
         // lacks elicitation support.
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
         // session_ctx.supports_elicitation() defaults to false —
         // the gate should refuse, even through the dispatcher.
         let params = json!({
@@ -6410,109 +5230,16 @@ rbac:
                 "arguments": {"host": "nonexistent", "name": "x"}
             }
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
         let result = response.result.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.contains("did not declare the `elicitation` capability"),
             "gate must fire on inner tool after dispatcher rewrite: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_unknown_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "unknown/method".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32601); // Method not found
-        assert!(error.message.contains("unknown/method"));
-    }
-
-    /// Modern (2026-07-28) removed `ping`. It must now be an ordinary
-    /// unknown method, not a silent success.
-    #[tokio::test]
-    async fn test_ping_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(42)),
-            method: "ping".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none(), "ping must not succeed");
-        let error = response.error.expect("ping must return an error");
-        assert_eq!(error.code, -32601);
-        assert!(error.message.contains("ping"), "got: {}", error.message);
-        assert_eq!(response.id, Some(json!(42)));
-    }
-
-    /// Modern (2026-07-28) removed root list-change notifications. The
-    /// method is now an unrecognised notification: dropped, no response,
-    /// and — critically — no `roots/list` round-trip, because the latch
-    /// from the first-request fetch is the only trigger left.
-    #[tokio::test]
-    async fn test_roots_list_changed_notification_is_inert() {
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(64);
-        let session_ctx = SessionContext::new(tx);
-        let message = super::super::protocol::JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/roots/list_changed".to_string()),
-            params: Some(params_declaring_roots()),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(routed.is_none(), "a notification is never dispatched");
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "roots/list_changed must not trigger a re-fetch in Modern"
-        );
-    }
-
-    /// `notifications/initialized` is no longer a special case: it is an
-    /// unknown notification, dropped without a response and without side
-    /// effects. This also carries the JSON-RPC 2.0 §4.1 guarantee that the
-    /// deleted `test_route_initialized_notification_emits_no_response`
-    /// used to hold — a notification never draws a response — because the
-    /// method now falls through to the generic no-`id` arm.
-    #[tokio::test]
-    async fn test_initialized_notification_is_no_longer_special_cased() {
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(64);
-        let session_ctx = SessionContext::new(tx);
-        let message = super::super::protocol::JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/initialized".to_string()),
-            params: Some(params_declaring_roots()),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(routed.is_none(), "a notification is never dispatched");
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "notifications/initialized must have no side effect in Modern"
         );
     }
 
@@ -6524,9 +5251,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6539,7 +5264,7 @@ rbac:
     #[test]
     fn test_handle_prompts_list_returns_all_prompts() {
         let server = create_test_server();
-        let response = server.handle_prompts_list(Some(json!(1)));
+        let response = answered(server.handle_prompts_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6563,7 +5288,7 @@ rbac:
     #[test]
     fn test_handle_prompts_list_prompts_have_required_fields() {
         let server = create_test_server();
-        let response = server.handle_prompts_list(Some(json!(1)));
+        let response = answered(server.handle_prompts_list());
 
         let result = response.result.unwrap();
         let prompts = result["prompts"].as_array().unwrap();
@@ -6587,9 +5312,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6613,47 +5336,32 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602); // Invalid params
+        assert_eq!(error.code.0, -32602); // Invalid params
         assert!(error.message.contains("nonexistent-prompt"));
     }
 
     #[tokio::test]
     async fn test_handle_prompts_get_missing_params() {
         let server = create_test_server();
-        let response = server.handle_prompts_get(Some(json!(1)), None).await;
+        let response = answered(server.handle_prompts_get(None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     // ============== Additional Tools Tests ==============
 
     #[tokio::test]
-    async fn test_tools_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_tools_list(None, None).await;
-
-        assert!(response.error.is_none());
-        // G-3: id-less messages never reach here from stdio any more; the
-        // response must still serialize `"id": null` rather than omit it.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    #[tokio::test]
     async fn test_tools_list_multiple_times() {
         let server = create_test_server();
 
-        let response1 = server.handle_tools_list(Some(json!(1)), None).await;
-        let response2 = server.handle_tools_list(Some(json!(2)), None).await;
+        let response1 = answered(server.handle_tools_list(None).await);
+        let response2 = answered(server.handle_tools_list(None).await);
 
         assert!(response1.error.is_none());
         assert!(response2.error.is_none());
@@ -6670,9 +5378,7 @@ rbac:
             "arguments": null
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Should succeed (null arguments treated as empty)
         assert!(response.error.is_none());
@@ -6686,9 +5392,7 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         // Empty name should result in tool not found. Since G-22, that is a
         // JSON-RPC -32602 error, not an isError tool result. -32602 alone
@@ -6696,7 +5400,7 @@ rbac:
         // an earlier param-shape rejection (also -32602) — the message
         // must say "Unknown tool" to prove it took the registry path.
         let error = response.error.expect("empty name must be -32602");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("Unknown tool"),
             "must reach the registry as an unknown tool, not an earlier param rejection, got: {}",
@@ -6725,14 +5429,12 @@ rbac:
             "name": "ssh_ad_domain_info",
             "arguments": {}
         });
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, None)
-            .await;
+        let response = called(server.handle_tools_call(Some(params), None, None).await);
 
         let error = response
             .error
             .expect("a disabled-group tool must still be -32602, not an isError result");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("active_directory"),
             "must name the group that gates it, got: {}",
@@ -6758,9 +5460,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6778,9 +5478,7 @@ rbac:
             }
         });
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_none());
     }
@@ -6790,9 +5488,7 @@ rbac:
         let server = create_test_server();
         let params = json!([1, 2, 3]); // Array instead of object
 
-        let response = server
-            .handle_prompts_get(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_prompts_get(Some(params)).await);
 
         assert!(response.error.is_some());
     }
@@ -6802,7 +5498,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_returns_array() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -6812,11 +5508,11 @@ rbac:
     #[tokio::test]
     async fn test_resources_read_missing_params() {
         let server = create_test_server();
-        let response = server.handle_resources_read(Some(json!(1)), None).await;
+        let response = answered(server.handle_resources_read(None).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     #[tokio::test]
@@ -6826,202 +5522,13 @@ rbac:
             "uri": "invalid://not-a-resource"
         });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         // Should return error for unknown resource type
         assert!(response.error.is_some());
     }
 
     // ============== Request Handling Tests ==============
-
-    #[tokio::test]
-    async fn test_handle_request_with_null_id() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: "tools/list".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-        // G-3: `handle_request` is a raw dispatch entry point and still
-        // answers. The filtering happens one layer up, in
-        // `route_incoming_message` — see
-        // `test_route_incoming_message_drops_unhandled_notification`.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    // ============== Notification Routing (G-3) ==============
-
-    #[test]
-    fn test_route_incoming_message_drops_unhandled_notification() {
-        // JSON-RPC 2.0 §4.1: a Notification is a Request without `id` and
-        // the server MUST NOT reply to it. `notifications/progress` is the
-        // reachable case — a client reports progress against a
-        // server-issued progressToken and we used to answer it with a
-        // Response carrying no id at all.
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/progress".to_string()),
-            params: Some(json!({ "progressToken": "tok-1", "progress": 1 })),
-            result: None,
-            error: None,
-        };
-
-        let routed = McpServer::route_incoming_message(message, &session_ctx);
-        assert!(
-            routed.is_none(),
-            "a JSON-RPC notification must not be dispatched as a request"
-        );
-    }
-
-    #[test]
-    fn test_route_incoming_message_drops_unknown_method_notification() {
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: Some("notifications/something/we/do/not/know".to_string()),
-            params: None,
-            result: None,
-            error: None,
-        };
-
-        assert!(McpServer::route_incoming_message(message, &session_ctx).is_none());
-    }
-
-    #[test]
-    fn test_route_incoming_message_keeps_request_with_id() {
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let message = JsonRpcMessage {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: Some("ping".to_string()),
-            params: None,
-            result: None,
-            error: None,
-        };
-
-        // `ping` is deliberately a method Modern (2026-07-28) deleted:
-        // routing is method-agnostic, so an unknown method must still be
-        // dispatched — it is the DISPATCHER that answers -32601, not the
-        // router. See `test_ping_is_method_not_found` for the other half.
-        let routed =
-            McpServer::route_incoming_message(message, &session_ctx).expect("request must route");
-        assert_eq!(routed.method, "ping");
-        assert_eq!(routed.id, Some(json!(7)));
-    }
-
-    // ============== Cancelled-request suppression (G-17) ==============
-
-    #[test]
-    fn test_cancelled_response_is_not_written_back() {
-        // MCP: after receiving `notifications/cancelled`, the receiver
-        // SHOULD NOT send a result or an error for that request id — the
-        // client has already released it. We still BUILD the -32800
-        // envelope (HTTP has no cancellation notification path and needs a
-        // terminal answer); the stdio session just doesn't write it.
-        let cancelled = JsonRpcResponse::error(Some(json!(1)), JsonRpcError::cancelled(None));
-        assert!(!McpServer::should_send_response(&cancelled));
-    }
-
-    #[test]
-    fn test_non_cancelled_responses_are_written_back() {
-        let failed = JsonRpcResponse::error(Some(json!(2)), JsonRpcError::internal_error("boom"));
-        assert!(McpServer::should_send_response(&failed));
-
-        let bad_params =
-            JsonRpcResponse::error(Some(json!(3)), JsonRpcError::invalid_params("nope"));
-        assert!(McpServer::should_send_response(&bad_params));
-
-        let ok = JsonRpcResponse::success(Some(json!(4)), json!({}));
-        assert!(McpServer::should_send_response(&ok));
-    }
-
-    #[test]
-    fn test_should_write_back_requires_cancel_token_confirmation() {
-        // Fix-round hardening: `should_send_response` alone keys on the
-        // error CODE, which is correct today only because the sole
-        // producer of `CANCELLED_ERROR_CODE` is a per-request token fired
-        // by `notifications/cancelled`. `should_write_back` adds the
-        // second half of that assumption as an explicit, checked
-        // precondition — a future -32800 producer unrelated to a real
-        // cancellation must not be silently suppressed.
-        let cancelled = JsonRpcResponse::error(Some(json!(1)), JsonRpcError::cancelled(None));
-        assert!(
-            McpServer::should_write_back(&cancelled, false),
-            "must write back: the token was never actually cancelled"
-        );
-        assert!(
-            !McpServer::should_write_back(&cancelled, true),
-            "must suppress: this is a genuine cancellation"
-        );
-
-        let ok = JsonRpcResponse::success(Some(json!(2)), json!({}));
-        assert!(McpServer::should_write_back(&ok, true));
-        assert!(McpServer::should_write_back(&ok, false));
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_tools_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(99)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-        assert_eq!(response.id, Some(json!(99)));
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_prompts_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(100)),
-            method: "prompts/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_resources_list() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(101)),
-            method: "resources/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_none());
-    }
 
     // ============== Server Creation Tests ==============
 
@@ -7057,38 +5564,6 @@ rbac:
 
     // ============== Edge Cases ==============
 
-    #[tokio::test]
-    async fn test_handle_request_empty_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: String::new(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32601); // Method not found
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_unicode_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "方法/调用".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-    }
-
     // ============== Task Tests (MCP 2025-11-25+) ==============
 
     /// Inverts `test_tools_list_includes_execution_field`, which required
@@ -7111,7 +5586,7 @@ rbac:
     #[tokio::test]
     async fn tools_list_never_advertises_task_support() {
         let server = create_test_server();
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
+        let response = answered(server.handle_tools_list(None).await);
 
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().expect("a tools array");
@@ -8601,9 +7076,11 @@ rbac:
             "arguments": {}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8627,9 +7104,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8660,17 +7139,19 @@ rbac:
     #[tokio::test]
     async fn a_long_running_tool_stays_synchronous_for_a_non_declaring_client() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
+        let (tx, _rx) = mpsc::channel(8);
         // A session with NO envelope on this request: the non-declaring case.
-        let session = SessionContext::new(tx);
+        let session = SessionContext::new(Principal::Stdio, tx);
         let params = json!({
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8697,9 +7178,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session_ctx))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session_ctx))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8716,10 +7199,9 @@ rbac:
         while let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
         {
-            if let WriterMessage::Notification(n) = msg
-                && n.method == "notifications/tasks"
-            {
-                let params = n.params.expect("a task notification carries params");
+            let msg = notifications::wire(&msg);
+            if msg["method"] == "notifications/tasks" {
+                let params = &msg["params"];
                 if params["taskId"] == task_id.as_str() && params["status"] == "working" {
                     found_working = true;
                     break;
@@ -8757,14 +7239,16 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
 
         let error = response
             .error
             .expect("a tool that is not registered must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(error.message.contains("ssh_vuln_scan"));
     }
 
@@ -8778,9 +7262,11 @@ rbac:
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
         });
-        let call_response = server
-            .handle_tools_call(Some(json!(1)), Some(call_params), None, Some(&session))
-            .await;
+        let call_response = called(
+            server
+                .handle_tools_call(Some(call_params), None, Some(&session))
+                .await,
+        );
         let task_id = call_response.result.unwrap()["taskId"]
             .as_str()
             .unwrap()
@@ -8790,9 +7276,11 @@ rbac:
         let get_params = json!({"taskId": task_id});
         // Small delay to let the worker potentially finish
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let response = server
-            .handle_tasks_get(Some(json!(2)), Some(get_params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(get_params))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -8806,40 +7294,49 @@ rbac:
         let server = create_test_server();
         let params = json!({"taskId": "nonexistent-id"});
 
-        let response = server.handle_tasks_get(Some(json!(1)), Some(params)).await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     #[tokio::test]
     async fn test_tasks_cancel() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
         let params = json!({"taskId": task_id});
-        let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        // EMPTY ack plus the discriminator, and nothing else: `CancelTaskResult
-        // = Result`. The pre-3.0.0 handler echoed the whole `TaskInfo`, which
-        // invited clients to read a status the spec calls eventually
-        // consistent from the one response that cannot carry a fresh one.
-        assert_eq!(result["resultType"], "complete");
-        assert!(result.get("taskId").is_none(), "{result}");
-        assert!(result.get("status").is_none(), "{result}");
-        assert_eq!(
-            result.as_object().map(serde_json::Map::len),
-            Some(1),
-            "the ack carries exactly one key: {result}"
-        );
+        // EMPTY ack: `CancelTaskResult = Result`, so the handler answers
+        // nothing and the SDK writes the empty result (the discriminator and
+        // the name of the server; `sdk::tests` pins it on the wire). The
+        // pre-3.0.0 handler echoed the whole `TaskInfo`, which invited
+        // clients to read a status the spec calls eventually consistent from
+        // the one response that cannot carry a fresh one.
+        assert_eq!(response.result, Some(Value::Null));
 
         // The intent still took effect where it belongs.
         assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
+            server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap()
+                .status,
             crate::ports::protocol::TaskStatus::Cancelled
         );
     }
@@ -8849,15 +7346,17 @@ rbac:
         let server = create_test_server();
         let params = json!({"taskId": "no-such-task"});
 
-        let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         // The only case that is still an error, now that a terminal task is
         // acknowledged. `assert_eq!` on the code: `is_some()` would keep
         // passing if every cancel started erroring again.
         let error = response.error.expect("an unknown taskId is an error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(error.message.contains("no-such-task"), "{}", error.message);
     }
 
@@ -8866,14 +7365,12 @@ rbac:
         let server = create_test_server();
         let params = json!({ "cursor": "not-a-number" });
 
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         let error = response
             .error
             .expect("a non-numeric tools/list cursor must be a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("not-a-number"),
             "error must name the offending cursor, got: {}",
@@ -8890,9 +7387,11 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let call_response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let call_response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         // FLAT: taskId at the root of `result`, no nested `task` object.
         let task_id = call_response.result.unwrap()["taskId"]
             .as_str()
@@ -8902,9 +7401,11 @@ rbac:
         // Each call answers immediately; the CLIENT loops, not the server.
         let mut terminal = json!(null);
         for _ in 0..200 {
-            let response = server
-                .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
-                .await;
+            let response = answered(
+                server
+                    .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                    .await,
+            );
             assert!(response.error.is_none());
             let body = response.result.unwrap();
             // "complete" on EVERY turn, including while still `working`:
@@ -8925,8 +7426,13 @@ rbac:
             "worker never reached a terminal state within 2s"
         );
         assert_eq!(terminal["resultType"], "complete");
-        // `related-task` is gone: it was emitted only by `tasks/result`.
-        assert!(terminal.get("_meta").is_none());
+        // `related-task` is gone: it was emitted only by `tasks/result`. What
+        // `_meta` holds is the name of the server, as on every result.
+        let meta = terminal["_meta"].as_object().expect("a `_meta`");
+        assert_eq!(
+            meta.keys().collect::<Vec<_>>(),
+            [crate::mcp::request_meta::keys::SERVER_INFO]
+        );
 
         // The payload folded in from the deleted `tasks/result` — and the
         // correspondence the five `tasks/get` MUSTs demand: a completed task
@@ -8967,16 +7473,20 @@ rbac:
             "name": "ssh_vuln_scan",
             "arguments": {"host": "nowhere"}
         });
-        let call = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let call = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         let task_id = call.result.unwrap()["taskId"].as_str().unwrap().to_string();
 
         let mut body = json!(null);
         for _ in 0..200 {
-            let response = server
-                .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
-                .await;
+            let response = answered(
+                server
+                    .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                    .await,
+            );
             let snapshot = response.result.expect("tasks/get always answers");
             if snapshot["status"] != "working" {
                 body = snapshot;
@@ -9019,38 +7529,39 @@ rbac:
             "arguments": {"host": "nowhere"}
         });
 
-        let response = server
-            .handle_tools_call(Some(json!(1)), Some(params), None, Some(&session))
-            .await;
+        let response = called(
+            server
+                .handle_tools_call(Some(params), None, Some(&session))
+                .await,
+        );
         let task_id = response.result.unwrap()["taskId"]
             .as_str()
             .unwrap()
             .to_string();
 
         let mut terminal = None;
-        while let Ok(Some(msg)) =
+        while let Ok(Some(n)) =
             tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
         {
-            if let WriterMessage::Notification(n) = msg {
-                // MUST NOT, spec 5.14: progress is not supported on tasks at
-                // all. This cannot fire today — none of the three promoted
-                // tools calls `progress_reporter` — so it is a TRIPWIRE, not
-                // proof. The guarantee itself is structural: the progress
-                // token is not a parameter of `handle_tools_call_async`, and
-                // `ToolContext::progress_reporter` returns `None` without one.
-                // The tripwire is aimed at `ssh_runbook_execute`, which does
-                // report progress and is a candidate to join the list once the
-                // elicitation gate speaks MRTR.
-                assert_ne!(
-                    n.method, "notifications/progress",
-                    "progress MUST NOT be sent for a task"
-                );
-                if n.method == "notifications/tasks" {
-                    let params = n.params.expect("params");
-                    if params["taskId"] == task_id.as_str() && params["status"] != "working" {
-                        terminal = Some(params);
-                        break;
-                    }
+            // MUST NOT, spec 5.14: progress is not supported on tasks at
+            // all. This cannot fire today — none of the three promoted
+            // tools calls `progress_reporter` — so it is a TRIPWIRE, not
+            // proof. The guarantee itself is structural: the progress
+            // token is not a parameter of `handle_tools_call_async`, and
+            // `ToolContext::progress_reporter` returns `None` without one.
+            // The tripwire is aimed at `ssh_runbook_execute`, which does
+            // report progress and is a candidate to join the list once the
+            // elicitation gate speaks MRTR.
+            let n = notifications::wire(&n);
+            assert_ne!(
+                n["method"], "notifications/progress",
+                "progress MUST NOT be sent for a task"
+            );
+            if n["method"] == "notifications/tasks" {
+                let params = &n["params"];
+                if params["taskId"] == task_id.as_str() && params["status"] != "working" {
+                    terminal = Some(params.clone());
+                    break;
                 }
             }
         }
@@ -9072,14 +7583,20 @@ rbac:
         // is the executable half of that guarantee — the `include_str!`
         // guard in `task_store.rs` only pins a NAME.
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
-        let response = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            server.handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id}))),
-        )
-        .await
-        .expect("tasks/get must not block on a working task");
+        let response = answered(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                server.handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id}))),
+            )
+            .await
+            .expect("tasks/get must not block on a working task"),
+        );
 
         assert!(response.error.is_none());
         let body = response.result.unwrap();
@@ -9108,7 +7625,11 @@ rbac:
     /// afterwards would tell an operator the work never ran.
     async fn tasks_cancel_on_a_completed_task_is_acknowledged_not_refused() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -9117,18 +7638,22 @@ rbac:
             )
             .await;
 
-        let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(json!({"taskId": task_id})))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none(), "{:?}", response.error);
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
+        assert_eq!(response.result, Some(Value::Null), "an empty ack");
 
-        let snapshot = server
-            .handle_tasks_get(Some(json!(2)), Some(json!({"taskId": task_id})))
-            .await
-            .result
-            .expect("the task is still readable");
+        let snapshot = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        )
+        .result
+        .expect("the task is still readable");
         assert_eq!(
             snapshot["status"], "completed",
             "a late cancellation must not rewrite a finished task: {snapshot}"
@@ -9141,17 +7666,32 @@ rbac:
     /// client that deleted its state and re-sent cannot be punished for it.
     async fn tasks_cancel_is_idempotent() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-        server.task_store.cancel_task(&task_id).await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
+        server
+            .task_store
+            .cancel_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
 
-        let response = server
-            .handle_tasks_cancel(Some(json!(1)), Some(json!({"taskId": task_id})))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none(), "{:?}", response.error);
-        assert_eq!(response.result.unwrap()["resultType"], "complete");
+        assert_eq!(response.result, Some(Value::Null), "an empty ack");
         assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
+            server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap()
+                .status,
             crate::ports::protocol::TaskStatus::Cancelled
         );
     }
@@ -9159,7 +7699,11 @@ rbac:
     #[tokio::test]
     async fn test_tasks_get_on_completed_task() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -9169,7 +7713,11 @@ rbac:
             .await;
 
         let params = json!({"taskId": task_id});
-        let response = server.handle_tasks_get(Some(json!(1)), Some(params)).await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(params))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -9190,12 +7738,22 @@ rbac:
     #[tokio::test]
     async fn tasks_get_on_cancelled_carries_no_result() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-        server.task_store.cancel_task(&task_id).await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
+        server
+            .task_store
+            .cancel_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
 
-        let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id})))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         // A cancelled task is reported, not errored on.
         assert!(response.error.is_none());
@@ -9215,12 +7773,17 @@ rbac:
     #[tokio::test]
     async fn tasks_get_unknown_id_still_says_not_found() {
         let server = create_test_server();
-        let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": "no-such-task"})))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(
+                    Some(&Principal::Stdio),
+                    Some(json!({"taskId": "no-such-task"})),
+                )
+                .await,
+        );
 
         let error = response.error.expect("unknown task is an error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
         assert!(
             error.message.contains("Task not found"),
             "got: {}",
@@ -9259,16 +7822,18 @@ rbac:
         // `handle_tools_call`), it is never spawned itself. Wrap it in a
         // timeout so that misplacement fails as a readable assertion
         // instead of hanging the test (and CI) forever.
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            server.handle_tools_call(Some(json!(1)), Some(params), None, Some(&session)),
-        )
-        .await
-        .expect(
-            "handle_tools_call never returned — the concurrency permit is \
-             likely being acquired before tokio::spawn (in the dispatch \
-             path) instead of inside the spawned worker, so the enclosing \
-             request itself blocked on the permits this test is holding",
+        let response = called(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                server.handle_tools_call(Some(params), None, Some(&session)),
+            )
+            .await
+            .expect(
+                "handle_tools_call never returned — the concurrency permit is \
+                 likely being acquired before tokio::spawn (in the dispatch \
+                 path) instead of inside the spawned worker, so the enclosing \
+                 request itself blocked on the permits this test is holding",
+            ),
         );
         let task_id = response.result.unwrap()["taskId"]
             .as_str()
@@ -9277,7 +7842,11 @@ rbac:
 
         // The worker must be parked on the semaphore, not running.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let info = server.task_store.get_task(&task_id).await.unwrap();
+        let info = server
+            .task_store
+            .get_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
         assert_eq!(
             info.status,
             crate::ports::protocol::TaskStatus::Working,
@@ -9288,7 +7857,11 @@ rbac:
         drop(permits);
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let info = server.task_store.get_task(&task_id).await.unwrap();
+            let info = server
+                .task_store
+                .get_task(&Principal::Stdio, &task_id)
+                .await
+                .unwrap();
             if info.status != crate::ports::protocol::TaskStatus::Working {
                 break;
             }
@@ -9312,7 +7885,11 @@ rbac:
     #[tokio::test]
     async fn tasks_get_on_completed_inlines_the_result() {
         let server = create_test_server();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
         server
             .task_store
             .complete_task(
@@ -9321,9 +7898,11 @@ rbac:
             )
             .await;
 
-        let response = server
-            .handle_tasks_get(Some(json!(1)), Some(json!({"taskId": task_id})))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_get(Some(&Principal::Stdio), Some(json!({"taskId": task_id})))
+                .await,
+        );
 
         assert!(response.error.is_none());
         let body = response.result.unwrap();
@@ -9344,291 +7923,24 @@ rbac:
     async fn test_tasks_get_missing_params() {
         let server = create_test_server();
 
-        let response = server.handle_tasks_get(Some(json!(1)), None).await;
+        let response = answered(server.handle_tasks_get(Some(&Principal::Stdio), None).await);
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     #[tokio::test]
     async fn test_tasks_cancel_missing_params() {
         let server = create_test_server();
 
-        let response = server.handle_tasks_cancel(Some(json!(1)), None).await;
+        let response = answered(
+            server
+                .handle_tasks_cancel(Some(&Principal::Stdio), None)
+                .await,
+        );
 
         assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
-    }
-
-    /// Replaces `test_handle_request_tasks_result_dispatch`, which asserted
-    /// the exact opposite (`assert_ne!(code, -32601)`).
-    ///
-    /// `assert_eq!` on the code, not `error.is_some()`: an `is_some()` test
-    /// stays green if the method still exists and merely fails for some
-    /// other reason — here, "Task not found" for the nonexistent id — which
-    /// is precisely the failure mode this test has to catch.
-    #[tokio::test]
-    async fn tasks_result_is_no_longer_a_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/result".to_string(),
-            params: Some(params_declaring_nothing(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response.error.expect("tasks/result must not dispatch").code,
-            -32601,
-            "MCP 2026-07-28 has no tasks/result method"
-        );
-    }
-
-    /// The POSITIVE half of the capability gate: with the extension declared
-    /// on the request, `tasks/get` reaches its handler and answers on the
-    /// merits — here `-32602` for an id that does not exist.
-    ///
-    /// Without this, a gate that refused EVERY request would satisfy all
-    /// three refusal tests below and look perfectly conformant.
-    #[tokio::test]
-    async fn test_handle_request_tasks_get_dispatch() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/get".to_string(),
-            params: Some(params_declaring_tasks(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown task is an error");
-        assert_eq!(
-            error.code, -32602,
-            "a declaring client must be answered on the merits, not gated: {error:?}"
-        );
-    }
-
-    /// Replaces `test_handle_request_tasks_list_dispatch`, which asserted the
-    /// exact opposite (a successful empty listing).
-    ///
-    /// `assert_eq!` on the code rather than `error.is_some()`: `tasks/list`
-    /// required no params, so a surviving handler answers SUCCESSFULLY here.
-    /// A test written as `is_some()` would fail for the right reason today
-    /// and pass for the wrong one the moment anyone restored the arm.
-    #[tokio::test]
-    async fn tasks_list_is_no_longer_a_method() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response.error.expect("tasks/list must not dispatch").code,
-            -32601,
-            "MCP 2026-07-28 removed tasks/list deliberately"
-        );
-    }
-
-    /// Same positive half for `tasks/cancel`.
-    ///
-    /// The old body asserted `assert_ne!(code, -32601)`, which kept passing
-    /// once the gate landed — `-32021` is not `-32601` either, so it was green
-    /// while proving nothing about dispatch. `assert_eq!` on the code it
-    /// should actually receive is what makes it a test again.
-    #[tokio::test]
-    async fn test_handle_request_tasks_cancel_dispatch() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/cancel".to_string(),
-            params: Some(params_declaring_tasks(json!({"taskId": "nonexistent"}))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown task is an error");
-        assert_eq!(error.code, -32602, "{error:?}");
-    }
-
-    /// The NEGATIVE half, on all three gated methods at once.
-    ///
-    /// `data.requiredCapabilities` is asserted LITERALLY, not merely present:
-    /// its whole purpose is to tell a client what to declare in order to
-    /// retry, so an invented shape would be as useless as an absent one while
-    /// passing any presence check.
-    #[tokio::test]
-    async fn the_three_task_methods_reject_a_non_declaring_client_with_32021() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        // A real task, so the refusal cannot be mistaken for "not found".
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-
-        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                // No `_meta`: this request declares nothing, whatever any
-                // earlier request or handshake may have said.
-                params: Some(params_declaring_nothing(json!({ "taskId": task_id }))),
-            };
-
-            let response = server
-                .handle_request_with_cancel(request, None, Some(&session))
-                .await
-                .expect("only subscriptions/listen answers nothing");
-
-            let error = response
-                .error
-                .unwrap_or_else(|| panic!("{method} must be refused for a non-declaring client"));
-            assert_eq!(error.code, -32021, "{method}: {error:?}");
-
-            let data = error
-                .data
-                .unwrap_or_else(|| panic!("{method}: -32021 must carry requiredCapabilities"));
-            assert_eq!(
-                data,
-                json!({
-                    "requiredCapabilities": {
-                        "extensions": { "io.modelcontextprotocol/tasks": {} }
-                    }
-                }),
-                "{method}: the payload must name what to declare, exactly"
-            );
-        }
-
-        // And the task is untouched: a refused request must not have run.
-        assert_eq!(
-            server.task_store.get_task(&task_id).await.unwrap().status,
-            crate::ports::protocol::TaskStatus::Working
-        );
-    }
-
-    /// A deleted method stays deleted for everyone. This is why the gate lists
-    /// three method NAMES instead of matching the `tasks/` prefix: a prefix
-    /// gate would answer `-32021` here, telling a client to declare a
-    /// capability that would not bring `tasks/list` back.
-    #[tokio::test]
-    async fn a_deleted_task_method_is_32601_not_32021_for_a_non_declaring_client() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-
-        for method in ["tasks/list", "tasks/result"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                params: Some(params_declaring_nothing(json!({"taskId": "whatever"}))),
-            };
-
-            let response = server
-                .handle_request_with_cancel(request, None, Some(&session))
-                .await
-                .expect("only subscriptions/listen answers nothing");
-
-            assert_eq!(
-                response.error.expect("deleted method").code,
-                -32601,
-                "{method} does not exist; the answer must say so, not blame a capability"
-            );
-        }
-    }
-
-    /// `tasks/update` acks with the discriminator and nothing else, and its
-    /// `inputResponses` are ignored rather than rejected — this server never
-    /// issues an `inputRequest`, so no key a client sends can be outstanding.
-    #[tokio::test]
-    async fn tasks_update_acknowledges_and_ignores_input_responses() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-        let (task_id, _) = server.task_store.create_task().await.unwrap();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/update".to_string(),
-            params: Some(params_declaring_tasks(json!({
-                "taskId": task_id,
-                "inputResponses": {
-                    "never-issued": { "action": "accept", "content": { "input": "Luca" } }
-                }
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let result = response.result.expect("an ack");
-        assert_eq!(result["resultType"], "complete");
-        // An empty acknowledgement carries no PAYLOAD. `resultType` and
-        // `_meta` are not payload: the published result schema puts both on
-        // every result shape, and `_meta` is where server identity is stamped.
-        // Naming the allowed keys rather than counting them, because a count
-        // has to be edited every time the envelope grows and says nothing
-        // about which key appeared.
-        let mut keys: Vec<&str> = result
-            .as_object()
-            .expect("an object result")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["_meta", "resultType"],
-            "UpdateTaskResult is an empty acknowledgement: {result}"
-        );
-
-        // A no-op is a no-op: the task must be exactly where it was.
-        let info = server.task_store.get_task(&task_id).await.unwrap();
-        assert_eq!(info.status, crate::ports::protocol::TaskStatus::Working);
-    }
-
-    /// An unknown id is still an error, so the no-op cannot silently absorb a
-    /// typo'd or TTL-evicted task.
-    #[tokio::test]
-    async fn tasks_update_on_an_unknown_task_is_invalid_params() {
-        let server = create_test_server();
-        let (session, _rx) = session_declaring_tasks();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tasks/update".to_string(),
-            params: Some(params_declaring_tasks(json!({
-                "taskId": "no-such-task",
-                "inputResponses": {}
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session))
-            .await
-            .expect("only subscriptions/listen answers nothing");
-
-        let error = response.error.expect("unknown taskId is an error");
-        assert_eq!(error.code, -32602);
-        assert!(error.message.contains("no-such-task"), "{}", error.message);
+        assert_eq!(response.error.unwrap().code.0, -32602);
     }
 
     // ============== Resources List/Read Tests ==============
@@ -9636,7 +7948,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_contains_expected_resources() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -9654,7 +7966,7 @@ rbac:
     #[tokio::test]
     async fn test_resources_list_resources_have_required_fields() {
         let server = create_test_server();
-        let response = server.handle_resources_list(Some(json!(1))).await;
+        let response = answered(server.handle_resources_list().await);
 
         let result = response.result.unwrap();
         let resources = result["resources"].as_array().unwrap();
@@ -9666,25 +7978,11 @@ rbac:
     }
 
     #[tokio::test]
-    async fn test_resources_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_resources_list(None).await;
-
-        assert!(response.error.is_none());
-        // G-3: `"id": null` must be present, not omitted.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
-    }
-
-    #[tokio::test]
     async fn test_resources_read_valid_history_uri() {
         let server = create_test_server();
         let params = json!({ "uri": "history://recent" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -9696,9 +7994,7 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "health://server" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -9715,15 +8011,13 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "ftp://server/file" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
         assert!(error.message.contains("ftp"));
         assert_eq!(
-            error.code, -32602,
+            error.code.0, -32602,
             "an unroutable scheme is Invalid params, not Internal error"
         );
     }
@@ -9735,12 +8029,10 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "health://wrong-target" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("health://wrong-target must fail");
-        assert_eq!(error.code, -32602, "message was: {}", error.message);
+        assert_eq!(error.code.0, -32602, "message was: {}", error.message);
     }
 
     /// Fix round 1 (audit 2026-08-19, task 33 follow-up): `UnknownHost` is a
@@ -9751,12 +8043,10 @@ rbac:
         let server = create_test_server();
         let params = json!({ "uri": "file://nosuchhost/etc/passwd" });
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("unknown host must fail");
-        assert_eq!(error.code, -32602, "message was: {}", error.message);
+        assert_eq!(error.code.0, -32602, "message was: {}", error.message);
         assert!(error.message.contains("nosuchhost"), "{}", error.message);
     }
 
@@ -9838,13 +8128,11 @@ rbac:
         );
 
         // The next call must hit the exhausted bucket.
-        let response = server
-            .handle_resources_read(Some(json!(2)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         let error = response.error.expect("exhausted rate limit must fail");
         assert_eq!(
-            error.code, -32603,
+            error.code.0, -32603,
             "a rate limit is not a caller mistake, message was: {}",
             error.message
         );
@@ -9860,13 +8148,11 @@ rbac:
         let server = create_test_server();
         let params = json!([1, 2, 3]); // Array instead of object
 
-        let response = server
-            .handle_resources_read(Some(json!(1)), Some(params))
-            .await;
+        let response = answered(server.handle_resources_read(Some(params)).await);
 
         assert!(response.error.is_some());
         let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
+        assert_eq!(error.code.0, -32602);
     }
 
     // ============== Resource Templates Tests ==============
@@ -9874,25 +8160,13 @@ rbac:
     #[test]
     fn test_resource_templates_list_empty_hosts() {
         let server = create_test_server();
-        let response = server.handle_resource_templates_list(Some(json!(1)));
+        let response = answered(server.handle_resource_templates_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
         let templates = result["resourceTemplates"].as_array().unwrap();
         // No hosts configured, so no templates
         assert_eq!(templates.first(), None);
-    }
-
-    #[test]
-    fn test_resource_templates_list_with_null_id() {
-        let server = create_test_server();
-        let response = server.handle_resource_templates_list(None);
-
-        assert!(response.error.is_none());
-        // G-3: `"id": null` must be present, not omitted.
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(serialized.as_object().unwrap().contains_key("id"));
-        assert!(serialized["id"].is_null());
     }
 
     /// Build a server whose config has exactly one host, so the
@@ -9963,7 +8237,7 @@ rbac:
     #[tokio::test]
     async fn test_published_resource_templates_all_have_a_handler() {
         let server = create_test_server_with_host("prod");
-        let response = server.handle_resource_templates_list(Some(json!(1)));
+        let response = answered(server.handle_resource_templates_list());
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
@@ -10014,17 +8288,16 @@ rbac:
         // (`-32602`, "unroutable scheme"). Any other failure proves the URI
         // was recognized and dispatched to the file handler, which is what
         // "the template resolves" means.
-        let read_response = server
-            .handle_resources_read(
-                Some(json!(2)),
-                Some(json!({ "uri": "file://prod/etc/hosts" })),
-            )
-            .await;
+        let read_response = answered(
+            server
+                .handle_resources_read(Some(json!({ "uri": "file://prod/etc/hosts" })))
+                .await,
+        );
         let error = read_response
             .error
             .expect("no real SSH backend in this test, so the read itself must fail");
         assert_ne!(
-            error.code, -32602,
+            error.code.0, -32602,
             "a -32602 here would mean the URI was rejected as unroutable, \
              exactly like the old phantom ssh:// template -- got: {}",
             error.message
@@ -10033,287 +8306,7 @@ rbac:
 
     // ====== Legacy resources/subscribe retirement (2026-07-28) ======
 
-    /// MCP 2026-07-28 on `subscriptions/listen`: "It replaces the former
-    /// `resources/subscribe` RPC and the HTTP GET endpoint." The pair must
-    /// be GONE from the dispatch table, not merely stubbed — 2.2.0 kept two
-    /// handlers answering `-32601` from live routing arms, which is a
-    /// different thing from a method the server does not know.
-    ///
-    /// The `-32601` half is an ABSENCE assertion, and an absence is
-    /// satisfied by a server that deleted subscriptions outright exactly as
-    /// well as by one that migrated them. The rest of this test is its
-    /// positive twin: the replacement really does register and acknowledge.
-    #[tokio::test]
-    async fn test_legacy_resource_subscribe_pair_is_gone() {
-        let server = create_test_server();
-        for method in ["resources/subscribe", "resources/unsubscribe"] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: method.to_string(),
-                params: Some(params_declaring_nothing(
-                    json!({ "uri": "history://recent" }),
-                )),
-            };
-            let error = server
-                .handle_request(request)
-                .await
-                .error
-                .unwrap_or_else(|| panic!("{method} must no longer be routed"));
-            assert_eq!(
-                error.code, -32601,
-                "{method} folded into subscriptions/listen"
-            );
-            assert!(
-                error.message.contains(method),
-                "the unknown-method refusal names the method: {}",
-                error.message
-            );
-        }
-
-        // Positive twin: the URI those two methods used to carry now
-        // reaches the registry through the replacement.
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!(7)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        assert!(
-            matches!(outcome, ListenOutcome::Streaming { .. }),
-            "subscriptions/listen must be a live replacement, not another hole"
-        );
-        match rx.try_recv().expect("acknowledgement notification") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-        assert_eq!(
-            server.subscriptions.subscribed_resource_uris(),
-            vec!["history://recent".to_string()],
-            "the subscription the retired RPC used to create now lives here"
-        );
-    }
-
     // ============== subscriptions/listen Tests (2026-07-28) ==============
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_registers_and_acknowledges() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let params = json!({
-            "notifications": {
-                "toolsListChanged": true,
-                "resourceSubscriptions": ["history://recent", "ssh://prod/etc/passwd"]
-            }
-        });
-
-        let outcome = server
-            .handle_subscriptions_listen(Some(json!(1)), Some(params), Some(&session_ctx))
-            .await;
-
-        // MCP 2026-07-28: there is NO immediate result. The request id
-        // stays open until graceful teardown, and the subscription id is
-        // the request id itself — never a server-minted counter.
-        let sub_id = match outcome {
-            ListenOutcome::Streaming { subscription_id } => subscription_id,
-            ListenOutcome::Rejected(r) => {
-                panic!("listen must register, got rejection: {:?}", r.error)
-            }
-        };
-        assert_eq!(
-            sub_id,
-            json!(1),
-            "the subscription id MUST be the JSON-RPC id of the listen request"
-        );
-        assert_eq!(server.subscriptions.len(), 1);
-
-        // The ack is a NOTIFICATION on the session channel, and echoes
-        // only the URIs this server can actually serve (no ssh:// handler
-        // exists, so that URI must be dropped from the echo).
-        match rx.try_recv().expect("ack notification must be sent") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-                let params = n.params.expect("params present");
-                assert_eq!(
-                    params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID],
-                    sub_id,
-                    "the ack must correlate on the request id"
-                );
-                assert_eq!(params["notifications"]["toolsListChanged"], json!(true));
-                assert_eq!(
-                    params["notifications"]["resourceSubscriptions"],
-                    json!(["history://recent"])
-                );
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-    }
-
-    /// `RequestId = string | number`. A string id must survive verbatim:
-    /// the old implementation minted its own `u64`, which could not have
-    /// represented this id at all, and no test caught it because the suite
-    /// only asserted "subscriptionId is *a* number".
-    #[tokio::test]
-    async fn test_subscription_id_is_the_request_id_even_when_a_string() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!("listen-7f3a")),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_ctx),
-            )
-            .await;
-
-        let ListenOutcome::Streaming { subscription_id } = outcome else {
-            panic!("listen must register");
-        };
-        assert_eq!(subscription_id, json!("listen-7f3a"));
-
-        match rx.try_recv().expect("ack notification") {
-            WriterMessage::Notification(n) => {
-                let params = n.params.expect("params present");
-                assert_eq!(
-                    params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID],
-                    json!("listen-7f3a")
-                );
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
-    }
-
-    /// Two concurrent subscriptions keep their own request ids — proof the
-    /// registry stores what it was given rather than a counter of its own.
-    #[tokio::test]
-    async fn test_concurrent_listens_keep_their_own_request_ids() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(16);
-        let session_ctx = SessionContext::new(tx);
-
-        for id in [json!(41), json!("second")] {
-            let outcome = server
-                .handle_subscriptions_listen(
-                    Some(id.clone()),
-                    Some(json!({ "notifications": { "toolsListChanged": true } })),
-                    Some(&session_ctx),
-                )
-                .await;
-            let ListenOutcome::Streaming { subscription_id } = outcome else {
-                panic!("listen must register");
-            };
-            assert_eq!(subscription_id, id);
-            let _ack = rx.try_recv().expect("ack notification");
-        }
-
-        assert_eq!(server.subscriptions.len(), 2);
-        assert_eq!(
-            server
-                .subscriptions
-                .publish_topic(NotificationTopic::ToolsListChanged),
-            2
-        );
-
-        let mut seen = Vec::new();
-        while let Ok(WriterMessage::Notification(n)) = rx.try_recv() {
-            let params = n.params.expect("params present");
-            seen.push(params["_meta"][crate::mcp::protocol::META_SUBSCRIPTION_ID].clone());
-        }
-        assert!(seen.contains(&json!(41)), "numeric id must be delivered");
-        assert!(
-            seen.contains(&json!("second")),
-            "string id must be delivered"
-        );
-    }
-
-    /// The subscription id IS the request id, so a listen carrying no id
-    /// has nothing to correlate on and must be refused rather than
-    /// silently given a fabricated one.
-    #[tokio::test]
-    async fn test_subscriptions_listen_without_an_id_is_refused() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(
-                None,
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_ctx),
-            )
-            .await;
-
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("an id-less listen must be rejected");
-        };
-        assert_eq!(response.error.expect("error").code, -32600);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_requires_notifications_member() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let outcome = server
-            .handle_subscriptions_listen(Some(json!(1)), Some(json!({})), Some(&session_ctx))
-            .await;
-
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("malformed params must be rejected, not registered");
-        };
-        assert_eq!(response.error.expect("error").code, -32602);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_without_session_is_refused() {
-        let server = create_test_server();
-        let outcome = server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                None,
-            )
-            .await;
-        let ListenOutcome::Rejected(response) = outcome else {
-            panic!("a session-less listen must be rejected");
-        };
-        assert_eq!(response.error.expect("error").code, -32600);
-        assert!(server.subscriptions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_subscriptions_listen_is_routed_by_method_name() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "notifications": { "toolsListChanged": true } }),
-            )),
-        };
-
-        // The session-less public entry point refuses it — but with
-        // -32600, proving the method is routed rather than unknown.
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("session-less listen is refused");
-        assert_eq!(error.code, -32600, "method must be routed, not unknown");
-    }
 
     // ============== resources/updated Watch Tests ==============
 
@@ -10348,18 +8341,10 @@ rbac:
     #[tokio::test]
     async fn test_resource_update_emits_only_to_subscribers_of_that_uri() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(watching("history://recent"), tx);
 
         let uris = server.subscriptions.subscribed_resource_uris();
         assert_eq!(uris, vec!["history://recent".to_string()]);
@@ -10376,16 +8361,12 @@ rbac:
         for uri in resource_update_tick(&uris, true) {
             server.subscriptions.publish_resource_updated(&uri);
         }
-        match rx
-            .try_recv()
-            .expect("subscriber receives resources/updated")
-        {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = notifications::wire(
+            &rx.try_recv()
+                .expect("subscriber receives resources/updated"),
+        );
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
 
         // A URI nobody subscribed to reaches nobody.
         assert_eq!(
@@ -10433,20 +8414,10 @@ rbac:
     #[tokio::test]
     async fn test_watch_once_publishes_to_a_live_subscription() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        // Drain the acknowledgement so anything after it can only be an
-        // update produced by the tick.
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(watching("history://recent"), tx);
 
         let mut last_revision = server.history.revision();
 
@@ -10465,16 +8436,12 @@ rbac:
             1,
             "the tick must reach the subscriber via publish_resource_updated"
         );
-        match rx
-            .try_recv()
-            .expect("subscriber receives resources/updated")
-        {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = notifications::wire(
+            &rx.try_recv()
+                .expect("subscriber receives resources/updated"),
+        );
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
 
         // The revision is consumed: with no new command the tick is silent
         // again, which is what keeps an idle bridge quiet.
@@ -10493,18 +8460,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_resource_update_watch_publishes_on_its_interval() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["history://recent"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(watching("history://recent"), tx);
 
         let handle = server.spawn_resource_update_watch();
 
@@ -10522,13 +8481,9 @@ rbac:
             .await
             .expect("the watch loop must publish within a few intervals")
             .expect("the writer channel stays open");
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "history://recent");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "history://recent");
         handle.abort();
     }
 
@@ -10553,18 +8508,10 @@ rbac:
     #[tokio::test(start_paused = true)]
     async fn test_spawn_global_tasks_starts_and_stops_the_resource_watch() {
         let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, mut rx) = mpsc::channel(8);
         server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({
-                    "notifications": { "resourceSubscriptions": ["health://server"] }
-                })),
-                Some(&session_ctx),
-            )
-            .await;
-        let _ack = rx.try_recv().expect("ack notification");
+            .subscriptions
+            .register(watching("health://server"), tx);
         assert_eq!(
             server.subscriptions.subscribed_resource_uris(),
             vec!["health://server".to_string()],
@@ -10582,13 +8529,9 @@ rbac:
             .await
             .expect("the watch loop must be one of the spawned handles")
             .expect("the writer channel stays open");
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/resources/updated");
-                assert_eq!(n.params.expect("params")["uri"], "health://server");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/resources/updated");
+        assert_eq!(n["params"]["uri"], "health://server");
 
         // Exactly what `serve()` does to this vec on shutdown.
         for h in handles {
@@ -10603,307 +8546,6 @@ rbac:
         );
     }
 
-    /// The dispatch chokepoint must produce NO response for an accepted
-    /// `subscriptions/listen` — this is the decision point, and `None` is
-    /// what tells every transport to keep the request `id` open.
-    #[tokio::test]
-    async fn test_dispatch_yields_no_response_for_an_accepted_listen() {
-        let server = create_test_server();
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "notifications": { "toolsListChanged": true } }),
-            )),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await;
-
-        assert!(
-            response.is_none(),
-            "an accepted listen must yield no response; a Some(..) here is an \
-             immediate answer to a request that must stay open"
-        );
-        // The acknowledgement is a NOTIFICATION and still goes out.
-        match rx.try_recv().expect("ack notification") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification, not a Response"),
-        }
-    }
-
-    /// End-to-end over a real `serve_session`: not one byte of JSON-RPC
-    /// *response* may be written back for an accepted `subscriptions/listen`.
-    ///
-    /// Driven through the in-memory transport rather than asserted on the
-    /// handler's return value, because the guarantee is about what reaches
-    /// the wire. A later `ping` is the sequencing device: once its response
-    /// has come back, the session has demonstrably processed past the
-    /// listen, so a missing listen response is a real absence, not a race.
-    #[tokio::test]
-    async fn test_accepted_listen_writes_no_response_to_the_transport() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-        // The sequencer carries the envelope too. Without it C3 would answer
-        // it -32602 -- which sequences just as well, and would therefore mask
-        // a later change in what this test is about.
-        client_tx
-            .send(client_request(
-                2,
-                "ping",
-                Some(params_declaring_nothing(json!({}))),
-            ))
-            .unwrap();
-
-        // Every read is bounded. An unbounded `recv().await` would hang
-        // forever here rather than fail: `serve_session` keeps the reader
-        // alive while `client_tx` lives, so "no more messages" never
-        // arrives as a channel close.
-        let mut saw_ack = false;
-        let mut saw_ping_response = false;
-        while !saw_ping_response {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("session went silent before answering the ping")
-                .expect("session writer channel closed");
-            match msg {
-                WriterMessage::Response(r) => {
-                    // Both representations: the raw JSON-RPC id is a
-                    // number, but this codebase also carries a normalized
-                    // `String` form of it (`rid_cleanup`), and a response
-                    // leaking through either one is the same violation.
-                    assert!(
-                        r.id != Some(json!(1)) && r.id != Some(json!("1")),
-                        "a response was written for the listen request; its id \
-                         must stay open until graceful teardown"
-                    );
-                    if r.id == Some(json!(2)) {
-                        saw_ping_response = true;
-                    }
-                }
-                WriterMessage::Notification(n) => {
-                    if n.method == "notifications/subscriptions/acknowledged" {
-                        saw_ack = true;
-                    }
-                } // Server-initiated requests (elicitation, sampling) are
-                  // unrelated to this assertion; skip rather than panic so an
-                  // unrelated feature cannot fail this test spuriously.
-            }
-        }
-
-        assert!(
-            saw_ack,
-            "the acknowledgement notification must still be sent"
-        );
-        assert_eq!(server.subscriptions.len(), 1, "the listen must be live");
-
-        // `abort()`, never `drop(client_tx)` + `serve.await`. Session
-        // teardown awaits the writer task, and that task only ends on a
-        // send ERROR -- `drop(tx)` cannot close the channel because
-        // `session_ctx.notification_tx` and the `mcp_logger` tx outlive
-        // it. `ChannelWriter::send` is infallible, so the writer would
-        // never exit and the await would hang. Same pattern as the G-1
-        // harness above, and the reason is the pre-existing teardown
-        // defect recorded in the task 35 commit.
-        serve.abort();
-    }
-
-    /// Task 66, obligation 4: an accepted `subscriptions/listen` keeps its
-    /// request `id` REGISTERED in `active_requests`.
-    ///
-    /// This is what makes the subscription cancellable — `handle_cancelled`
-    /// looks the id up in that map, so unregistering it would sever the only
-    /// route by which a client can close a stream it opened. The dispatch
-    /// path gets this right by RETURNING EARLY past the `unregister` call,
-    /// which is a fragile way to be correct: nothing about that `return`
-    /// announces that the skipped line is the point.
-    ///
-    /// It went unpinned until now for a structural reason rather than
-    /// neglect — `serve_session` built its `SessionContext` internally, so no
-    /// test could name the map. `serve_session_with_context` is the seam.
-    ///
-    /// THE SECOND HALF IS NOT OPTIONAL. "id 1 is still registered" is
-    /// satisfied by a server that never unregisters ANYTHING — which is a
-    /// real regression (an unbounded map) that would leave this test green.
-    /// So an ordinary request goes through the same session and must be GONE
-    /// from the map once answered. Together they say the retention is
-    /// specific to the listen, which is the actual obligation.
-    #[tokio::test]
-    async fn an_accepted_listen_keeps_its_id_registered_while_an_ordinary_one_does_not() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-
-        let (tx, rx) = mpsc::channel::<WriterMessage>(100);
-        let session_ctx = SessionContext::new(tx);
-        // The map only — cloning the whole bundle would mint a
-        // `notification_tx` clone and push teardown onto its 2s path.
-        let active = session_ctx.active_requests.clone();
-
-        let serve = tokio::spawn(Arc::clone(&server).serve_session_with_context(
-            session,
-            session_ctx,
-            rx,
-            tokio_util::sync::CancellationToken::new(),
-        ));
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-        client_tx
-            .send(client_request(
-                2,
-                "tools/list",
-                Some(params_declaring_nothing(json!({}))),
-            ))
-            .unwrap();
-
-        // Sequencing device: once id 2 has been ANSWERED, the session has
-        // demonstrably processed past the listen AND finished the ordinary
-        // request, so both assertions below read settled state rather than a
-        // race. Bounded, because `serve_session` keeps the reader alive while
-        // `client_tx` lives — "no more messages" never arrives as a close.
-        let mut answered_two = false;
-        while !answered_two {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("session went silent before answering tools/list")
-                .expect("session writer channel closed");
-            if let WriterMessage::Response(r) = msg
-                && r.id == Some(json!(2))
-            {
-                answered_two = true;
-            }
-        }
-
-        assert!(
-            active.contains("1"),
-            "the listen's id must stay registered: unregistering it is the \
-             \"keep the id alive\" rule inverted, and it is what lets \
-             notifications/cancelled close the subscription"
-        );
-        assert!(
-            !active.contains("2"),
-            "an ordinary request must be unregistered once answered, or \
-             `active_requests` grows without bound and the assertion above \
-             proves nothing about the listen specifically"
-        );
-        assert_eq!(active.len(), 1, "exactly the listen, and nothing else");
-
-        serve.abort();
-    }
-
-    /// A subscription ended by a TRANSPORT DROP gets no response at all.
-    ///
-    /// Subscriptions lists three endings and gives them different answers.
-    /// The server ending one "on its own initiative (for example, during
-    /// shutdown)" SHOULD answer the original request with `{"resultType":
-    /// "complete", "_meta": {"io.modelcontextprotocol/subscriptionId":
-    /// <id>}}`. A transport close is the other case, and the spec is
-    /// explicit: "an abrupt transport drop, which carries no response". The
-    /// whole point of the completion result is that a client can tell the two
-    /// apart and decide whether to reconnect, so emitting it on a drop
-    /// destroys the only signal it carries.
-    ///
-    /// This server reaches session teardown ONLY by transport close —
-    /// `reader.recv()` returning `None` — so today this is the only ending it
-    /// has, and silence is correct. The test exists for the day that changes:
-    /// graceful closure is a real gap, and the natural place to "fix" it is
-    /// the `remove_for_tx` call in teardown, which is precisely the wrong
-    /// place. This goes red if someone puts it there.
-    ///
-    /// THE PREMISE IS ESTABLISHED FIRST, and without that the test is empty.
-    /// It waits for the acknowledgement, so the subscription is known to have
-    /// been accepted and its id known to be held open, BEFORE closing the
-    /// transport. An absence asserted over a subscription that never existed
-    /// would pass against a server with the whole mechanism broken.
-    #[tokio::test]
-    async fn a_transport_drop_closes_a_subscription_without_a_response() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-
-        // Establish the premise: the listen was ACCEPTED.
-        let mut saw_ack = false;
-        while !saw_ack {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-                .await
-                .expect("no acknowledgement — the subscription was never accepted")
-                .expect("session writer channel closed");
-            if let WriterMessage::Notification(n) = msg
-                && n.method == "notifications/subscriptions/acknowledged"
-            {
-                saw_ack = true;
-            }
-        }
-        assert_eq!(server.subscriptions.len(), 1, "the listen must be live");
-
-        // The drop: the client goes away, so `recv()` yields `None` and the
-        // reader loop falls through to teardown.
-        drop(client_tx);
-
-        // Drain whatever teardown writes. Bounded by a timeout rather than by
-        // channel close: the writer task outlives `drop(tx)` here (the
-        // `mcp_logger` sender is still alive), so waiting for `None` would
-        // hang instead of failing.
-        let mut written = Vec::new();
-        while let Ok(Some(msg)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), server_rx.recv()).await
-        {
-            written.push(msg);
-        }
-
-        for msg in &written {
-            if let WriterMessage::Response(r) = msg {
-                assert!(
-                    r.id != Some(json!(1)) && r.id != Some(json!("1")),
-                    "a completion result was written for a subscription the CLIENT \
-                     dropped; the spec reserves that response for a server-initiated \
-                     close, and a client that reconnects on an unclean close would be \
-                     told this one was clean"
-                );
-            }
-        }
-
-        serve.abort();
-    }
-
     /// MCP 2026-07-28: a server MUST NOT deliver a notification type that
     /// no live subscription requested. Before this, `spawn_config_watcher`
     /// fanned `tools/list_changed` + `resources/list_changed` out to every
@@ -10911,21 +8553,18 @@ rbac:
     #[tokio::test]
     async fn test_list_changed_reaches_only_subscribers() {
         let server = create_test_server();
-        let (tx_sub, mut rx_sub) = mpsc::channel::<WriterMessage>(8);
-        let (tx_silent, mut rx_silent) = mpsc::channel::<WriterMessage>(8);
-        let session_sub = SessionContext::new(tx_sub);
+        let (tx_sub, mut rx_sub) = mpsc::channel(8);
+        let (tx_silent, mut rx_silent) = mpsc::channel(8);
         // A live session that never sent subscriptions/listen.
-        let _session_silent = SessionContext::new(tx_silent);
+        let _session_silent = SessionContext::new(Principal::Stdio, tx_silent);
 
-        server
-            .handle_subscriptions_listen(
-                Some(json!(1)),
-                Some(json!({ "notifications": { "toolsListChanged": true } })),
-                Some(&session_sub),
-            )
-            .await;
-        // Drain the acknowledgement so the next recv is the broadcast.
-        let _ack = rx_sub.try_recv().expect("ack notification");
+        server.subscriptions.register(
+            SubscriptionFilter {
+                tools_list_changed: true,
+                ..SubscriptionFilter::default()
+            },
+            tx_sub,
+        );
 
         assert_eq!(
             server
@@ -10934,12 +8573,8 @@ rbac:
             1
         );
 
-        match rx_sub.try_recv().expect("subscriber receives its topic") {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/tools/list_changed");
-            }
-            WriterMessage::Response(_) => panic!("expected a Notification"),
-        }
+        let n = notifications::wire(&rx_sub.try_recv().expect("subscriber receives its topic"));
+        assert_eq!(n["method"], "notifications/tools/list_changed");
         assert!(
             rx_silent.try_recv().is_err(),
             "a session that never sent subscriptions/listen MUST receive nothing"
@@ -10974,313 +8609,181 @@ rbac:
         );
     }
 
-    // ============== Completions Tests ==============
+    // ============== Application handlers, called directly ==============
+    //
+    // What reaches a handler, and how its answer is written, is the SDK
+    // binding's concern and is tested on the wire in `sdk::tests`. These call
+    // the handler itself.
 
+    /// A Legacy client that still opens with `initialize` gets `-32601` — the
+    /// method does not exist in 2026-07-28 — and the refusal names the revision
+    /// that does work, in the message and in `data.supported`. Not a fake
+    /// handshake, and not a bare "Method not found".
+    ///
+    /// A dual-era client never sees this: it probes with `server/discover`
+    /// first (`/specification/2026-07-28/basic/transports/stdio`, "Backward
+    /// Compatibility"). A Legacy-only client never probes, so this error is
+    /// the only place it can learn which revision would have worked.
     #[test]
-    fn test_completions_complete_missing_params() {
-        let server = create_test_server();
-        let response = server.handle_completions_complete(Some(json!(1)), None);
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
-    }
-
-    #[test]
-    fn test_completions_complete_invalid_params() {
-        let server = create_test_server();
-        let params = json!({ "invalid": "structure" });
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32602);
-    }
-
-    #[test]
-    fn test_completions_complete_prompt_ref() {
-        let server = create_test_server();
+    fn test_legacy_initialize_is_method_not_found_and_names_the_revision() {
         let params = json!({
-            "ref": {
-                "type": "ref/prompt",
-                "name": "system-health"
-            },
-            "argument": {
-                "name": "host",
-                "value": ""
-            }
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"elicitation": {}},
+            "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
         });
 
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
+        let error = McpServer::handle_initialize(Some(&params));
+        assert_eq!(error.code.0, -32601);
+        assert!(
+            error.message.starts_with("Method not found: initialize"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("2026-07-28") && error.message.contains("server/discover"),
+            "the message is all a Legacy client may show its user: {}",
+            error.message
+        );
 
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        assert!(result["completion"].is_object());
-        assert!(result["completion"]["values"].is_array());
-        assert!(result["completion"]["total"].is_number());
+        let data = error.data.expect("data payload");
+        assert_eq!(data["supported"], json!(["2026-07-28"]));
+        assert_eq!(data["requested"], json!("2025-11-25"));
     }
 
+    /// Malformed `initialize` params must not change the answer. The handler
+    /// reads `protocolVersion` straight off the raw `Value`, so a payload that
+    /// the older revisions themselves would refuse (no `clientInfo`, no
+    /// `capabilities`) still has the version it asked for echoed back.
     #[test]
-    fn test_completions_complete_resource_ref() {
-        let server = create_test_server();
-        let params = json!({
-            "ref": {
-                "type": "ref/resource",
-                "uri": "ssh://server/{path}"
-            },
-            "argument": {
-                "name": "path",
-                "value": "/etc"
-            }
-        });
+    fn test_legacy_initialize_malformed_params_still_echoes_version() {
+        let params = json!({"protocolVersion": "2024-11-05"});
 
-        let response = server.handle_completions_complete(Some(json!(1)), Some(params));
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        assert!(result["completion"]["values"].is_array());
+        let error = McpServer::handle_initialize(Some(&params));
+        assert_eq!(error.code.0, -32601);
+        assert_eq!(error.data.unwrap()["requested"], json!("2024-11-05"));
     }
 
-    // ============== Tools List Pagination Tests ==============
-
-    #[tokio::test]
-    async fn test_tools_list_with_cursor_paginates() {
-        let server = create_test_server();
-
-        // First page with cursor "0"
-        let params = json!({ "cursor": "0" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50); // page_size = 50
-        assert!(result["nextCursor"].is_string()); // more pages available
+    /// No params at all: still `-32601`, with an empty `requested`.
+    #[test]
+    fn test_legacy_initialize_without_params() {
+        let error = McpServer::handle_initialize(None);
+        assert_eq!(error.code.0, -32601);
+        assert_eq!(error.data.unwrap()["requested"], json!(""));
     }
 
+    /// `tasks/update` acknowledges with the discriminator and nothing else,
+    /// and its `inputResponses` are ignored rather than rejected — this server
+    /// never issues an `inputRequest`, so no key a client sends can be
+    /// outstanding.
     #[tokio::test]
-    async fn test_tools_list_cursor_past_end_returns_empty() {
+    async fn tasks_update_acknowledges_and_ignores_input_responses() {
         let server = create_test_server();
+        let (task_id, _) = server
+            .task_store
+            .create_task(&Principal::Stdio)
+            .await
+            .unwrap();
 
-        // Cursor way past the end
-        let params = json!({ "cursor": "999999" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_update(
+                    Some(&Principal::Stdio),
+                    Some(json!({
+                        "taskId": task_id,
+                        "inputResponses": {
+                            "never-issued": { "action": "accept", "content": { "input": "Luca" } }
+                        }
+                    })),
+                )
+                .await,
+        );
 
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.first(), None);
+        assert!(response.error.is_none(), "{:?}", response.error);
+        // An empty acknowledgement carries no PAYLOAD: the handler answers
+        // nothing. On the wire the SDK writes the discriminator and the
+        // `_meta` that names the server, which
+        // `sdk::tests::every_result_names_the_server` pins.
+        assert_eq!(
+            response.result,
+            Some(Value::Null),
+            "UpdateTaskResult is an empty acknowledgement"
+        );
+
+        // A no-op is a no-op: the task must be exactly where it was.
+        let info = server
+            .task_store
+            .get_task(&Principal::Stdio, &task_id)
+            .await
+            .unwrap();
+        assert_eq!(info.status, crate::ports::protocol::TaskStatus::Working);
     }
 
-    /// D-F7 (audit 2026-08-20): `"18446744073709551615"` parses cleanly to
-    /// `usize::MAX`, so the cursor guard let it through and `start + page_size`
-    /// overflowed BEFORE `.min(len)` clamped it — a panic in debug builds, and
-    /// in release a silent wrap to 49 that the `start < len` guard happened to
-    /// turn into an empty page. `saturating_add` makes both profiles agree with
-    /// `test_tools_list_cursor_past_end_returns_empty`.
+    /// An unknown id is still an error, so the no-op cannot silently absorb a
+    /// typo'd or TTL-evicted task.
     #[tokio::test]
-    async fn test_tools_list_cursor_usize_max_does_not_overflow() {
+    async fn tasks_update_on_an_unknown_task_is_invalid_params() {
         let server = create_test_server();
 
-        let params = json!({ "cursor": usize::MAX.to_string() });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
+        let response = answered(
+            server
+                .handle_tasks_update(
+                    Some(&Principal::Stdio),
+                    Some(json!({ "taskId": "no-such-task", "inputResponses": {} })),
+                )
+                .await,
+        );
 
-        assert!(response.error.is_none(), "got: {:?}", response.error);
-        let result = response.result.unwrap();
-        assert_eq!(result["tools"].as_array().unwrap().first(), None);
-        assert!(result["nextCursor"].is_null());
+        let error = response.error.expect("unknown taskId is an error");
+        assert_eq!(error.code.0, -32602);
+        assert!(error.message.contains("no-such-task"), "{}", error.message);
     }
 
+    /// A `resources/read` whose URI names nothing this server can read is
+    /// `-32602`, never an empty `contents`, and the error carries the URI it
+    /// answers in `data.uri` — exactly as received, since a client matches it
+    /// against what it sent.
+    ///
+    /// Two URIs because two arms produce the refusal: an unknown scheme
+    /// (`McpInvalidRequest`) and a host that is not configured (`UnknownHost`).
     #[tokio::test]
-    async fn test_tools_list_no_cursor_returns_all() {
+    async fn a_resource_that_does_not_exist_is_32602_and_names_its_uri() {
         let server = create_test_server();
+        for uri in [
+            "test://nonexistent-resource-for-conformance-testing",
+            "file://no-such-host/etc/hostname",
+        ] {
+            let response = answered(
+                server
+                    .handle_resources_read(Some(json!({ "uri": uri })))
+                    .await,
+            );
 
-        let response = server.handle_tools_list(Some(json!(1)), None).await;
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-
-        // Without cursor, all tools are returned (>50)
-        assert!(tools.len() > 50);
-        // And no nextCursor
-        assert!(result.get("nextCursor").is_none() || result["nextCursor"].is_null());
-    }
-
-    #[tokio::test]
-    async fn test_tools_list_filter_by_group() {
-        let server = create_test_server();
-
-        let params = json!({ "group": "docker" });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_ne!(tools.first(), None);
-        for tool in tools {
-            let name = tool["name"].as_str().unwrap();
-            assert!(
-                name.starts_with("ssh_docker"),
-                "Expected docker tool, got {name}"
+            assert!(response.result.is_none(), "{uri}: {:?}", response.result);
+            let error = response.error.expect("a refusal");
+            assert_eq!(error.code.0, -32602, "{uri}: {error:?}");
+            assert_eq!(
+                error.data.expect("data.uri")["uri"],
+                json!(uri),
+                "{uri}: the URI is echoed as received"
             );
         }
     }
 
-    #[tokio::test]
-    async fn test_tools_list_filter_read_only() {
+    /// The completion values are the provider's real ones.
+    ///
+    /// `environment` is a static-list argument (`complete_from_list` in
+    /// `DefaultCompletionProvider`), not `host`: `test_config()` has no host,
+    /// so a `host` argument would legitimately return an empty array whether
+    /// or not the handler reached the provider at all, and an empty array is
+    /// also what a fallback would produce.
+    #[test]
+    fn test_completion_complete_returns_the_providers_values() {
         let server = create_test_server();
 
-        let params = json!({ "readOnlyHint": true });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        assert_ne!(tools.first(), None);
-        for tool in tools {
-            let read_only = tool["annotations"]["readOnlyHint"]
-                .as_bool()
-                .unwrap_or(false);
-            assert!(read_only, "Tool {} not read-only", tool["name"]);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_tools_list_filter_destructive() {
-        let server = create_test_server();
-
-        let params = json!({ "destructiveHint": true });
-        let response = server
-            .handle_tools_list(Some(json!(1)), Some(&params))
-            .await;
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let tools = result["tools"].as_array().unwrap();
-        for tool in tools {
-            let destructive = tool["annotations"]["destructiveHint"]
-                .as_bool()
-                .unwrap_or(false);
-            assert!(destructive, "Tool {} not destructive", tool["name"]);
-        }
-    }
-
-    // ============== Request Routing Coverage ==============
-
-    /// The plural spelling was a 2.2.0 compatibility alias only. Modern
-    /// (and the 2025-06-18 schema before it) names the method
-    /// `completion/complete`, singular.
-    #[tokio::test]
-    async fn test_plural_completions_complete_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completions/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert_eq!(
-            response
-                .error
-                .expect("plural spelling must be rejected")
-                .code,
-            -32601
-        );
-    }
-
-    /// ...and the singular spelling still dispatches.
-    #[tokio::test]
-    async fn test_singular_completion_complete_dispatches() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        // Missing params -> invalid_params, not method_not_found.
-        assert_eq!(response.error.expect("must error").code, -32602);
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completions_complete_dispatch() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        // Missing params -> invalid_params, not method_not_found
-        assert!(response.error.is_some());
-        assert_eq!(response.error.unwrap().code, -32602);
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completion_complete_singular_dispatch() {
-        // The MCP 2025-06-18 schema names this method `completion/complete`
-        // (SINGULAR). The installed Claude Code client sends only that
-        // spelling, and it was answered with -32601 Method not found,
-        // making `DefaultCompletionProvider` dead code over the wire.
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.error.is_some());
-        let error = response.error.unwrap();
-        assert_eq!(
-            error.code, -32602,
-            "missing params must be invalid_params, not method_not_found"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_handle_request_completion_complete_singular_returns_values() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            // `environment` is a static-list argument (`complete_from_list`
-            // in `DefaultCompletionProvider`), not `host` — `test_config()`
-            // sets `hosts: HashMap::new()`, so a `host` argument here would
-            // legitimately return an empty array regardless of whether
-            // dispatch reached the real provider at all, which is exactly
-            // the false-positive `result["completion"]["values"].is_array()`
-            // used to let through (an empty array also satisfies `is_array`
-            // and is what both the `try_read` fallback and
-            // `unwrap_or_default()` produce).
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "diagnose_host" },
-                "argument": { "name": "environment", "value": "" }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
+        let response = answered(server.handle_completions_complete(Some(json!({
+            "ref": { "type": "ref/prompt", "name": "diagnose_host" },
+            "argument": { "name": "environment", "value": "" }
+        }))));
 
         assert!(response.error.is_none(), "error: {:?}", response.error);
         let result = response.result.unwrap();
@@ -11298,6 +8801,17 @@ rbac:
         );
     }
 
+    /// The `completion` member of the answer to a `host` completion for
+    /// `prefix`, asked through `reference`.
+    fn host_completion(server: &McpServer, reference: &Value, prefix: &str) -> Value {
+        let response = answered(server.handle_completions_complete(Some(json!({
+            "ref": reference,
+            "argument": { "name": "host", "value": prefix }
+        }))));
+        assert!(response.error.is_none(), "error: {:?}", response.error);
+        response.result.expect("a result")["completion"].clone()
+    }
+
     /// `total` counts the completions that EXIST; `hasMore` says whether any
     /// were withheld. Both were unreachable: `complete_hosts` truncated to
     /// `MAX_COMPLETIONS` before the handler counted, so `total` was the page
@@ -11311,24 +8825,17 @@ rbac:
     /// not a second correction bolted onto the provider.
     ///
     /// Found by `fuzz_completions_params` on its first seed.
-    #[tokio::test]
-    async fn test_completion_total_counts_matches_not_the_page() {
+    #[test]
+    fn test_completion_total_counts_matches_not_the_page() {
         let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
         let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "system-health" },
-                "argument": { "name": "host", "value": "node-" }
-            }))),
-        };
 
-        let response = server.handle_request(request).await;
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/prompt", "name": "system-health" }),
+            "node-",
+        );
 
-        assert!(response.error.is_none(), "error: {:?}", response.error);
-        let completion = &response.result.unwrap()["completion"];
         assert_eq!(
             completion["total"], 150,
             "`total` is how many completions exist for the prefix, not how \
@@ -11359,25 +8866,17 @@ rbac:
     /// said so, surviving `replace > with >=` while the rest of this file was
     /// green. `>=` would tell a client to page for a 101st completion that
     /// does not exist.
-    #[tokio::test]
-    async fn test_completion_at_exactly_the_cap_withholds_nothing() {
-        // `node-0…` selects node-000 through node-099: MAX_COMPLETIONS
-        // exactly, out of 150 hosts.
+    #[test]
+    fn test_completion_at_exactly_the_cap_withholds_nothing() {
         let aliases: Vec<String> = (0..150).map(|i| format!("node-{i:03}")).collect();
         let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/prompt", "name": "system-health" },
-                "argument": { "name": "host", "value": "node-0" }
-            }))),
-        };
 
-        let response = server.handle_request(request).await;
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/prompt", "name": "system-health" }),
+            "node-0",
+        );
 
-        let completion = &response.result.unwrap()["completion"];
         assert_eq!(
             completion["total"], MAX_COMPLETIONS,
             "the prefix selects exactly the cap: {completion}"
@@ -11397,23 +8896,17 @@ rbac:
     /// The other side of the same boundary: at or below the cap, nothing is
     /// withheld and `hasMore` must stay absent rather than become `false` —
     /// the result type omits it entirely when there is no more.
-    #[tokio::test]
-    async fn test_completion_under_the_cap_withholds_nothing() {
+    #[test]
+    fn test_completion_under_the_cap_withholds_nothing() {
         let aliases: Vec<String> = (0..3).map(|i| format!("node-{i:03}")).collect();
         let server = create_test_server_with_hosts(&aliases);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "completion/complete".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "ref": { "type": "ref/resource", "uri": "metrics://prod" },
-                "argument": { "name": "host", "value": "node-" }
-            }))),
-        };
 
-        let response = server.handle_request(request).await;
+        let completion = host_completion(
+            &server,
+            &json!({ "type": "ref/resource", "uri": "metrics://prod" }),
+            "node-",
+        );
 
-        let completion = &response.result.unwrap()["completion"];
         assert_eq!(completion["total"], 3, "{completion}");
         assert!(
             completion.get("hasMore").is_none(),
@@ -11426,39 +8919,138 @@ rbac:
         );
     }
 
-    #[tokio::test]
-    async fn test_handle_request_resources_templates_list_dispatch() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "resources/templates/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
+    // ============== Completions Tests ==============
 
-        let response = server.handle_request(request).await;
+    #[test]
+    fn test_completions_complete_missing_params() {
+        let server = create_test_server();
+        let response = answered(server.handle_completions_complete(None));
+
+        assert!(response.error.is_some());
+        let error = response.error.unwrap();
+        assert_eq!(error.code.0, -32602);
+    }
+
+    #[test]
+    fn test_completions_complete_invalid_params() {
+        let server = create_test_server();
+        let params = json!({ "invalid": "structure" });
+        let response = answered(server.handle_completions_complete(Some(params)));
+
+        assert!(response.error.is_some());
+        let error = response.error.unwrap();
+        assert_eq!(error.code.0, -32602);
+    }
+
+    #[test]
+    fn test_completions_complete_prompt_ref() {
+        let server = create_test_server();
+        let params = json!({
+            "ref": {
+                "type": "ref/prompt",
+                "name": "system-health"
+            },
+            "argument": {
+                "name": "host",
+                "value": ""
+            }
+        });
+
+        let response = answered(server.handle_completions_complete(Some(params)));
 
         assert!(response.error.is_none());
         let result = response.result.unwrap();
-        assert!(result["resourceTemplates"].is_array());
+        assert!(result["completion"].is_object());
+        assert!(result["completion"]["values"].is_array());
+        assert!(result["completion"]["total"].is_number());
+    }
+
+    #[test]
+    fn test_completions_complete_resource_ref() {
+        let server = create_test_server();
+        let params = json!({
+            "ref": {
+                "type": "ref/resource",
+                "uri": "ssh://server/{path}"
+            },
+            "argument": {
+                "name": "path",
+                "value": "/etc"
+            }
+        });
+
+        let response = answered(server.handle_completions_complete(Some(params)));
+
+        assert!(response.error.is_none());
+        let result = response.result.unwrap();
+        assert!(result["completion"]["values"].is_array());
+    }
+
+    // ============== Tools List Pagination Tests ==============
+
+    #[tokio::test]
+    async fn test_tools_list_with_cursor_paginates() {
+        let server = create_test_server();
+
+        // First page with cursor "0"
+        let params = json!({ "cursor": "0" });
+        let response = answered(server.handle_tools_list(Some(&params)).await);
+
+        assert!(response.error.is_none());
+        let result = response.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 50); // page_size = 50
+        assert!(result["nextCursor"].is_string()); // more pages available
     }
 
     #[tokio::test]
-    async fn test_handle_request_resources_read_dispatch() {
+    async fn test_tools_list_cursor_past_end_returns_empty() {
         let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "resources/read".to_string(),
-            params: Some(params_declaring_nothing(
-                json!({ "uri": "history://recent" }),
-            )),
-        };
 
-        let response = server.handle_request(request).await;
+        // Cursor way past the end
+        let params = json!({ "cursor": "999999" });
+        let response = answered(server.handle_tools_list(Some(&params)).await);
 
         assert!(response.error.is_none());
+        let result = response.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+        assert_eq!(tools.first(), None);
     }
+
+    /// D-F7 (audit 2026-08-20): `"18446744073709551615"` parses cleanly to
+    /// `usize::MAX`, so the cursor guard let it through and `start + page_size`
+    /// overflowed BEFORE `.min(len)` clamped it — a panic in debug builds, and
+    /// in release a silent wrap to 49 that the `start < len` guard happened to
+    /// turn into an empty page. `saturating_add` makes both profiles agree with
+    /// `test_tools_list_cursor_past_end_returns_empty`.
+    #[tokio::test]
+    async fn test_tools_list_cursor_usize_max_does_not_overflow() {
+        let server = create_test_server();
+
+        let params = json!({ "cursor": usize::MAX.to_string() });
+        let response = answered(server.handle_tools_list(Some(&params)).await);
+
+        assert!(response.error.is_none(), "got: {:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["tools"].as_array().unwrap().first(), None);
+        assert!(result["nextCursor"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_tools_list_no_cursor_returns_all() {
+        let server = create_test_server();
+
+        let response = answered(server.handle_tools_list(None).await);
+        let result = response.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+
+        // Without cursor, all tools are returned (>50)
+        assert!(tools.len() > 50);
+        // And no nextCursor
+        assert!(result.get("nextCursor").is_none() || result["nextCursor"].is_null());
+    }
+
+    // ============== Request Routing Coverage ==============
 
     // ============== Build Server Extensions Tests ==============
 
@@ -11487,196 +9079,6 @@ rbac:
     // ============== Request Cancellation (MCP 2025-11-25) ==============
 
     #[test]
-    fn test_active_requests_starts_empty() {
-        let active = ActiveRequests::new();
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_register_request_stores_token_in_map() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-1".to_string());
-
-        assert!(!token.is_cancelled(), "fresh token must not be cancelled");
-        assert_eq!(active.len(), 1);
-        assert!(active.contains("req-1"));
-    }
-
-    #[test]
-    fn test_unregister_request_removes_from_map() {
-        let active = ActiveRequests::new();
-        let _ = active.register("req-2".to_string());
-        active.unregister("req-2");
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_unregister_unknown_request_is_noop() {
-        let active = ActiveRequests::new();
-        // Must not panic when the id is not present.
-        active.unregister("never-existed");
-    }
-
-    #[test]
-    fn test_cancel_request_fires_token_and_returns_true() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-3".to_string());
-
-        let cancelled = active.cancel("req-3");
-
-        assert!(cancelled);
-        assert!(
-            token.is_cancelled(),
-            "token must be cancelled after cancel_request"
-        );
-        // Map entry should be removed as part of cancel.
-        assert_eq!(active.len(), 0);
-    }
-
-    #[test]
-    fn test_cancel_unknown_request_returns_false() {
-        let active = ActiveRequests::new();
-        assert!(!active.cancel("unknown"));
-    }
-
-    #[test]
-    fn test_cancel_request_removes_entry_to_prevent_double_cancel() {
-        let active = ActiveRequests::new();
-        let _ = active.register("req-4".to_string());
-
-        // First cancel fires and removes.
-        assert!(active.cancel("req-4"));
-        // Second cancel finds nothing.
-        assert!(!active.cancel("req-4"));
-    }
-
-    /// FIND-038: a cancel notification arriving on session B must NOT
-    /// touch session A's in-flight requests, even if it carries A's id.
-    #[test]
-    fn test_cancel_does_not_cross_sessions() {
-        let session_a = ActiveRequests::new();
-        let session_b = ActiveRequests::new();
-
-        // Session A registers an in-flight request id "42".
-        let token_a = session_a.register("42".to_string());
-
-        // Session B receives notifications/cancelled { requestId: "42" }.
-        // The handler runs against B's local map only.
-        McpServer::handle_cancellation_notification(
-            &session_b,
-            Some(&json!({ "requestId": "42", "reason": "cross-session attack" })),
-        );
-
-        assert!(
-            !token_a.is_cancelled(),
-            "session B must not be able to cancel session A's request"
-        );
-        assert!(
-            session_a.contains("42"),
-            "session A's map must still contain its request"
-        );
-        assert_eq!(
-            session_b.len(),
-            0,
-            "session B's map remains empty (no matching id locally)"
-        );
-    }
-
-    /// End-to-end: verifies that `handle_request_with_cancel` propagates
-    /// the token into the `ToolContext` so that `tools/call` sees a
-    /// cancellable context. Uses the public `handle_tools_call` path with
-    /// an unknown tool (which does no async SSH work) to avoid needing a
-    /// mock executor — the test focuses on the wiring, not the cancel
-    /// mechanics (which are covered by `test_cancel_request_*`).
-    #[tokio::test]
-    async fn test_handle_request_with_cancel_tools_call_routes_token() {
-        let server = create_test_server();
-        let token = tokio_util::sync::CancellationToken::new();
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!("req-with-token")),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "nonexistent_tool_xyz",
-                "arguments": { "host": "no-such-host" }
-            })),
-        };
-
-        // Must not panic, and must produce a response (unknown tool error
-        // or similar). The key assertion is that the wiring compiles and
-        // runs; deeper verification lives in the full integration test
-        // added in commit 6.
-        let response = server
-            .handle_request_with_cancel(request, Some(token), None)
-            .await
-            .expect("only subscriptions/listen yields no response");
-        assert!(response.result.is_some() || response.error.is_some());
-    }
-
-    /// Verifies that the public `handle_request` wrapper still works
-    /// without a cancel token — required for HTTP transport and tests.
-    #[tokio::test]
-    async fn test_handle_request_wrapper_passes_none_cancel_token() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!("wrap-1")),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none());
-    }
-
-    // ============== notifications/cancelled handler ==============
-
-    #[test]
-    fn test_handle_cancellation_notification_fires_token_for_known_id() {
-        let active = ActiveRequests::new();
-        let token = active.register("req-42".to_string());
-        assert!(!token.is_cancelled());
-
-        let params = json!({ "requestId": "req-42", "reason": "user abort" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-
-        assert!(token.is_cancelled(), "token must fire after notification");
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_ignores_unknown_id() {
-        let active = ActiveRequests::new();
-        // No panic, no observable side effect.
-        let params = json!({ "requestId": "never-registered" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_ignores_missing_request_id() {
-        let active = ActiveRequests::new();
-        // Malformed notification (no requestId) must be silently ignored
-        // per MCP spec.
-        let params = json!({ "reason": "nothing specific" });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-    }
-
-    #[test]
-    fn test_handle_cancellation_notification_accepts_numeric_request_id() {
-        // JSON-RPC allows numeric IDs; the normalization to String must
-        // match what register stores for the raw ::Number case.
-        let active = ActiveRequests::new();
-        // The spawn path in run() uses `other.to_string()` for non-string
-        // ids, which yields "7" for Value::Number(7). Test that the
-        // notification handler applies the same normalization.
-        let token = active.register("7".to_string());
-
-        let params = json!({ "requestId": 7 });
-        McpServer::handle_cancellation_notification(&active, Some(&params));
-
-        assert!(token.is_cancelled());
-    }
-
-    #[test]
     fn test_plan_command_from_args_extracts_command_field() {
         let args = serde_json::json!({ "host": "prod", "command": "rm -rf /tmp/x" });
         let cmd = super::plan_command_from_args(Some(&args));
@@ -11690,59 +9092,11 @@ rbac:
         assert!(super::plan_command_from_args(None).is_none());
     }
 
-    /// Confirms the NON-mutation half of the dispatch-chokepoint contract:
-    /// when `handle_request_with_cancel` scopes a request's `_meta` envelope
-    /// onto a session clone (Task 3), the ORIGINAL `SessionContext` the
-    /// caller holds is left untouched — `request_meta` stays `None` and its
-    /// capability reads keep falling back to `caps` alone.
-    ///
-    /// This does NOT prove the scoped clone actually carries the envelope
-    /// to downstream handlers — a regression that dropped
-    /// `session.map(|s| s.with_request_meta(...))` entirely would still
-    /// pass this test, since `session` is `&SessionContext` and the
-    /// original can never be mutated through it either way. That positive
-    /// half is covered by `test_tool_context_capability_flags_come_from_request_meta`
-    /// (unit-level) and end-to-end by the seam tests in tasks 4-6, which
-    /// drive a real `_meta`-bearing request through full dispatch and
-    /// assert on behaviour that only the scoped clone can produce.
-    #[tokio::test]
-    async fn test_dispatch_with_meta_leaves_original_session_unmutated() {
-        let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }
-                }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-        assert!(response.error.is_none());
-
-        // The session-level bundle is untouched by the request-level parse.
-        assert!(session_ctx.request_meta.is_none());
-        assert!(!session_ctx.supports_elicitation());
-    }
-
     #[tokio::test]
     async fn test_tool_context_capability_flags_come_from_request_meta() {
         let server = create_test_server();
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let base = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // No `initialize` ever ran.
         assert!(!base.supports_elicitation());
         assert!(!base.supports_sampling());
@@ -11762,763 +9116,11 @@ rbac:
         assert!(ctx.client_supports_sampling);
     }
 
-    /// THE compatibility-seam test for 3.0.0.
-    ///
-    /// No `initialize` ever happens — a Modern (2026-07-28) client's very
-    /// first message is `tools/call`, and the only place it declares
-    /// elicitation support is the per-request `_meta` envelope. The
-    /// fail-closed destructive gate must honour that declaration, otherwise
-    /// every `destructive_hint: true` tool starts refusing the moment the
-    /// handshake is deleted.
-    ///
-    /// Rewritten for MRTR: the proof used to be "the server sent
-    /// `elicitation/create`", which is the pattern this revision deleted. The
-    /// proof is now "the server answered `input_required` carrying an
-    /// `elicitation/create` request" — the same capability check, observed
-    /// where the answer actually appears. A gate that ignored `_meta` would
-    /// refuse with `isError` instead, which is what the second half asserts is
-    /// NOT happening.
-    #[tokio::test]
-    async fn test_destructive_gate_honours_elicitation_from_request_meta_only() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-        // Proof of the premise: no handshake ran, so the session flags are
-        // all false and only the envelope can grant the capability.
-        assert!(!session_ctx.supports_elicitation());
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" },
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "ExampleClient",
-                        "version": "1.0.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }
-                }
-            })),
-        };
-
-        let result = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response")
-            .result
-            .expect("an input_required result");
-
-        assert_eq!(
-            result["resultType"], "input_required",
-            "the gate ignored the per-request _meta envelope: {result}"
-        );
-        assert_eq!(
-            result["inputRequests"]["confirm_destructive"]["method"], "elicitation/create",
-            "{result}"
-        );
-        assert!(
-            result["requestState"].is_string(),
-            "a confirmation the server cannot verify on retry is not a gate: {result}"
-        );
-        assert!(
-            !result["isError"].as_bool().unwrap_or(false),
-            "asking for input is not an error: {result}"
-        );
-    }
-
-    /// The fail-closed half: a request with NO envelope and no handshake
-    /// must still be refused. Without this, the test above could pass by
-    /// the gate having been disabled rather than by the seam working.
-    #[tokio::test]
-    async fn test_destructive_gate_still_refuses_without_meta_or_handshake() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" }
-            }))),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        assert!(response.error.is_none());
-        let result = response.result.unwrap();
-        let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            text.contains("did not declare the `elicitation` capability"),
-            "unexpected error text: {text}"
-        );
-    }
-
-    /// INVERTED by C3, and kept rather than deleted because the property
-    /// that replaced the old one is worth as much and is newly true.
-    ///
-    /// This test used to assert the Legacy fallback: a request carrying no
-    /// `_meta` reached the destructive-elicitation gate, which fell back to
-    /// `session.caps` instead of denying by default. C3 makes that
-    /// unreachable — a capability-less request is refused `-32602` at the
-    /// dispatch chokepoint and never arrives. Asserting the old behaviour
-    /// would now be asserting something no request can produce.
-    ///
-    /// What is asserted instead is that the path is CLOSED, not merely that
-    /// the old test disappeared: `caps` is deliberately set to grant
-    /// elicitation, and the point is that granting it changes nothing,
-    /// because C3 fires first. A bare deletion would have left "the fallback
-    /// is unreachable" as a claim in a commit message with no test behind it.
-    ///
-    /// It also still carries task 68's evidence. `SessionCapabilities`
-    /// survives only if a production caller writes to it; nothing does, which
-    /// is why `set_supports_elicitation(true)` has to be called by hand here.
-    /// A recon that ran task 68's writer-search before task 15 landed found
-    /// STOP; after it, GO. What C3 adds is that the READ side is dead too, so
-    /// task 68 removes a fallback branch rather than a live security gate.
-    #[tokio::test]
-    async fn the_legacy_capability_fallback_is_unreachable_through_dispatch() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
-
-        // No `_meta` anywhere on this request — the exact shape C3 refuses.
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        let error = response
-            .error
-            .expect("a capability-less request must be refused, not served");
-        assert_eq!(
-            error.code, -32602,
-            "C3 must refuse before the destructive gate is consulted: {error:?}"
-        );
-
-        // The gate was never consulted, so nothing was asked for. Observed on
-        // the RESULT now rather than on the notification channel: an elicited
-        // call answers `resultType: "input_required"`, so its absence is the
-        // same evidence the old channel-watching task collected, without
-        // waiting on a request this server no longer sends.
-        assert!(
-            response.result.is_none(),
-            "C3 refused before the gate, so there is no input_required either: {:?}",
-            response.result
-        );
-
-        // And no tool ran. The old test asserted a `result` here — the
-        // decline path's content block — which only exists when the call
-        // reaches the gate. A refused request has no result at all, and
-        // asserting that is what distinguishes "refused early" from
-        // "elicited and declined": both leave the tool unexecuted, but only
-        // one of them leaves the client without an answer it can act on.
-        assert!(
-            response.result.is_none(),
-            "a refused request must carry no result: {:?}",
-            response.result
-        );
-    }
-
-    /// `handle_request` — the session-less entry point — must never answer a
-    /// `subscriptions/listen` with a RESULT.
-    ///
-    /// The guarantee is "an error, whichever error", not a particular code,
-    /// and that is deliberate. Two different arms can answer here: the session
-    /// guard inside `handle_subscriptions_listen`, which is what fires today,
-    /// and the `unwrap_or_else` fallback in `handle_request`, which is
-    /// currently unreachable. Pinning one code would make this test a map of
-    /// which arm happens to run rather than a statement about what a caller
-    /// may receive.
-    ///
-    /// What must never happen is a synthesized success. An immediate `result`
-    /// for a listen is an answer to a request the spec keeps open until
-    /// graceful teardown — the client would believe its subscription was
-    /// closed the instant it opened, and stop reading.
-    #[tokio::test]
-    async fn session_less_listen_is_always_an_error_never_a_result() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(7)),
-            method: "subscriptions/listen".to_string(),
-            params: Some(params_declaring_nothing(json!({
-                "notifications": { "toolsListChanged": true }
-            }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(
-            response.result.is_none(),
-            "a transport that cannot stream must be refused, not handed a \
-             fabricated result: {:?}",
-            response.result
-        );
-        assert!(
-            response.error.is_some(),
-            "and the refusal must be an error rather than an empty success"
-        );
-        assert_eq!(
-            response.id,
-            Some(json!(7)),
-            "addressed to the request it refuses"
-        );
-    }
-
     // ============== C3: mandatory clientCapabilities envelope ==============
-
-    /// The refusal itself. `-32602`, because an absent envelope makes the
-    /// request MALFORMED — it is not a capability negotiation failure, which
-    /// is what `-32021` means and which presumes a well-formed envelope.
-    ///
-    /// `params: None` is a DIFFERENT input from `params: Some({})`, which
-    /// `an_empty_envelope_is_refused_by_naming_the_revision_first` covers:
-    /// absent params versus a params object with no `_meta`. Both must refuse,
-    /// and a guard that dereferenced params could pass one while panicking on
-    /// the other.
-    ///
-    /// It names `protocolVersion` rather than `clientCapabilities` because
-    /// both required keys are missing and the version is reported first — see
-    /// `missing_required_envelope_field`. This test used to assert
-    /// `clientCapabilities` here, which was only ever true because the version
-    /// was not checked at all.
-    #[tokio::test]
-    async fn a_request_with_no_params_at_all_is_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: None,
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an envelope-less request must be refused");
-
-        assert_eq!(error.code, -32602, "{error:?}");
-        // The message is asserted, not merely the code. A client that gets
-        // "Invalid params" on `tools/list` has no way to guess which param;
-        // naming the key is the whole difference between an actionable
-        // refusal and a dead end.
-        assert!(
-            error.message.contains("protocolVersion"),
-            "the refusal must name the missing key: {}",
-            error.message
-        );
-    }
-
-    /// An `_meta` that carries everything EXCEPT `clientCapabilities` is
-    /// refused too.
-    ///
-    /// Not the same case as the test above, and worth its own: a client that
-    /// sends `protocolVersion` and `clientInfo` has clearly implemented the
-    /// envelope and merely omitted one key, which is the likeliest real
-    /// mistake. `RequestMeta` collapses both to the same `None`, so without
-    /// this test the gate could be narrowed to "no `_meta` at all" and stay
-    /// green.
-    #[tokio::test]
-    async fn a_meta_without_client_capabilities_is_also_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "test-client", "version": "1.0.0"
-                    }
-                }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an envelope missing only clientCapabilities is still malformed");
-        assert_eq!(error.code, -32602, "{error:?}");
-        // Naming the key, not just the code. Both required-field refusals are
-        // `-32602`, so a code-only assertion stays green if the two arms are
-        // swapped — and a client told "protocolVersion" when it sent one has
-        // been handed a dead end.
-        assert!(
-            error.message.contains("clientCapabilities"),
-            "this arm must name clientCapabilities, not the version: {}",
-            error.message
-        );
-    }
-
-    /// THE POSITIVE TWIN of the two above. An empty `{}` is an authoritative
-    /// declaration of no capabilities, not an omission, and must be SERVED.
-    ///
-    /// Without this, "C3 refuses requests without capabilities" is equally
-    /// satisfied by a server that refuses every request, which would be a far
-    /// worse bug with the same green tests.
-    #[tokio::test]
-    async fn an_empty_capabilities_object_is_served_not_refused() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none(), "{:?}", response.error);
-        assert!(
-            response.result.expect("a tools/list result")["tools"].is_array(),
-            "the request must be served on its merits, not merely not-refused"
-        );
-    }
-
-    /// EXEMPTION 1, and its reason is an interop contract rather than
-    /// convenience.
-    ///
-    /// The client-side probe reads "a discovery result = modern", "a specific
-    /// modern protocol error = modern but wrong version", and "other errors =
-    /// LEGACY, fall back to `initialize`". A `-32602` is an "other error", so
-    /// gating discover would make every dual-era client classify this Modern
-    /// server as Legacy, send `initialize`, get `-32022`, and give up.
-    ///
-    /// Asserted on the RESULT, not on "no error": a server that answered
-    /// `-32601` would also have `error.is_some()` false-negative-free but
-    /// would fail the probe just the same.
-    #[tokio::test]
-    async fn server_discover_is_exempt_so_the_client_probe_still_works() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "server/discover".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(
-            response.error.is_none(),
-            "a bare server/discover must not be refused — the probe reads any \
-             error other than -32022 as `this server is Legacy`: {:?}",
-            response.error
-        );
-        assert_eq!(
-            response.result.expect("a discovery result")["resultType"],
-            json!("complete"),
-            "the probe needs a discovery RESULT, not merely a non-error"
-        );
-    }
-
-    /// EXEMPTION 2, failing in the opposite direction from exemption 1.
-    ///
-    /// A Legacy client has no `_meta` by construction — it predates the
-    /// envelope. Versioning says a modern-only server SHOULD name the
-    /// versions it supports in any error it returns to `initialize`, because
-    /// "this message may be the only diagnostic they can surface to users".
-    /// A `-32602` names no version, so gating `initialize` would replace the
-    /// one actionable message a Legacy client can show with "invalid params".
-    #[tokio::test]
-    async fn legacy_initialize_is_exempt_so_it_still_names_its_versions() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "initialize".to_string(),
-            params: Some(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "legacy", "version": "1.0.0" }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("Legacy initialize is still refused, just not by C3");
-        assert_eq!(
-            error.code, -32022,
-            "C3 must not shadow the one error a Legacy client can act on: {error:?}"
-        );
-        assert_eq!(
-            error.data.expect("-32022 must carry the supported list")["supported"],
-            json!(["2026-07-28"]),
-            "the SHOULD is about NAMING the versions, so the payload is the test"
-        );
-    }
-
-    /// A Notification is exempt, and for a reason stronger than the spec's
-    /// wording: JSON-RPC 2.0 §4.1 forbids answering one, so there is no id a
-    /// `-32602` could be addressed to. Gating notifications would mean either
-    /// inventing a response for a message that must not receive one, or
-    /// refusing silently — and a silent refusal is indistinguishable from
-    /// delivery.
-    #[tokio::test]
-    async fn a_notification_without_capabilities_is_not_refused() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            method: "notifications/cancelled".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request).await;
-        assert_ne!(
-            response.error.as_ref().map(|e| e.code),
-            Some(-32602),
-            "a notification carries no id, so C3 must not fire on it: {:?}",
-            response.error
-        );
-    }
 
     // ============== The DECLARED protocol revision is enforced ==============
 
-    /// The envelope's `protocolVersion` had no production consumer at all: it
-    /// was parsed into `RequestMeta` and read by nobody, so a client
-    /// declaring any string whatsoever was served normally. The whole gate
-    /// went in green without a single existing test changing, which is the
-    /// measure of how uncovered it was.
-    #[tokio::test]
-    async fn a_declared_unsupported_revision_is_refused_with_32022() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2025-11-25",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("a revision this server does not speak must be refused");
-
-        assert_eq!(error.code, -32022, "{error:?}");
-        let data = error.data.expect("-32022 must carry the supported list");
-        assert_eq!(data["supported"], json!(["2026-07-28"]));
-        assert_eq!(
-            data["requested"],
-            json!("2025-11-25"),
-            "the refusal must echo what was asked for, or the client cannot tell \
-             which of its declarations was wrong"
-        );
-    }
-
-    /// THE POSITIVE TWIN. The same request declaring the revision this server
-    /// speaks is served. Without it, "unsupported revisions are refused" is
-    /// equally satisfied by a gate that refuses every declared revision.
-    #[tokio::test]
-    async fn a_declared_supported_revision_is_served() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(response.error.is_none(), "{:?}", response.error);
-        assert!(response.result.expect("a tools/list result")["tools"].is_array());
-    }
-
     // ============== serverInfo on every result ==============
-
-    /// The SHOULD, on an ordinary method: *"Servers SHOULD include ...
-    /// `io.modelcontextprotocol/serverInfo` ... in every result's `_meta`"*.
-    #[tokio::test]
-    async fn an_ordinary_result_carries_server_info() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(params_declaring_nothing(json!({}))),
-        };
-
-        let result = server
-            .handle_request(request)
-            .await
-            .result
-            .expect("a tools/list result");
-        let info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
-        assert_eq!(info["name"], SERVER_NAME, "{result}");
-        assert_eq!(info["version"], SERVER_VERSION, "{result}");
-    }
-
-    /// The stamp must not contradict the rich identity `server/discover`
-    /// publishes. They are built in two different places by two different
-    /// expressions, and a client that cached discovery and then reads a tool
-    /// result has to see the same server.
-    #[tokio::test]
-    async fn an_ordinary_result_identifies_the_same_server_as_discovery() {
-        let server = create_test_server();
-
-        let discover = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "server/discover".to_string(),
-                params: None,
-            })
-            .await
-            .result
-            .expect("a discovery result");
-        let ordinary = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(2)),
-                method: "prompts/list".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await
-            .result
-            .expect("a prompts/list result");
-
-        let key = "io.modelcontextprotocol/serverInfo";
-        assert_eq!(
-            discover["_meta"][key]["name"],
-            ordinary["_meta"][key]["name"]
-        );
-        assert_eq!(
-            discover["_meta"][key]["version"],
-            ordinary["_meta"][key]["version"]
-        );
-    }
-
-    /// Discovery keeps the RICH identity it builds — the stamp inserts, it
-    /// never overwrites. Without this, a one-character change from
-    /// `or_insert_with` to an unconditional insert would silently strip the
-    /// icons and description a client uses to render this server, and every
-    /// other test here would stay green.
-    #[tokio::test]
-    async fn the_stamp_does_not_flatten_the_discovery_identity() {
-        let server = create_test_server();
-        let result = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "server/discover".to_string(),
-                params: None,
-            })
-            .await
-            .result
-            .expect("a discovery result");
-
-        let info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
-        assert!(
-            info["icons"].is_array(),
-            "discovery keeps its icons: {info}"
-        );
-        assert!(
-            info["description"].is_string(),
-            "discovery keeps its description: {info}"
-        );
-    }
-
-    /// An ERROR carries no `result`, so there is no `_meta` to stamp and the
-    /// response must not grow one.
-    #[tokio::test]
-    async fn an_error_response_is_not_stamped() {
-        let server = create_test_server();
-        let response = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "nope/nope".to_string(),
-                params: Some(params_declaring_nothing(json!({}))),
-            })
-            .await;
-
-        assert!(response.error.is_some());
-        assert!(response.result.is_none(), "{response:?}");
-    }
-
-    /// An ABSENT `protocolVersion` is `-32602`, and this test is the deliberate
-    /// inversion of the one that used to pin the opposite.
-    ///
-    /// That test said: "nothing in this tree establishes the revision field as
-    /// mandatory... If a source turns up saying otherwise, this is the test
-    /// that has to be deliberately deleted." The source is the per-request
-    /// protocol fields table, which marks `protocolVersion` `Required: Yes`
-    /// alongside `clientCapabilities`, and then states the consequence without
-    /// qualification: *"A request missing any required field is malformed; the
-    /// server MUST reject it with JSON-RPC error code `-32602` (Invalid
-    /// params)."*
-    ///
-    /// Asserting the CODE and not just the presence of an error, because
-    /// `-32022` is the neighbouring refusal and the two are not
-    /// interchangeable: this one says "you sent no version", that one says "you
-    /// sent one I do not speak" and carries the list to recover with.
-    #[tokio::test]
-    async fn an_absent_revision_declaration_is_invalid_params() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            // Deliberately NOT `params_declaring_nothing`: that helper now
-            // sends a complete envelope, which is the whole point of it.
-            params: Some(json!({
-                "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        let error = response.error.expect("an absent revision is refused");
-        assert_eq!(error.code, -32602, "{error:?}");
-        assert!(
-            error.message.contains("protocolVersion"),
-            "the message must name the missing key: {}",
-            error.message
-        );
-        assert!(response.result.is_none());
-    }
-
-    /// Both required keys absent names the VERSION, not the capabilities.
-    ///
-    /// A client sending no envelope at all gets one refusal, and it should be
-    /// the one that tells it which era it got wrong. Naming
-    /// `clientCapabilities` first would invite it to add that key and be
-    /// refused again for the other.
-    #[tokio::test]
-    async fn an_empty_envelope_is_refused_by_naming_the_revision_first() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(json!({})),
-        };
-
-        let error = server
-            .handle_request(request)
-            .await
-            .error
-            .expect("an empty envelope is refused");
-        assert_eq!(error.code, -32602, "{error:?}");
-        assert!(
-            error.message.contains("protocolVersion"),
-            "{}",
-            error.message
-        );
-    }
-
-    /// `server/discover` answers a DISCOVERY RESULT even to a client declaring
-    /// a revision this server does not speak, and the exemption is not
-    /// symmetry with the capability gate — it has its own reason.
-    ///
-    /// The discovery result is where a client reads `supportedVersions` and
-    /// picks one; the probe says "if the server returns a discovery result, it
-    /// is modern and the client should select a mutually supported version".
-    /// Refusing it would deny the client the very list it needs in order to
-    /// recover, and would do so at the one message designed to hand that list
-    /// over.
-    #[tokio::test]
-    async fn server_discover_answers_even_a_client_declaring_a_wrong_revision() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "server/discover".to_string(),
-            params: Some(json!({
-                "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" }
-            })),
-        };
-
-        let response = server.handle_request(request).await;
-        assert!(
-            response.error.is_none(),
-            "discover must hand over the version list, not refuse: {:?}",
-            response.error
-        );
-        assert_eq!(
-            response.result.expect("a discovery result")["supportedVersions"],
-            json!(["2026-07-28"]),
-            "and the list is the whole point of answering"
-        );
-    }
-
-    /// Precedence: an explicit empty `clientCapabilities` in the request
-    /// envelope is an authoritative denial and beats a stale handshake flag.
-    #[tokio::test]
-    async fn test_request_meta_empty_capabilities_overrides_initialize() {
-        let mut config = test_config();
-        config.security.require_elicitation_on_destructive = true;
-        let (server, _audit_task) = McpServer::new(config);
-
-        let (session_ctx, _rx) = session_declaring(&json!({ "elicitation": {} }));
-
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "tools/call".to_string(),
-            params: Some(json!({
-                "name": "ssh_cron_remove",
-                "arguments": { "host": "prod", "name": "backup" },
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            })),
-        };
-
-        let response = server
-            .handle_request_with_cancel(request, None, Some(&session_ctx))
-            .await
-            .expect("only subscriptions/listen yields no response");
-
-        let result = response.result.unwrap();
-        let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            text.contains("did not declare the `elicitation` capability"),
-            "per-request denial did not override the handshake flag: {text}"
-        );
-    }
 
     #[tokio::test]
     async fn test_client_overrides_resolve_from_request_meta_client_info() {
@@ -12533,8 +9135,8 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let base = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // No handshake: `runtime_max_output` was never written.
         assert!(base.runtime_max_output.read().await.is_none());
 
@@ -12565,8 +9167,8 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let base = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let base = SessionContext::new(Principal::Stdio, tx);
         // Explicit operator action (`ssh_config_set`) wins over the profile.
         *base.runtime_max_output.write().await = Some(9999);
 
@@ -12597,170 +9199,12 @@ rbac:
         }];
         let (server, _audit_task) = McpServer::new(config);
 
-        let (tx, _rx) = mpsc::channel::<WriterMessage>(8);
-        let session_ctx = SessionContext::new(tx);
+        let (tx, _rx) = mpsc::channel(8);
+        let session_ctx = SessionContext::new(Principal::Stdio, tx);
 
         let ctx = server
             .create_tool_context(None, None, Some(&session_ctx))
             .await;
         assert_eq!(ctx.config.limits.max_output_chars, 40_000);
-    }
-
-    /// Modern (2026-07-28) removed `logging/setLevel`; the level rides on
-    /// each request's `_meta` instead.
-    #[tokio::test]
-    async fn test_logging_set_level_is_method_not_found() {
-        let server = create_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "logging/setLevel".to_string(),
-            params: Some(params_declaring_nothing(json!({ "level": "info" }))),
-        };
-
-        let response = server.handle_request(request).await;
-
-        assert!(response.result.is_none());
-        assert_eq!(response.error.expect("must error").code, -32601);
-    }
-
-    /// THE TEARDOWN ORDER, which the migration notes carried as "covered by
-    /// no test".
-    ///
-    /// `serve_session` sweeps the subscription registry BEFORE dropping its
-    /// own sender clones. That order is load-bearing, not tidiness: a live
-    /// subscription holds its own `Sender` clone of the writer channel, so if
-    /// the sweep ran after the wait — or not at all — `rx.recv()` would never
-    /// yield `None`, the natural drain would never complete, and teardown
-    /// would fall through to the cancellation backstop.
-    ///
-    /// The in-memory harness is what makes this measurable at all.
-    /// `ChannelWriter::send` returns `Ok(())` unconditionally, so the writer's
-    /// other exit — a failed send — is unreachable here. That is usually a
-    /// weakness of in-process tests; here it is the point, because it leaves
-    /// `recv() -> None` as the ONLY way out and so puts the whole weight of
-    /// the test on the sweep.
-    ///
-    /// Measured on TIME because the order has no other observable: both the
-    /// fast path and the backstop end with the session returning, and only
-    /// the latency separates them. 500 ms sits far below the 2 s drain budget,
-    /// so a slow machine cannot drift into the backstop and still pass.
-    #[tokio::test]
-    async fn test_serve_session_sweeps_subscriptions_before_awaiting_the_writer() {
-        let server = Arc::new(create_test_server());
-        let (session, client_tx, mut server_rx) = in_memory_session();
-        let serve = tokio::spawn(
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        );
-
-        client_tx
-            .send(client_request(
-                1,
-                "subscriptions/listen",
-                Some(params_declaring_nothing(
-                    json!({ "notifications": { "toolsListChanged": true } }),
-                )),
-            ))
-            .unwrap();
-
-        // The acknowledgement is the sequencing device AND the premise: it
-        // proves the registry is actually holding a sender clone at the
-        // moment EOF arrives. Without it the test could pass because nothing
-        // was ever registered.
-        let ack = tokio::time::timeout(std::time::Duration::from_secs(3), server_rx.recv())
-            .await
-            .expect("no acknowledgement within 3s — the subscription never registered")
-            .expect("session writer channel closed");
-        match ack {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-            }
-            WriterMessage::Response(_) => {
-                panic!("expected the listen acknowledgement, not a response or batch")
-            }
-        }
-
-        // EOF: the reader's senders are gone, so the loop ends.
-        drop(client_tx);
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
-            .await
-            .expect("serve_session must return after EOF")
-            .expect("serve_session panicked");
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "teardown took {elapsed:?}: the subscription's sender clone outlived \\
-             the drain, so the registry sweep did not run before the wait"
-        );
-    }
-
-    /// G-15: a stdio session whose reader hits EOF must return promptly.
-    /// `Sender` clones of the writer channel are live at teardown — the
-    /// local `tx` and `session_ctx.notification_tx` — so
-    /// `writer_handle.await` blocks forever unless both are dropped first.
-    /// 500 ms is well under the 2 s belt-and-braces timeout, so a version
-    /// that only has the timeout still fails.
-    ///
-    /// The audit counted a third clone, owned by `FanoutGuard`. The fanout
-    /// was deleted in 3.0.0 and `SubscriptionRegistry` took its place, so
-    /// this test lost its closing assertion that the registry held no
-    /// leaked sender. That gap is DECLARED rather than papered over: this
-    /// session never sends `subscriptions/listen`, so asserting the
-    /// subscription registry is empty afterwards would be satisfied by a
-    /// server that never registers anything and by one that never cleans
-    /// up — it would read as coverage while proving nothing. A real
-    /// subscription-leak test needs a session that actually subscribes,
-    /// and belongs with the `serve_session` teardown work.
-    #[tokio::test]
-    async fn test_serve_session_returns_promptly_on_eof() {
-        use crate::mcp::transport::{Session, SessionReader, SessionWriter};
-
-        struct EofReader;
-
-        #[async_trait::async_trait]
-        impl SessionReader for EofReader {
-            async fn recv(
-                &mut self,
-            ) -> Option<
-                std::result::Result<
-                    crate::mcp::protocol::JsonRpcMessage,
-                    crate::mcp::protocol::JsonRpcError,
-                >,
-            > {
-                None
-            }
-        }
-
-        struct NullWriter;
-
-        #[async_trait::async_trait]
-        impl SessionWriter for NullWriter {
-            async fn send(&mut self, _msg: WriterMessage) -> crate::error::Result<()> {
-                Ok(())
-            }
-        }
-
-        let server = Arc::new(create_test_server());
-        let session = Session {
-            reader: Box::new(EofReader),
-            writer: Box::new(NullWriter),
-        };
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Arc::clone(&server).serve_session(session, tokio_util::sync::CancellationToken::new()),
-        )
-        .await
-        .expect("serve_session must return on EOF, not hang");
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "serve_session took {elapsed:?} to return after EOF"
-        );
     }
 }

@@ -2,9 +2,9 @@
 
 use std::sync::LazyLock;
 
-use libfuzzer_sys::fuzz_target;
-use bridge_mcp::config::SecurityConfig;
 use bridge_mcp::CommandValidator;
+use bridge_mcp::config::SecurityConfig;
+use libfuzzer_sys::fuzz_target;
 
 // Create validator ONCE at startup, reuse for all fuzz inputs
 static CONFIG: LazyLock<SecurityConfig> = LazyLock::new(SecurityConfig::default);
@@ -18,10 +18,7 @@ fuzz_target!(|data: &str| {
 
     // 1. Empty commands must always be rejected
     if data.trim().is_empty() {
-        assert!(
-            result.is_err(),
-            "Empty command should be rejected"
-        );
+        assert!(result.is_err(), "Empty command should be rejected");
     }
 
     // 2. Dangerous commands from default blacklist should be rejected

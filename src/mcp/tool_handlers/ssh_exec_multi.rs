@@ -16,6 +16,7 @@ use crate::domain::ExecuteCommandUseCase;
 use crate::domain::OutputCache;
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::{elapsed_ms, u64_to_usize, usize_to_u64};
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::ExecutorRouter;
@@ -99,7 +100,7 @@ struct MultiExecResult {
 }
 
 /// SSH Exec Multi tool handler
-#[mcp_tool(name = "ssh_exec_multi", group = "core", annotation = "mutating")]
+#[mcp_tool(name = "ssh_exec_multi", group = "core", annotation = "destructive")]
 pub struct SshExecMultiHandler;
 
 impl SshExecMultiHandler {
@@ -231,10 +232,9 @@ impl ToolHandler for SshExecMultiHandler {
         let use_sudo = args.sudo.unwrap_or(false);
         let sudo_user: Arc<str> = Arc::from(args.sudo_user.as_deref().unwrap_or("root"));
 
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
 
         let fail_fast = args.fail_fast.unwrap_or(false);
         let cancel_token = tokio_util::sync::CancellationToken::new();
@@ -270,13 +270,13 @@ impl ToolHandler for SshExecMultiHandler {
         // Collect results, reporting progress as each host completes.
         // The reporter is `None` if the client did not request progress;
         // calls then become a cheap no-op.
-        let progress = ctx.progress_reporter(Some(args.hosts.len() as u64));
+        let progress = ctx.progress_reporter(Some(usize_to_u64(args.hosts.len())));
         let mut results = Vec::with_capacity(args.hosts.len());
         let mut completed: u64 = 0;
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
                 Ok(host_result) => {
-                    completed += 1;
+                    completed = completed.saturating_add(1);
                     if let Some(reporter) = progress.as_ref() {
                         reporter.report(
                             completed,
@@ -311,7 +311,7 @@ impl ToolHandler for SshExecMultiHandler {
         });
 
         let succeeded = results.iter().filter(|r| r.success).count();
-        let failed = results.len() - succeeded;
+        let failed = results.iter().filter(|r| !r.success).count();
 
         // Le fait, pas le verdict — et seulement quand il a un référent unique.
         //
@@ -354,7 +354,7 @@ impl ToolHandler for SshExecMultiHandler {
             let baseline = args
                 .diff_baseline
                 .clone()
-                .unwrap_or_else(|| args.hosts[0].clone());
+                .unwrap_or_else(|| args.hosts.first().cloned().unwrap_or_default());
             let normalize = args.normalize.unwrap_or(false);
 
             match crate::domain::diff::compute_multi_host_diff(&baseline, &diff_inputs, normalize) {
@@ -441,7 +441,7 @@ async fn execute_on_host(
             exit_code: None,
             output: None,
             error: Some("Rate limit exceeded".to_string()),
-            duration_ms: Some(elapsed_ms(&start)),
+            duration_ms: Some(elapsed_ms(start.elapsed())),
         };
     }
 
@@ -453,7 +453,7 @@ async fn execute_on_host(
             exit_code: None,
             output: None,
             error: Some("Host config not found".to_string()),
-            duration_ms: Some(elapsed_ms(&start)),
+            duration_ms: Some(elapsed_ms(start.elapsed())),
         };
     };
 
@@ -488,7 +488,7 @@ async fn execute_on_host(
                 "'sudo' requires a POSIX shell; host '{host_name}' uses '{}'.",
                 format!("{:?}", host_config.effective_shell()).to_lowercase()
             )),
-            duration_ms: Some(elapsed_ms(&start)),
+            duration_ms: Some(elapsed_ms(start.elapsed())),
         };
     }
     let elevated = if use_sudo {
@@ -534,7 +534,7 @@ async fn execute_on_host(
                         exit_code: None,
                         output: None,
                         error: Some(reason),
-                        duration_ms: Some(elapsed_ms(&start)),
+                        duration_ms: Some(elapsed_ms(start.elapsed())),
                     };
                 }
             }
@@ -585,7 +585,7 @@ async fn execute_on_host(
     // end of the function, across `process_success` and the truncation awaits.
     drop(elevated);
 
-    let duration_ms = Some(elapsed_ms(&start));
+    let duration_ms = Some(elapsed_ms(start.elapsed()));
 
     match output {
         Ok(output) => {
@@ -638,11 +638,6 @@ async fn execute_on_host(
             }
         }
     }
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn elapsed_ms(start: &Instant) -> u64 {
-    start.elapsed().as_millis() as u64
 }
 
 #[cfg(test)]
@@ -1316,16 +1311,6 @@ mod tests {
             "summary.divergent_hosts should serialize"
         );
         assert!(json.contains("web3"), "divergent host web3 should appear");
-    }
-
-    // ============== elapsed_ms Tests ==============
-
-    #[test]
-    fn test_elapsed_ms_immediate() {
-        let start = std::time::Instant::now();
-        let elapsed = elapsed_ms(&start);
-        // Should be very small
-        assert!(elapsed < 100);
     }
 
     // ============== SshExecMultiArgs Tests ==============

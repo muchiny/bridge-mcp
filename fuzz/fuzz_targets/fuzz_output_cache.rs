@@ -1,6 +1,6 @@
 #![no_main]
-use libfuzzer_sys::fuzz_target;
 use bridge_mcp::domain::output_cache::OutputCache;
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: (u16, u16, &str)| {
     let (offset_raw, limit_raw, content) = data;

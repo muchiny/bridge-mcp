@@ -1,7 +1,7 @@
 #![no_main]
 
-use bridge_mcp::domain::yaml::parse_yaml;
 use bridge_mcp::Config;
+use bridge_mcp::domain::yaml::parse_yaml;
 use libfuzzer_sys::fuzz_target;
 
 // The old target called `serde_saphyr::from_str::<Config>` BARE and asserted

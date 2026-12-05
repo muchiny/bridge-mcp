@@ -66,7 +66,7 @@ fi
 
 mapfile -d '' -t files <"$tracked_list"
 
-if [ "${#files[@]}" -eq 0 ]; then
+if [[ "${#files[@]}" -eq 0 ]]; then
     echo "ERROR: 'git ls-files' listed no tracked files; refusing to report a clean scan." >&2
     exit 1
 fi

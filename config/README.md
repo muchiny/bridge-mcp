@@ -294,12 +294,14 @@ host, those handshakes add up — measured overhead in Sprint 1 was
 **~120 ms per invocation** on a LAN-direct Raspberry Pi.
 
 A local daemon amortizes that cost by keeping the pool alive between
-invocations. The daemon listens on a Unix socket
-(`$XDG_RUNTIME_DIR/bridge-mcp.sock` by default, or
-`/tmp/bridge-mcp-$UID.sock` on systems without XDG runtime). CLI
-commands detect the socket and forward their `tools/call` requests over
-it; if the socket is absent, they transparently fall back to the
-stateless path.
+invocations. The daemon listens on a Unix socket:
+`$XDG_RUNTIME_DIR/bridge-mcp.sock` by default, or
+`~/.local/state/bridge-mcp/bridge-mcp.sock` when `XDG_RUNTIME_DIR` is unset
+or other users can enter it, in a directory of mode `0700` that `daemon
+start` creates. CLI commands detect
+the socket and forward their `tools/call` requests over it, to a daemon of
+the same user only; if the socket is absent, or served by another user, they
+run the call themselves.
 
 ### Usage
 
@@ -315,13 +317,14 @@ bridge-mcp tool ssh_docker_ps host=raspberry
 # Check daemon status
 bridge-mcp daemon status
 
-# Stop the daemon (sends SIGTERM)
+# Stop the daemon (sends SIGTERM, then waits until it has shut down)
 bridge-mcp daemon stop
 ```
 
 Override the socket path with `--socket-path` on any `daemon`
-subcommand. Useful for testing or multi-user systems where you need to
-avoid the default `/tmp` fallback.
+subcommand, for testing or for a second daemon. Put it in a directory only
+you can write: in a shared one another user can take the name first, and
+the daemon then refuses to start.
 
 ### What the daemon supports in this release
 
@@ -354,12 +357,21 @@ mode.
 
 ### Security notes
 
-- The socket inherits the permissions of `$XDG_RUNTIME_DIR` — on modern
-  Linux, that directory is `0700` and owned by your user, so only you
-  can connect.
-- The daemon uses a PID lock file (`<socket>.pid`) to prevent
-  double-start. If the daemon crashes, the next `daemon start` detects
-  the stale PID and takes over automatically.
+- The socket is `0600` and the daemon serves only your user (and root),
+  whatever the directory. The default directory is one only you can
+  enter: `$XDG_RUNTIME_DIR` is used only when it is yours and `0700`.
+- The state directory must be on storage of this machine. On a home
+  shared by several machines over NFS the pid lock is shared with them and
+  the socket is not: set `XDG_RUNTIME_DIR` or pass `--socket-path`.
+- With `--socket-path`, choose a directory only you can write: in a shared
+  one another user can take the name first, or move the socket away.
+- The daemon holds a lock on its pid file (`<socket>.pid`, `0600`) to prevent
+  double-start. If the daemon crashes, the kernel releases the lock and the
+  next `daemon start` takes the file over. A pid file reached through a
+  symbolic link or a hard link is refused.
+- The CLI reads at most 64 MiB of an answer, or eight times its own
+  `limits.max_output_bytes` when that is more: give the CLI and the daemon
+  the same configuration.
 
 ## CLI data-reduction flags
 

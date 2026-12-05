@@ -1,9 +1,9 @@
 #![no_main]
-use bridge_mcp_fuzz::assert_arrives_as_text;
-use libfuzzer_sys::fuzz_target;
 use bridge_mcp::config::ShellType;
 use bridge_mcp::domain::use_cases::docker::DockerCommandBuilder;
 use bridge_mcp::domain::use_cases::shell;
+use bridge_mcp_fuzz::assert_arrives_as_text;
+use libfuzzer_sys::fuzz_target;
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,
@@ -109,8 +109,7 @@ fuzz_target!(|data: &str| {
     assert_compose_remote_loaders_off(&cmd, data);
 
     // volume ls
-    let cmd =
-        DockerCommandBuilder::build_volume_ls_command(Some("docker"), Some(data), Some(data));
+    let cmd = DockerCommandBuilder::build_volume_ls_command(Some("docker"), Some(data), Some(data));
     assert_arrives_as_text(&cmd, data, "volume_ls");
 
     // network ls
@@ -119,13 +118,11 @@ fuzz_target!(|data: &str| {
     assert_arrives_as_text(&cmd, data, "network_ls");
 
     // volume inspect
-    let cmd =
-        DockerCommandBuilder::build_volume_inspect_command(Some("docker"), data, Some(data));
+    let cmd = DockerCommandBuilder::build_volume_inspect_command(Some("docker"), data, Some(data));
     assert_arrives_as_text(&cmd, data, "volume_inspect");
 
     // network inspect
-    let cmd =
-        DockerCommandBuilder::build_network_inspect_command(Some("docker"), data, Some(data));
+    let cmd = DockerCommandBuilder::build_network_inspect_command(Some("docker"), data, Some(data));
     assert_arrives_as_text(&cmd, data, "network_inspect");
 
     // validate_compose_action

@@ -1,10 +1,10 @@
 #![no_main]
+use bridge_mcp::domain::use_cases::windows_registry::{
+    WindowsRegistryCommandBuilder, validate_file_path, validate_registry_name,
+    validate_registry_path,
+};
 use bridge_mcp_fuzz::assert_arrives_as_text_ps;
 use libfuzzer_sys::fuzz_target;
-use bridge_mcp::domain::use_cases::windows_registry::{
-    validate_file_path, validate_registry_name, validate_registry_path,
-    WindowsRegistryCommandBuilder,
-};
 
 // This target used to assert only the PROGRAM NAME: `assert!(cmd.contains(
 // "the program name"))`. That is a string the builder writes itself, in every branch,

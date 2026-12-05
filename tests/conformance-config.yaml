@@ -1,0 +1,26 @@
+# Configuration of the server the official MCP conformance suite runs against
+# (`scripts/conformance.sh`, `make conformance`, job `conformance-http`).
+#
+# The suite tests the protocol, not the tools, so the server needs no reachable
+# host. It still needs ONE host: an empty `hosts:` is refused at load. The
+# placeholder points at the discard port of the loopback interface, where
+# nothing listens: a request that does reach for it never leaves the machine
+# and never succeeds. It does not fail fast either: the one such request of
+# the suite, a `resources/read` of `metrics://conformance-null`, ends on the
+# suite's own 10 s timeout, which is why that check is in the baseline.
+#
+# `scripts/conformance.sh` copies this file to a private directory with mode
+# 0600 before it starts the server: the loader refuses a config readable by
+# others, and a git checkout cannot carry that mode.
+hosts:
+  conformance-null:
+    hostname: 127.0.0.1
+    port: 9
+    user: nobody
+    auth: { type: agent }
+    description: "Unreachable placeholder for the conformance run"
+
+# The default path is the real `~/.local/share/bridge-mcp/audit.log`. A test
+# run must not write into it.
+audit:
+  enabled: false

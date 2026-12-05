@@ -4,61 +4,77 @@
 //! server-side data reduction before returning results to the LLM.
 //! This can reduce token consumption by up to 99% on large JSON outputs.
 //!
+//! The engine runs in a child process of the bridge, never in the bridge
+//! itself (`crate::filter_process`): the child calls `filter_json` and
+//! `filter_each`, and a filter that never ends, exhausts memory, overflows
+//! the stack or panics ends that child only.
+//!
 //! Feature-gated behind the `jq` feature flag.
 
 use jaq_core::load::{Arena, File, Loader};
-use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
+use jaq_core::native::Fun;
+use jaq_core::{Compiler, Ctx, Error, Exn, Native, ValX, ValXs, Vars, data};
 use jaq_json::Val;
 
+use crate::domain::tsv;
 use crate::error::{BridgeError, Result};
 
-/// Apply a jq filter expression to a JSON string.
-///
-/// Returns the filtered output as a string. If the filter produces
-/// multiple results, they are joined with newlines.
-///
-/// If `input` is not valid JSON, returns an error suggesting the use
-/// of other data reduction params (`columns`, `limit`) instead.
-///
-/// # Errors
-///
-/// Returns `BridgeError::McpInvalidRequest` if:
-/// - The input is not valid JSON
-/// - The filter expression fails to parse or compile
-/// - The filter produces a runtime error
-pub fn apply_jq_filter(input: &str, filter_expr: &str) -> Result<String> {
-    // Parse input JSON
-    let input_val: Val = serde_json::from_str(input).map_err(|e| {
-        BridgeError::McpInvalidRequest(format!(
-            "jq_filter requires JSON output, but command returned plain text: {e}. \
-             Use 'columns' or 'limit' parameters for non-JSON output."
-        ))
-    })?;
+/// The data a filter runs on here.
+type Data = data::JustLut<Val>;
 
-    // Set up the jq compiler with standard library definitions
+/// The error of a filter that calls `name`, which reaches the process that
+/// runs the filter rather than the output it is given.
+fn unavailable<'a>(name: &str) -> ValXs<'a, Val> {
+    Box::new(core::iter::once(Err(Exn::from(Error::str(format!(
+        "`{name}` is not available in a filter of bridge-mcp"
+    ))))))
+}
+
+/// A native of jaq as a filter of a caller may run it.
+///
+/// A filter runs for whoever sent the tool call, on every transport: it reads
+/// the output it is given and nothing else. So `env` (the process environment,
+/// empty in the child, which the bridge's own keys and tokens never reach) and
+/// `halt` (which `jaq_core::unwrap_valr` turns into `std::process::exit`) are
+/// refused, and `stderr` and `debug` write nothing. The definitions of jaq
+/// that use them still compile: `halt_error` is refused through `halt`,
+/// `debug` passes its input on.
+fn confined(fun: Fun<Data>) -> Fun<Data> {
+    let (name, arity, native) = fun;
+    let native = match name {
+        "env" => Native::new(|_| unavailable("env")),
+        "halt" => Native::new(|_| unavailable("halt")),
+        "stderr_empty" | "debug_empty" => Native::new(|_| Box::new(core::iter::empty())),
+        _ => native,
+    };
+    (name, arity, native)
+}
+
+/// Compile `filter_expr` with the definitions of jaq and its natives as
+/// `natives` gives them: [`confined`] for a filter of a caller.
+fn compile(
+    filter_expr: &str,
+    natives: fn(Fun<Data>) -> Fun<Data>,
+) -> Result<jaq_core::Filter<Data>> {
     let defs = jaq_core::defs()
         .chain(jaq_std::defs())
         .chain(jaq_json::defs());
     let funs = jaq_core::funs()
         .chain(jaq_std::funs())
-        .chain(jaq_json::funs());
+        .chain(jaq_json::funs())
+        .map(natives);
 
     let loader = Loader::new(defs);
     let arena = Arena::default();
-
     let program = File {
         code: filter_expr,
         path: (),
     };
 
-    // Parse the filter.
-    //
     // Only the second half of each pair is reported. jaq pairs every error
-    // with the `File` it came from, and `{:?}` on the pair echoed the whole
-    // struct — `(File { code: ".this | is | not ( valid", path: () }, Lex(..))`
-    // — so the caller got their own filter read back at them, wrapped in Rust
-    // syntax, with the actual complaint buried at the end. The filter is
-    // quoted once, plainly, instead.
+    // with the `File` it came from, and `{:?}` on the pair would echo the
+    // whole struct, the caller's own filter read back in Rust syntax. The
+    // filter is quoted once, plainly, instead.
     let modules = loader.load(&arena, program).map_err(|errs| {
         let msg = errs
             .into_iter()
@@ -68,8 +84,7 @@ pub fn apply_jq_filter(input: &str, filter_expr: &str) -> Result<String> {
         BridgeError::McpInvalidRequest(format!("jq filter parse error in `{filter_expr}`: {msg}"))
     })?;
 
-    // Compile the filter
-    let filter = Compiler::default()
+    Compiler::default()
         .with_funs(funs)
         .compile(modules)
         .map_err(|errs| {
@@ -79,106 +94,177 @@ pub fn apply_jq_filter(input: &str, filter_expr: &str) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join("; ");
             BridgeError::McpInvalidRequest(format!("jq filter compile error: {msg}"))
-        })?;
-
-    // Execute the filter
-    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
-    let results: Vec<String> = filter
-        .id
-        .run((ctx, input_val))
-        .map(unwrap_valr)
-        .map(|r| match r {
-            Ok(val) => val.to_string(),
-            Err(e) => format!("jq error: {e}"),
         })
-        .collect();
-
-    if results.is_empty() {
-        Ok(String::new())
-    } else {
-        Ok(results.join("\n"))
-    }
 }
 
-/// Apply a jq filter expression and serialize results as TSV
-/// (tab-separated values).
-///
-/// Each result that is a JSON array becomes one TSV line, with elements
-/// joined by `\t`. Each result that is a JSON object becomes one TSV line
-/// with values joined by `\t` (in the order returned by jaq, which is
-/// insertion-order for objects). Scalar results are stringified directly.
-///
-/// Strings have their JSON quotes stripped (so `"web01"` becomes `web01`).
-/// Null becomes the empty string.
-///
-/// This is a token-efficient alternative to JSON output for tabular data:
-/// `[{"a":"1","b":"2"}]` (15 chars) → `1\t2` (3 chars).
-///
-/// # Errors
-///
-/// Returns the same errors as `apply_jq_filter` (parse, compile, runtime).
-pub fn apply_jq_filter_tsv(input: &str, filter_expr: &str) -> Result<String> {
-    // Parse input JSON
-    let input_val: Val = serde_json::from_str(input).map_err(|e| {
+/// Parse `input` as the JSON a filter reads.
+fn parse_input(input: &str) -> Result<Val> {
+    serde_json::from_str(input).map_err(|e| {
         BridgeError::McpInvalidRequest(format!(
             "jq_filter requires JSON output, but command returned plain text: {e}. \
              Use 'columns' or 'limit' parameters for non-JSON output."
         ))
-    })?;
-
-    // Set up the jq compiler
-    let defs = jaq_core::defs()
-        .chain(jaq_std::defs())
-        .chain(jaq_json::defs());
-    let funs = jaq_core::funs()
-        .chain(jaq_std::funs())
-        .chain(jaq_json::funs());
-
-    let loader = Loader::new(defs);
-    let arena = Arena::default();
-
-    let program = File {
-        code: filter_expr,
-        path: (),
-    };
-
-    let modules = loader.load(&arena, program).map_err(|errs| {
-        let msg = errs
-            .into_iter()
-            .map(|e| format!("{e:?}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        BridgeError::McpInvalidRequest(format!("jq filter parse error: {msg}"))
-    })?;
-
-    let filter = Compiler::default()
-        .with_funs(funs)
-        .compile(modules)
-        .map_err(|errs| {
-            let msg = errs
-                .into_iter()
-                .map(|e| format!("{e:?}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            BridgeError::McpInvalidRequest(format!("jq filter compile error: {msg}"))
-        })?;
-
-    // Execute the filter and collect results as JSON values for TSV conversion
-    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
-    let lines: Vec<String> = filter
-        .id
-        .run((ctx, input_val))
-        .map(unwrap_valr)
-        .map(|r| match r {
-            Ok(val) => val_to_tsv_line(&val),
-            Err(e) => format!("jq error: {e}"),
-        })
-        .collect();
-
-    Ok(lines.join("\n"))
+    })
 }
 
-/// Convert a single jaq `Val` to one TSV line.
+/// One output of a filter, or the line that reports its error.
+///
+/// Read here rather than through `jaq_core::unwrap_valr`, which ends the
+/// process on a halt: whatever stops a filter stops that filter only.
+fn outcome(value: ValX<'_, Val>) -> std::result::Result<Val, String> {
+    value.map_err(|exception| match exception.get_err() {
+        Ok(error) => format!("jq error: {error}"),
+        Err(_) => "jq error: the filter stopped".to_string(),
+    })
+}
+
+/// How each output of a filter is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Format {
+    /// Compact JSON, one value per line.
+    Json,
+    /// One tab-separated row per output (`output_format=tsv`).
+    ///
+    /// An array or an object is one row of its elements or values (an
+    /// object in key order); a string loses its JSON quotes (`"web01"` is
+    /// `web01`), null is empty, a boolean, a number or a nested value is
+    /// compact JSON. Each cell is escaped as jq's `@tsv` does
+    /// (`crate::domain::tsv`), so an output is one line. A token-efficient
+    /// alternative for tabular data: `[{"a":"1","b":"2"}]` (15 chars) gives
+    /// `1\t2` (3 chars).
+    Tsv,
+}
+
+impl Format {
+    fn render(self) -> fn(&Val) -> String {
+        match self {
+            Self::Json => Val::to_string,
+            Self::Tsv => val_to_tsv_line,
+        }
+    }
+}
+
+/// The bytes the outputs of a filter may take, the newlines between them
+/// included.
+///
+/// Charged as each output is written, so a filter that would write without
+/// end (`repeat(.)`) stops once it has written `max` bytes rather than when
+/// its process runs out of memory or time.
+pub(crate) struct OutputBudget {
+    max: usize,
+    /// `max` plus the newline the last output is charged and does not take.
+    left: usize,
+}
+
+impl OutputBudget {
+    /// A budget of `max` bytes.
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            max,
+            left: max.saturating_add(1),
+        }
+    }
+
+    /// Charge `line` and the newline that follows it.
+    fn charge(&mut self, line: &str) -> Result<()> {
+        let left = self
+            .left
+            .checked_sub(line.len().saturating_add(1))
+            .ok_or_else(|| {
+                BridgeError::McpInvalidRequest(format!(
+                    "the output of the filter exceeds {} bytes (limits.max_output_bytes): \
+                     narrow the filter",
+                    self.max
+                ))
+            })?;
+        self.left = left;
+        Ok(())
+    }
+}
+
+/// A filter of a caller, compiled once, and the format of its outputs.
+struct Program {
+    filter: jaq_core::Filter<Data>,
+    format: Format,
+}
+
+impl Program {
+    fn compile(filter_expr: &str, format: Format) -> Result<Self> {
+        Ok(Self {
+            filter: compile(filter_expr, confined)?,
+            format,
+        })
+    }
+
+    /// Run on `input`: each output, or the line that reports its error,
+    /// written in the format, charged to `budget` and joined with newlines.
+    fn run(&self, input: Val, budget: &mut OutputBudget) -> Result<String> {
+        let render = self.format.render();
+        let ctx = Ctx::<Data>::new(&self.filter.lut, Vars::new([]));
+        let mut lines = Vec::new();
+        for value in self.filter.id.run((ctx, input)) {
+            let line = outcome(value).map_or_else(|error| error, |val| render(&val));
+            budget.charge(&line)?;
+            lines.push(line);
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+/// Run `filter_expr` on the JSON text `input`.
+///
+/// The outputs are joined with newlines. The filter reads its input and
+/// nothing of the process: `env` and `halt` are refused, and `stderr` and
+/// `debug` write nothing. A runtime error of the filter is a line of the
+/// output.
+///
+/// # Errors
+///
+/// `BridgeError::McpInvalidRequest` when `input` is not JSON (the message
+/// suggests `columns` or `limit` instead), when the filter does not parse or
+/// compile, and when the outputs exceed `budget`.
+pub(crate) fn filter_json(
+    input: &str,
+    filter_expr: &str,
+    format: Format,
+    budget: &mut OutputBudget,
+) -> Result<String> {
+    let input = parse_input(input)?;
+    Program::compile(filter_expr, format)?.run(input, budget)
+}
+
+/// Run `filter_expr` on each JSON text of `documents`, compiled once.
+///
+/// The outputs of each document that has any are joined with newlines, in
+/// order, all charged to the one `budget`. No document, no compilation: an
+/// empty stream reports no error of the filter.
+///
+/// # Errors
+///
+/// What [`filter_json`] returns, for the first document that fails.
+pub(crate) fn filter_each(
+    documents: &[String],
+    filter_expr: &str,
+    format: Format,
+    budget: &mut OutputBudget,
+) -> Result<String> {
+    if documents.is_empty() {
+        return Ok(String::new());
+    }
+    let program = Program::compile(filter_expr, format)?;
+    let mut outputs = Vec::new();
+    for document in documents {
+        let output = program.run(parse_input(document)?, budget)?;
+        if !output.is_empty() {
+            outputs.push(output);
+        }
+    }
+    Ok(outputs.join("\n"))
+}
+
+/// Convert a single jaq `Val` to one TSV line, each cell escaped by
+/// `tsv::row`.
 ///
 /// Arrays/objects → values joined by `\t`. Scalars → unquoted string.
 /// Implementation note: jaq's `Val` does not implement `serde::Serialize`,
@@ -188,37 +274,28 @@ fn val_to_tsv_line(val: &Val) -> String {
     match serde_json::from_str::<serde_json::Value>(&json_str) {
         Ok(json) => json_to_tsv_line(&json),
         // Fallback: jaq's string representation if it's not valid JSON
-        // (shouldn't happen since jaq Val::Display always emits JSON)
-        Err(_) => json_str,
+        // (shouldn't happen since jaq Val::Display always emits JSON),
+        // as one cell.
+        Err(_) => tsv::row([json_str]),
     }
 }
 
 /// Convert a `serde_json::Value` to one TSV line.
 fn json_to_tsv_line(val: &serde_json::Value) -> String {
     match val {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .map(json_scalar_to_string)
-            .collect::<Vec<_>>()
-            .join("\t"),
-        serde_json::Value::Object(obj) => obj
-            .values()
-            .map(json_scalar_to_string)
-            .collect::<Vec<_>>()
-            .join("\t"),
-        _ => json_scalar_to_string(val),
+        serde_json::Value::Array(arr) => tsv::row(arr.iter().map(json_scalar_to_string)),
+        serde_json::Value::Object(obj) => tsv::row(obj.values().map(json_scalar_to_string)),
+        _ => tsv::row([json_scalar_to_string(val)]),
     }
 }
 
 /// Stringify a scalar JSON value without surrounding quotes.
-/// Nested arrays/objects fall back to compact JSON serialization.
+/// A boolean, a number and a nested array or object are written as compact
+/// JSON, which is how a boolean or a number is written anyway.
 fn json_scalar_to_string(val: &serde_json::Value) -> String {
     match val {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => s.clone(),
-        // Nested structures: use compact JSON to avoid losing data
         _ => serde_json::to_string(val).unwrap_or_default(),
     }
 }
@@ -226,6 +303,265 @@ fn json_scalar_to_string(val: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine as its child process runs it, with no bound on the output.
+    fn apply_jq_filter(input: &str, filter_expr: &str) -> Result<String> {
+        filter_json(
+            input,
+            filter_expr,
+            Format::Json,
+            &mut OutputBudget::new(usize::MAX),
+        )
+    }
+
+    /// [`apply_jq_filter`] with each output written as a TSV row.
+    fn apply_jq_filter_tsv(input: &str, filter_expr: &str) -> Result<String> {
+        filter_json(
+            input,
+            filter_expr,
+            Format::Tsv,
+            &mut OutputBudget::new(usize::MAX),
+        )
+    }
+
+    /// The outputs fill the budget exactly, newlines between them included,
+    /// and one byte more is refused. A filter that would write without end
+    /// stops at the budget, runtime errors included.
+    #[test]
+    fn the_budget_bounds_what_a_filter_writes() {
+        let run = |filter: &str, max| {
+            filter_json("[1,2,3]", filter, Format::Json, &mut OutputBudget::new(max))
+        };
+        assert_eq!(run(".[]", 5).unwrap(), "1\n2\n3");
+        let err = run(".[]", 4).unwrap_err().to_string();
+        assert!(err.contains("exceeds 4 bytes"), "{err}");
+        assert!(err.contains("limits.max_output_bytes"), "{err}");
+        assert_eq!(run("empty", 0).unwrap(), "");
+        for filter in ["repeat(.)", "range(1e18) | error"] {
+            let err = run(filter, 1024).unwrap_err().to_string();
+            assert!(err.contains("exceeds 1024 bytes"), "{filter}: {err}");
+        }
+    }
+
+    /// What a filter reaches of the bridge process: nothing. `env` is
+    /// refused and the environment does not appear in the output; `halt`,
+    /// with or without a code and through `halt_error`, stops the filter and
+    /// not this process (which ran `std::process::exit` before, and the
+    /// test binary with it); `debug` and `stderr` pass their input on.
+    #[test]
+    fn a_filter_reaches_nothing_of_the_process() {
+        let path = std::env::var("PATH").unwrap_or_default();
+        for filter in ["env", "env | keys", "env.PATH", "[env]"] {
+            let out = apply_jq_filter("{}", filter).unwrap();
+            assert!(out.contains("`env` is not available"), "{filter}: {out}");
+            assert!(path.is_empty() || !out.contains(&path), "{filter}: {out}");
+        }
+        for filter in [
+            "halt",
+            "halt(3)",
+            "halt_error",
+            "\"x\" | halt_error(1)",
+            ". , halt",
+        ] {
+            let out = apply_jq_filter("1", filter).unwrap();
+            assert!(out.contains("`halt` is not available"), "{filter}: {out}");
+            let out = apply_jq_filter_tsv("[1]", filter).unwrap();
+            assert!(out.contains("`halt` is not available"), "{filter}: {out}");
+        }
+        assert_eq!(apply_jq_filter("[1,2]", "debug").unwrap(), "[1,2]");
+        assert_eq!(apply_jq_filter("[1,2]", "stderr").unwrap(), "[1,2]");
+        assert_eq!(
+            apply_jq_filter("[1,2]", "debug(\"m\") | length").unwrap(),
+            "2"
+        );
+    }
+
+    /// The natives of jaq whose effect on the process that runs them was
+    /// read: every one reads its input and returns values, except the four
+    /// `confined` replaces. An update of jaq that adds a native fails here
+    /// until it is read: a native runs, for whoever sent the call, in a
+    /// filter process that holds nothing of the bridge but has the rights of
+    /// its user.
+    #[test]
+    fn the_natives_of_jaq_are_the_ones_reviewed() {
+        let natives: std::collections::BTreeSet<&str> = jaq_core::funs::<Data>()
+            .chain(jaq_std::funs())
+            .chain(jaq_json::funs())
+            .map(|(name, _, _)| name)
+            .collect();
+        let reviewed: std::collections::BTreeSet<&str> = REVIEWED_NATIVES.iter().copied().collect();
+        assert_eq!(natives, reviewed);
+    }
+
+    /// `now`, `localtime` and `strflocaltime` read the clock and the time
+    /// zone of the machine: the time a filter may compute with. `log` is the
+    /// logarithm.
+    const REVIEWED_NATIVES: &[&str] = &[
+        "acos",
+        "acosh",
+        "ascii_downcase",
+        "ascii_upcase",
+        "asin",
+        "asinh",
+        "atan",
+        "atan2",
+        "atanh",
+        "bsearch",
+        "cbrt",
+        "ceil",
+        "contains",
+        "copysign",
+        "cos",
+        "cosh",
+        "debug_empty",
+        "decode_base64",
+        "decode_uri",
+        "encode_base64",
+        "encode_uri",
+        "endswith",
+        "env",
+        "erf",
+        "erfc",
+        "error_empty",
+        "escape_html",
+        "escape_sh",
+        "exp",
+        "exp10",
+        "exp2",
+        "explode",
+        "expm1",
+        "fabs",
+        "fdim",
+        "first",
+        "floor",
+        "fma",
+        "fmax",
+        "fmin",
+        "fmod",
+        "frexp",
+        "fromdateiso8601",
+        "fromjson",
+        "gmtime",
+        "group_by",
+        "halt",
+        "has",
+        "hypot",
+        "ilogb",
+        "implode",
+        "indices",
+        "j0",
+        "j1",
+        "jn",
+        "key_values",
+        "keys_unsorted",
+        "last",
+        "ldexp",
+        "length",
+        "lgamma",
+        "limit",
+        "localtime",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "ltrim",
+        "ltrimstr",
+        "matches",
+        "max_by_or_empty",
+        "min_by_or_empty",
+        "mktime",
+        "modf",
+        "nearbyint",
+        "nextafter",
+        "now",
+        "path",
+        "path_value",
+        "pow",
+        "range",
+        "remainder",
+        "reverse",
+        "rint",
+        "round",
+        "rtrim",
+        "rtrimstr",
+        "scalbln",
+        "sin",
+        "sinh",
+        "skip",
+        "sort",
+        "sort_by",
+        "split_",
+        "split_matches",
+        "sqrt",
+        "startswith",
+        "stderr_empty",
+        "strflocaltime",
+        "strftime",
+        "strptime",
+        "tan",
+        "tanh",
+        "tgamma",
+        "tobytes",
+        "todateiso8601",
+        "tojson",
+        "trim",
+        "trunc",
+        "unescape_html",
+        "utf8bytelength",
+        "y0",
+        "y1",
+        "yn",
+    ];
+
+    /// `stderr` and `debug` in a filter write nothing to the log of the
+    /// bridge, and the filter still passes its input on. The control runs
+    /// `stderr` with the natives of jaq as they come: its text reaches the
+    /// same log, through the `log` records that `tracing_subscriber` forwards.
+    #[test]
+    fn stderr_and_debug_in_a_filter_write_nothing_to_the_log() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _scope = tracing_subscriber::fmt()
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish()
+            .set_default();
+        let written = || std::fs::read_to_string(log.path()).unwrap();
+
+        for filter in ["stderr", "debug", r#"debug("canary")"#] {
+            let output = apply_jq_filter(r#""canary""#, filter).unwrap();
+            assert_eq!(output, r#""canary""#, "{filter}");
+        }
+        assert!(!written().contains("canary"), "{}", written());
+
+        let filter = compile("stderr", core::convert::identity).unwrap();
+        let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
+        let input = parse_input(r#""canary""#).unwrap();
+        assert_eq!(filter.id.run((ctx, input)).count(), 1);
+        assert!(
+            written().contains("canary"),
+            "the control logs: {}",
+            written()
+        );
+    }
+
+    /// The confinement replaces four natives and keeps every other one: the
+    /// filters of the standard library still run.
+    #[test]
+    fn the_rest_of_the_standard_library_still_runs() {
+        assert_eq!(
+            apply_jq_filter("[3,1,2]", "sort | map(. * 2)").unwrap(),
+            "[2,4,6]"
+        );
+        assert_eq!(
+            apply_jq_filter("\"a,b\"", "split(\",\") | join(\"-\")").unwrap(),
+            "\"a-b\""
+        );
+        assert_eq!(apply_jq_filter("\"abc\"", "test(\"b\")").unwrap(), "true");
+        assert_eq!(apply_jq_filter("0", "now > 0").unwrap(), "true");
+    }
 
     #[test]
     fn test_identity_filter() {
@@ -437,6 +773,13 @@ mod tests {
     }
 
     #[test]
+    fn test_tsv_booleans_and_numbers_read_as_json() {
+        let input = r"[[true,false,0,-3,2.5,[1,2]]]";
+        let result = apply_jq_filter_tsv(input, ".[]").unwrap();
+        assert_eq!(result, "true\tfalse\t0\t-3\t2.5\t[1,2]");
+    }
+
+    #[test]
     fn test_tsv_null_becomes_empty() {
         let input = r"[1,null,3]";
         let result = apply_jq_filter_tsv(input, ".").unwrap();
@@ -486,6 +829,74 @@ mod tests {
         // Sanity: TSV contains the data
         assert!(tsv_result.contains("web01"));
         assert!(tsv_result.contains("12"));
+    }
+
+    /// A value holding a tab, a line feed, a carriage return or a backslash
+    /// stays in its cell: each output is one line with one tab fewer than it
+    /// has cells, whatever its values hold.
+    #[test]
+    fn a_value_cannot_add_a_column_or_a_row() {
+        assert_eq!(
+            apply_jq_filter_tsv(r#"[["a\tb","c\nd","e\rf","g\\h"]]"#, ".[]").unwrap(),
+            "a\\tb\tc\\nd\te\\rf\tg\\\\h"
+        );
+        assert_eq!(
+            apply_jq_filter_tsv(r#"["x\ny\tz"]"#, ".[]").unwrap(),
+            "x\\ny\\tz"
+        );
+        let rows = apply_jq_filter_tsv(r#"["a\nb","c\td","e\\f"]"#, ".[] | [., .]").unwrap();
+        assert_eq!(rows.lines().count(), 3, "{rows}");
+        assert!(
+            rows.lines().all(|row| row.matches('\t').count() == 1),
+            "{rows}"
+        );
+    }
+
+    /// The values of an object, and the JSON text of a nested value, are
+    /// escaped the same way: one rule reads every cell back.
+    #[test]
+    fn an_object_and_a_nested_value_are_escaped_too() {
+        assert_eq!(
+            apply_jq_filter_tsv(r#"{"a":"1\t2","b":"3\n4"}"#, ".").unwrap(),
+            "1\\t2\t3\\n4"
+        );
+        assert_eq!(
+            apply_jq_filter_tsv(r#"[[["a\tb"]]]"#, ".[]").unwrap(),
+            r#"["a\\tb"]"#
+        );
+    }
+
+    /// A tab the filter writes itself is a value like any other: written
+    /// `\t`, it leaves the row one cell. jaq has no `@tsv`.
+    #[test]
+    fn a_tab_the_filter_writes_is_escaped() {
+        assert_eq!(
+            apply_jq_filter_tsv("[[1,2]]", r#".[] | map(tostring) | join("\t")"#).unwrap(),
+            "1\\t2"
+        );
+        assert!(apply_jq_filter("[[1]]", ".[] | @tsv").is_err());
+    }
+
+    /// The line of an error is JSON text, as jaq writes it: a value that
+    /// holds a tab or a line break leaves it one line with no tab.
+    #[test]
+    fn an_error_line_holds_no_tab_and_no_line_break() {
+        let out = apply_jq_filter_tsv(r#"["a\tb\nc"]"#, ".[] | error").unwrap();
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\t'), "{out}");
+    }
+
+    /// The output budget counts the bytes as written, escapes included: the
+    /// cell `a<tab>b` is written in 4 bytes, so a budget of 4 holds it and a
+    /// budget of 3, the size of the raw cell, does not.
+    #[test]
+    fn the_budget_counts_the_escapes() {
+        let input = r#"["a\tb"]"#;
+        assert_eq!(
+            filter_json(input, ".[]", Format::Tsv, &mut OutputBudget::new(4)).unwrap(),
+            "a\\tb"
+        );
+        assert!(filter_json(input, ".[]", Format::Tsv, &mut OutputBudget::new(3)).is_err());
     }
 
     #[test]

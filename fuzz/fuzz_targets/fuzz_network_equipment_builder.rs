@@ -44,10 +44,9 @@ const EQUIPMENT: &[EquipmentType] = &[
 // `cargo +nightly fuzz run fuzz_network_equipment_builder -- -dict=fuzz/dicts/shell.dict`
 fuzz_target!(|data: &str| {
     for &equipment in EQUIPMENT {
-        if let Ok(cmd) = NetworkEquipmentCommandBuilder::build_show_interfaces_command(
-            equipment,
-            Some(data),
-        ) {
+        if let Ok(cmd) =
+            NetworkEquipmentCommandBuilder::build_show_interfaces_command(equipment, Some(data))
+        {
             for &bad in METACHARACTERS {
                 assert!(
                     !data.contains(bad),

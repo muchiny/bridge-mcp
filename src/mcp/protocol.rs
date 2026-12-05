@@ -3,384 +3,25 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// JSON-RPC 2.0 Request
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: String,
-    pub id: Option<Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: Option<Value>,
-}
-
-/// JSON-RPC 2.0 Response
-#[derive(Debug, Clone, Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: String,
-    /// JSON-RPC 2.0 §5 makes `id` REQUIRED on every Response, and Null when
-    /// the id of the offending request could not be determined. It therefore
-    /// carries NO `skip_serializing_if`: omitting the key entirely produced a
-    /// Response object no conforming client can correlate or reject.
-    pub id: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-impl JsonRpcResponse {
-    /// The `result` member that discriminates a result shape.
-    ///
-    /// 2026-07-28 makes it a MUST on every result: *"Result responses must
-    /// include a `result` field and a `resultType` field to indicate the nature
-    /// of the outcome"*, and the changelog states it without qualification —
-    /// *"All results must now include a `resultType` field"*.
-    ///
-    /// The companion sentence, *"Clients MUST treat an absent `resultType` as
-    /// `complete` for backward compatibility"*, is a CLIENT-side bridge for
-    /// PRE-2026-07-28 servers. A server that declares `2026-07-28` and then
-    /// leans on it is asking to be handled by the compatibility path for a
-    /// revision it claims not to speak. The reference client refuses exactly
-    /// that, and names the reasoning in its own error text: *"missing required
-    /// resultType — servers implementing protocol revision 2026-07-28 MUST
-    /// include it (the absent-means-complete bridge applies only to
-    /// earlier-revision servers)"*.
-    const RESULT_TYPE_KEY: &'static str = "resultType";
-
-    /// The `resultType` value stamped on any result that does not set its own.
-    ///
-    /// Kept as a literal rather than `to_value(ResultType::Complete)` so this
-    /// path cannot fail or allocate a `Result` on every response;
-    /// `test_stamped_result_type_matches_the_enum` pins the two together.
-    const RESULT_TYPE_COMPLETE: &'static str = "complete";
-
-    /// Build a success response, stamping `resultType: "complete"` unless the
-    /// result already discriminates itself.
-    ///
-    /// Centralised here, not at the call sites, because the MUST is universal:
-    /// every result-producing path would otherwise have to remember it, and the
-    /// one that forgot would stay invisible until a conforming client rejected
-    /// it — which is how this was found. The shapes that set their own
-    /// discriminator ([`DetailedTask`], the `server/discover` result, the
-    /// `subscriptions/listen` teardown) already carry the key and are left
-    /// untouched, so this never overwrites a deliberate value.
-    ///
-    /// A non-object `result` passes through unchanged: it cannot carry a member,
-    /// and wrapping it would change a shape the handler chose. No such call site
-    /// exists; if one appears, the bug is in that handler.
-    #[must_use]
-    pub fn success(id: Option<Value>, result: Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            id,
-            result: Some(Self::stamp_result_type(result)),
-            error: None,
-        }
-    }
-
-    /// Insert the default discriminator into an object result that lacks one.
-    fn stamp_result_type(mut result: Value) -> Value {
-        if let Value::Object(map) = &mut result {
-            map.entry(Self::RESULT_TYPE_KEY)
-                .or_insert_with(|| Value::String(Self::RESULT_TYPE_COMPLETE.to_string()));
-        }
-        result
-    }
-
-    #[must_use]
-    pub fn error(id: Option<Value>, error: JsonRpcError) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            id,
-            result: None,
-            error: Some(error),
-        }
-    }
-
-    /// Create a success response, falling back to an internal error if serialization fails.
-    ///
-    /// This is a safer alternative to `success()` that avoids panicking on serialization errors.
-    #[must_use]
-    pub fn success_or_serialize_error(id: Option<Value>, result: &impl Serialize) -> Self {
-        match serde_json::to_value(result) {
-            Ok(v) => Self::success(id, v),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to serialize response");
-                Self::error(
-                    id,
-                    JsonRpcError::internal_error(format!("Serialization error: {e}")),
-                )
-            }
-        }
-    }
-}
-
 /// Error code used for a request cancelled by the client.
 ///
-/// Borrowed from LSP's `RequestCancelled`; see [`JsonRpcError::cancelled`].
+/// Borrowed from LSP's `RequestCancelled`; see
+/// [`refusals::cancelled`](super::refusals::cancelled).
 pub const CANCELLED_ERROR_CODE: i32 = -32800;
-
-/// Error code for an HTTP request whose headers do not match its body, or
-/// whose required headers are missing or malformed (MCP 2026-07-28).
-///
-/// PROVENANCE, recorded to the same standard as its neighbour below, because
-/// this code carried an uncited assertion in this codebase for one release
-/// cycle and that is exactly how invented protocol ships. The published
-/// schema defines `export const HEADER_MISMATCH = -32020;` and
-/// `HeaderMismatchError`, whose own doc comment makes the status normative at
-/// the schema level: *"Returned when a server rejects a request because the
-/// values in the HTTP headers do not match the corresponding values in the
-/// request body, or because required headers are missing or malformed. For
-/// HTTP, the response status code MUST be `400 Bad Request`."*
-///
-/// It was `-32001` in the draft and was RENUMBERED before GA, together with
-/// its two neighbours (`-32003` -> `-32021`, `-32004` -> `-32022`), when the
-/// error-code allocation policy partitioned the server-error range. Any SDK
-/// or blog post showing `-32001` for this is stale.
-///
-/// THE SUB-RANGE IS CLOSED WORLD: *"`-32020` to `-32099` — reserved for the
-/// MCP specification. Implementations **MUST NOT** emit any code from this
-/// sub-range that is not defined by this specification."* For 2026-07-28 the
-/// defined set is exactly three — this, [`MISSING_REQUIRED_CLIENT_CAPABILITY`]
-/// and `-32022` — and `error_codes_stay_inside_the_defined_set` pins that.
-/// Two further codes are BURNED and must never be re-used: `-32002`
-/// (resource not found, replaced by `-32602`) and `-32042` (URL elicitation,
-/// 2025-11-25 only).
-pub const HEADER_MISMATCH: i32 = -32020;
-
-/// Error code for a request needing a client capability the request did not
-/// declare (MCP 2026-07-28).
-///
-/// PROVENANCE, because two normative bodies disagree and one of them is
-/// stale: the ext-tasks specification text says `-32003` in all four places
-/// it names this error, while SEP-2663 — the proposal that actually landed
-/// for 2026-07-28 — says `-32021`. The core schema settles it, defining
-/// `MISSING_REQUIRED_CLIENT_CAPABILITY = -32021` and stating that a request
-/// requiring an undeclared capability "is signalled instead by
-/// `MissingRequiredClientCapabilityError` (-32021)". `-32003` appears nowhere
-/// in the core schema, and `-32000..-32019` is the legacy sub-range new
-/// implementations "SHOULD NOT use at all". A defensive CLIENT should accept
-/// either code; a server must emit this one.
-pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
-
-/// JSON-RPC 2.0 Error
-#[derive(Debug, Clone, Serialize)]
-pub struct JsonRpcError {
-    pub code: i32,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-impl JsonRpcError {
-    /// Attach machine-readable `data` to an error built by one of the
-    /// constructors below, none of which populate it.
-    ///
-    /// JSON-RPC 2.0 §5.1 leaves `data` to the server; a client that has to
-    /// regex the English `message` to learn *why* a call failed is coupled to
-    /// wording that changes between releases.
-    #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = Some(data);
-        self
-    }
-
-    #[must_use]
-    pub fn parse_error(msg: impl Into<String>) -> Self {
-        Self {
-            code: -32700,
-            message: msg.into(),
-            data: None,
-        }
-    }
-
-    #[must_use]
-    pub fn invalid_request(msg: impl Into<String>) -> Self {
-        Self {
-            code: -32600,
-            message: msg.into(),
-            data: None,
-        }
-    }
-
-    #[must_use]
-    pub fn method_not_found(method: &str) -> Self {
-        Self {
-            code: -32601,
-            message: format!("Method not found: {method}"),
-            data: None,
-        }
-    }
-
-    #[must_use]
-    pub fn invalid_params(msg: impl Into<String>) -> Self {
-        Self {
-            code: -32602,
-            message: msg.into(),
-            data: None,
-        }
-    }
-
-    #[must_use]
-    pub fn internal_error(msg: impl Into<String>) -> Self {
-        Self {
-            code: -32603,
-            message: msg.into(),
-            data: None,
-        }
-    }
-
-    /// MCP 2026-07-28 `UnsupportedProtocolVersionError`.
-    ///
-    /// Code `-32022` is MCP-assigned: it sits inside JSON-RPC's reserved
-    /// `-32768..-32000` band but is not one of the pre-assigned codes.
-    ///
-    /// `data.supported` carries every revision this server accepts,
-    /// most-preferred first, and `data.requested` echoes back what the client
-    /// asked for. Both fields are load-bearing — this specific code is how a
-    /// dual-era client tells a Modern server from a Legacy one during its
-    /// `server/discover` probe.
-    ///
-    /// Spec: `/specification/2026-07-28/basic/versioning`.
-    #[must_use]
-    pub fn unsupported_protocol_version(requested: &str) -> Self {
-        Self {
-            code: -32022,
-            message: "Unsupported protocol version".to_string(),
-            data: Some(serde_json::json!({
-                "supported": SUPPORTED_PROTOCOL_VERSIONS,
-                "requested": requested,
-            })),
-        }
-    }
-
-    /// Request-cancellation error.
-    ///
-    /// Emitted when a `notifications/cancelled` fires while a request is
-    /// still in flight.
-    ///
-    /// Two corrections to what this comment used to claim: `-32800` is NOT
-    /// inside the JSON-RPC implementation-defined server-error range, which
-    /// is -32000 to -32099; and it is not an MCP convention either — MCP
-    /// defines no cancellation error code. The value is borrowed from the
-    /// Language Server Protocol, whose `RequestCancelled` is -32800, because
-    /// clients that speak both protocols already recognise it. The code
-    /// choice stands; only the justification was wrong.
-    ///
-    /// Over stdio this envelope is built but never written — see
-    /// `McpServer::should_send_response`. It is still produced so the HTTP
-    /// transport, which has no cancellation notification path, gets a
-    /// terminal answer instead of a dangling request.
-    #[must_use]
-    pub fn cancelled(reason: Option<String>) -> Self {
-        Self {
-            code: CANCELLED_ERROR_CODE,
-            message: reason.unwrap_or_else(|| "Request cancelled by client".to_string()),
-            data: None,
-        }
-    }
-
-    /// `-32021` — the request needs a client capability it did not declare.
-    ///
-    /// `data.requiredCapabilities` is REQUIRED and carries "the capabilities
-    /// the server requires from the client to process this request", shaped
-    /// exactly like the `clientCapabilities` object the client would have had
-    /// to send. It is not decoration: it is how a client learns what to
-    /// declare in order to retry, without parsing the message.
-    ///
-    /// The message text is explicitly non-normative in the spec's own
-    /// example.
-    #[must_use]
-    pub fn missing_required_client_capability(required: &Value) -> Self {
-        Self {
-            code: MISSING_REQUIRED_CLIENT_CAPABILITY,
-            message: "Missing required client capability".to_string(),
-            data: Some(serde_json::json!({ "requiredCapabilities": required })),
-        }
-    }
-
-    /// `-32020` — HTTP header validation failed.
-    ///
-    /// Two distinct conditions share this code, and the caller says which in
-    /// `message`: a REQUIRED standard header is missing (`MCP-Protocol-Version`,
-    /// `Mcp-Method`, or `Mcp-Name` where it applies), or a present header does
-    /// not match the corresponding value in the body.
-    ///
-    /// The spec enumerates both. Its Server Validation opening sentence covers
-    /// only mismatch — *"Servers that process the request body **MUST** reject
-    /// requests where the values specified in the headers do not match the
-    /// corresponding values in the request body"* — and it is the
-    /// failure-conditions list that extends it to absence: *"A required
-    /// standard header (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`) is
-    /// missing."* Reading only the first sentence would leave a missing header
-    /// unhandled, which is the whole Legacy-`initialize` case.
-    ///
-    /// HTTP-only by construction: stdio has no headers, so this code must
-    /// never appear on that transport.
-    #[must_use]
-    pub fn header_mismatch(message: impl Into<String>) -> Self {
-        Self {
-            code: HEADER_MISMATCH,
-            message: message.into(),
-            data: None,
-        }
-    }
-}
 
 // ============================================================================
 // MCP Protocol Types
 // ============================================================================
 
-/// MCP Initialize Request Parameters
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeParams {
-    pub protocol_version: String,
-    pub capabilities: ClientCapabilities,
-    pub client_info: ClientInfo,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct ClientCapabilities {
-    #[serde(default)]
-    pub roots: Option<RootsCapability>,
-    #[serde(default)]
-    pub sampling: Option<Value>,
-    #[serde(default)]
-    pub elicitation: Option<Value>,
-    #[serde(default)]
-    pub extensions: Option<HashMap<String, Value>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RootsCapability {
-    pub list_changed: Option<bool>,
-}
-
+/// What a client says of itself in the `_meta` of a request
+/// (`io.modelcontextprotocol/clientInfo`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub name: String,
-    // A client that omits only `clientInfo.version` used to fail the whole
-    // `InitializeParams` typed deserialize, silently dropping
-    // `capabilities` (elicitation, sampling, roots) with it — see
-    // `McpServer::handle_initialize`. `version` is metadata we log, not
-    // something we validate, so defaulting it to "" keeps the rest of the
-    // client's declared capabilities intact instead of discarding them.
+    // `version` is metadata we log, not something we validate: a client
+    // that omits it is still named.
     #[serde(default)]
     pub version: String,
-}
-
-/// MCP Initialize Response
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InitializeResult {
-    pub protocol_version: String,
-    pub capabilities: ServerCapabilities,
-    pub server_info: ServerInfo,
-    /// Free-form instructions for the connected LLM to understand the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -526,12 +167,16 @@ pub struct ToolCallMeta {
     pub progress_token: Option<Value>,
     /// Per-request minimum log level for `notifications/message`
     /// (MCP 2026-07-28). Replaces the connection-scoped
-    /// `logging/setLevel` method, which Modern deleted. Absent means
-    /// `LogLevel::Warning`.
-    // SPEC: verify the exact key against
-    // https://modelcontextprotocol.io/specification/2026-07-28/basic/index
-    // — this literal is the single place the spelling appears.
-    #[serde(rename = "io.modelcontextprotocol/loggingLevel", default)]
+    /// `logging/setLevel` method, which Modern deleted.
+    ///
+    /// Absent means NO log notification for the request: *"The server
+    /// **MUST NOT** emit `notifications/message` for a request that does not
+    /// include this field"* (2026-07-28, server/utilities/logging). There is
+    /// no default level.
+    // The key of the reserved `_meta` keys table (2026-07-28, basic): a serde
+    // attribute takes a literal, and `request_meta::keys::LOG_LEVEL` is
+    // pinned to this spelling by `tool_call_meta_reads_the_log_level_key`.
+    #[serde(rename = "io.modelcontextprotocol/logLevel", default)]
     pub logging_level: Option<LogLevel>,
 }
 
@@ -909,6 +554,10 @@ pub enum LogLevel {
 impl LogLevel {
     /// Numeric severity (0 = debug, 7 = emergency).
     #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        reason = "a fieldless enum to the discriminant it declares, 0 to 7: the language has no other conversion for it"
+    )]
     pub fn severity(self) -> u8 {
         self as u8
     }
@@ -1130,129 +779,6 @@ pub struct SamplingCreateMessageResult {
 }
 
 // ============================================================================
-// Reverse Request Types (server → client requests for Elicitation/Sampling)
-// ============================================================================
-
-/// Flexible inbound JSON-RPC message (can be a request OR a response).
-///
-/// Used by the main loop to distinguish client requests from client responses
-/// to server-initiated requests (elicitation, sampling).
-///
-/// [`Deserialize`] is hand-written — see the impl below — so that a JSON
-/// SEQUENCE cannot fill this struct by position. Everything else about the
-/// deserialisation is still `serde_derive`'s.
-#[derive(Debug, Clone)]
-pub struct JsonRpcMessage {
-    pub jsonrpc: String,
-    pub id: Option<Value>,
-    pub method: Option<String>,
-    pub params: Option<Value>,
-    pub result: Option<Value>,
-    pub error: Option<JsonRpcErrorData>,
-}
-
-/// Accept a JSON-RPC message object, and refuse a JSON sequence.
-///
-/// The derived `Deserialize` accepted BOTH. Given
-/// `["2.0",1,"tools/call",{"name":"ssh_exec","arguments":{"command":"id"}}]`
-/// it filled the six fields by position and produced a complete, dispatchable
-/// tool call. The only thing refusing that array was the textual
-/// `starts_with('[')` guard in [`crate::McpServer::parse_incoming`], so ANY
-/// route to this type that did not pass through that one function — a cache,
-/// a logger, a future middleware deserialising from a `Value` — reopened it.
-/// Found by `fuzz_jsonrpc_parse`. Closing it at the level of the type means
-/// the guard becomes defence in depth instead of the whole defence.
-///
-/// The refusal itself is [`serde::de::Visitor::visit_seq`]'s DEFAULT method,
-/// obtained by not implementing it: it answers `invalid_type(Seq, &self)`,
-/// which is why `ObjectOnly::expecting` is the message a client sees.
-///
-/// # Why the generated visitor is still doing the work
-///
-/// Everything below `deserialize_map` is `serde_derive`'s. `Wire` carries the
-/// same six fields and the same `#[serde(default)]`s, and
-/// [`serde::de::value::MapAccessDeserializer`] hands it the raw
-/// [`serde::de::MapAccess`] without buffering — so `duplicate_field`,
-/// `missing_field`, the `Option<Option<T>>` slots that make
-/// `{"id":null,"id":null}` a duplicate, and escaped keys all remain the
-/// generator's property rather than becoming this file's to maintain.
-///
-/// That matters because the duplicate-member refusal is load-bearing. Every
-/// rewrite that goes through `serde_json::Map` or `Value` loses it — a map
-/// keeps the LAST of two members with the same name — and losing it reopens
-/// the stdio/HTTP divergence closed in #171, where
-/// `{"method":"tools/list","method":"tools/call"}` was refused at one door and
-/// dispatched at the other. `src/mcp/transport/http.rs` asserts the literal
-/// string `"duplicate field"`; it comes from here.
-///
-/// Also rejected, for the record: a `Value` intermediate and an `is_object`
-/// newtype (both lose the duplicate, the second also parses twice),
-/// `#[serde(untagged)]` (buffers into `Content`, same loss),
-/// `deny_unknown_fields` (orthogonal, and would reject the root `_meta` that
-/// 2026-07-28 puts the protocol revision in), and validating after the fact
-/// (once the struct is built, nothing distinguishes a positional fill).
-impl<'de> Deserialize<'de> for JsonRpcMessage {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::value::MapAccessDeserializer;
-        use serde::de::{MapAccess, Visitor};
-
-        #[derive(Deserialize)]
-        struct Wire {
-            jsonrpc: String,
-            #[serde(default)]
-            id: Option<Value>,
-            #[serde(default)]
-            method: Option<String>,
-            #[serde(default)]
-            params: Option<Value>,
-            #[serde(default)]
-            result: Option<Value>,
-            #[serde(default)]
-            error: Option<JsonRpcErrorData>,
-        }
-
-        /// No `visit_seq`: that omission IS the fix.
-        struct ObjectOnly;
-
-        impl<'de> Visitor<'de> for ObjectOnly {
-            type Value = Wire;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a single JSON-RPC message object")
-            }
-
-            fn visit_map<A>(self, map: A) -> std::result::Result<Wire, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                Wire::deserialize(MapAccessDeserializer::new(map))
-            }
-        }
-
-        deserializer.deserialize_map(ObjectOnly).map(|w| Self {
-            jsonrpc: w.jsonrpc,
-            id: w.id,
-            method: w.method,
-            params: w.params,
-            result: w.result,
-            error: w.error,
-        })
-    }
-}
-
-/// Error data from a client response to a server-initiated request.
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsonRpcErrorData {
-    pub code: i32,
-    pub message: String,
-    #[serde(default)]
-    pub data: Option<Value>,
-}
-
-// ============================================================================
 // MCP Extensions
 // ============================================================================
 
@@ -1321,204 +847,6 @@ pub mod extensions {
 }
 
 // ============================================================================
-// JSON-RPC Notifications
-// ============================================================================
-
-/// JSON-RPC 2.0 Notification (server → client, no id, no response expected)
-#[derive(Debug, Clone, Serialize)]
-pub struct JsonRpcNotification {
-    pub jsonrpc: String,
-    pub method: String,
-    /// Optional params payload (used by `notifications/tasks`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub params: Option<Value>,
-}
-
-/// `_meta` key correlating a notification to the `subscriptions/listen`
-/// request that authorised it (MCP 2026-07-28,
-/// `basic/patterns/subscriptions`).
-///
-/// Re-exported from `request_meta::keys::SUBSCRIPTION_ID` rather than
-/// declared here a second time — the per-request `_meta`-envelope module
-/// already owns every `io.modelcontextprotocol/` wire key. Every producer
-/// and consumer of subscription notifications MUST use this constant.
-pub use super::request_meta::keys::SUBSCRIPTION_ID as META_SUBSCRIPTION_ID;
-
-impl JsonRpcNotification {
-    /// Create a `notifications/tools/list_changed` notification.
-    #[must_use]
-    pub fn tools_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/tools/list_changed".to_string(),
-            params: None,
-        }
-    }
-
-    /// Create a `notifications/prompts/list_changed` notification.
-    #[must_use]
-    pub fn prompts_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/prompts/list_changed".to_string(),
-            params: None,
-        }
-    }
-
-    /// Create a `notifications/resources/list_changed` notification.
-    #[must_use]
-    pub fn resources_list_changed() -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/resources/list_changed".to_string(),
-            params: None,
-        }
-    }
-
-    /// Create a `notifications/tasks` notification (MCP 2026-07-28).
-    ///
-    /// The method name lost its `/status` suffix: 2025-11-25 spelled it
-    /// `notifications/tasks/status`. Both live under the `notifications/tasks/`
-    /// prefix the extension reserves, so a client subscribed to the new name
-    /// would silently receive nothing from a server still sending the old one.
-    #[must_use]
-    pub fn task_notification(params: &TaskNotificationParams) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/tasks".to_string(),
-            params: serde_json::to_value(params).ok(),
-        }
-    }
-
-    /// Create a `notifications/progress` notification (MCP Progress).
-    #[must_use]
-    pub fn progress(
-        token: &Value,
-        progress: u64,
-        total: Option<u64>,
-        message: Option<&str>,
-    ) -> Self {
-        let mut params = serde_json::json!({
-            "progressToken": token,
-            "progress": progress,
-        });
-        if let Some(t) = total {
-            params["total"] = serde_json::json!(t);
-        }
-        if let Some(m) = message {
-            params["message"] = serde_json::json!(m);
-        }
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/progress".to_string(),
-            params: Some(params),
-        }
-    }
-
-    /// Create a `notifications/message` log notification (MCP Logging).
-    #[must_use]
-    pub fn log_message(level: LogLevel, logger: &str, data: &Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/message".to_string(),
-            params: Some(serde_json::json!({
-                "level": level,
-                "logger": logger,
-                "data": data,
-            })),
-        }
-    }
-
-    /// Build the `_meta` object carrying the subscription correlation id.
-    ///
-    /// The id is the JSON-RPC `id` of the `subscriptions/listen` request
-    /// that opened the stream — `RequestId = string | number` — so it is
-    /// carried as a `Value` and copied through byte-for-byte. It is NOT an
-    /// independent identifier space and must never be minted server-side.
-    fn meta_subscription(subscription_id: &Value) -> Value {
-        let mut meta = serde_json::Map::new();
-        meta.insert(META_SUBSCRIPTION_ID.to_string(), subscription_id.clone());
-        Value::Object(meta)
-    }
-
-    /// Create a subscription-scoped notification carrying only the
-    /// subscription correlation `_meta`.
-    ///
-    /// MCP 2026-07-28 requires every notification delivered because of a
-    /// `subscriptions/listen` request to name that subscription: several
-    /// subscriptions share one stdio pipe, and the client routes on this
-    /// id alone.
-    #[must_use]
-    pub fn for_subscription(method: &str, subscription_id: &Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: method.to_string(),
-            params: Some(serde_json::json!({
-                "_meta": Self::meta_subscription(subscription_id),
-            })),
-        }
-    }
-
-    /// Create a `notifications/resources/updated` notification for one URI.
-    #[must_use]
-    pub fn resources_updated(uri: &str, subscription_id: &Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/resources/updated".to_string(),
-            params: Some(serde_json::json!({
-                "_meta": Self::meta_subscription(subscription_id),
-                "uri": uri,
-            })),
-        }
-    }
-
-    /// Create the `notifications/subscriptions/acknowledged` notification
-    /// answering a `subscriptions/listen` request.
-    ///
-    /// `notifications` is the subset the server actually honours — never a
-    /// blind echo of the request. The client treats this value, not its
-    /// own request, as the source of truth for what will arrive.
-    ///
-    /// This is a NOTIFICATION, not the JSON-RPC `result` for the listen
-    /// request: a client's pending-request table must not resolve on it.
-    #[must_use]
-    pub fn subscriptions_acknowledged(subscription_id: &Value, notifications: &Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            method: "notifications/subscriptions/acknowledged".to_string(),
-            params: Some(serde_json::json!({
-                "_meta": Self::meta_subscription(subscription_id),
-                "notifications": notifications,
-            })),
-        }
-    }
-}
-
-/// Messages sent through the stdout writer channel.
-///
-/// The writer task serializes both responses and unsolicited notifications
-/// to the same stdout stream.
-///
-/// `Clone` is required for the per-session fanout introduced by
-/// FIND-034 (audit 2026-05-09): the config watcher broadcasts a single
-/// `WriterMessage` to every live session, and each `try_send` consumes
-/// one copy.
-#[derive(Clone)]
-pub enum WriterMessage {
-    /// A JSON-RPC response to a client request.
-    Response(Box<JsonRpcResponse>),
-    /// An unsolicited server notification (e.g., `list_changed`).
-    ///
-    /// A NOTIFICATION, never a request. 2026-07-28 removed the third variant
-    /// this enum used to carry: *"Servers MUST send server-to-client requests
-    /// ... using the MRTR pattern. The previous pattern of server-initiated
-    /// requests is no longer supported."* Server-to-client requests now travel
-    /// as `inputRequests` inside an `InputRequiredResult` — a RESULT, on the
-    /// `Response` variant — so nothing this server writes is ever a request.
-    Notification(JsonRpcNotification),
-}
-
-// ============================================================================
 // MCP Roots Types
 // ============================================================================
 
@@ -1545,8 +873,9 @@ pub const PROTOCOL_VERSION: &str = "2026-07-28";
 /// Every revision this server accepts, most-preferred first.
 ///
 /// Modern-only by design (3.0.0). This slice is also the `data.supported`
-/// payload of the `-32022 UnsupportedProtocolVersionError` returned to Legacy
-/// clients that still send `initialize`.
+/// payload of `-32022 UnsupportedProtocolVersionError`, and of the `-32601`
+/// returned to Legacy clients that still send `initialize`
+/// ([`refusals::initialize_removed`](super::refusals::initialize_removed)).
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
 
 /// How long a client may cache a `server/discover` result, in milliseconds.
@@ -1719,8 +1048,7 @@ pub struct DiscoverMeta {
     pub server_info: ServerInfo,
 }
 
-/// Result of `server/discover` (MCP 2026-07-28) — the Modern replacement for
-/// `InitializeResult`.
+/// Result of `server/discover` (MCP 2026-07-28).
 ///
 /// Field order below matches the spec's own example.
 #[derive(Debug, Clone, Serialize)]
@@ -1787,23 +1115,6 @@ pub fn tool_result_value(result: &ToolCallResult) -> serde_json::Result<Value> {
     Ok(value)
 }
 
-impl JsonRpcResponse {
-    /// Answer a `tools/call` with a finished result, remote exit code
-    /// included (see [`tool_result_value`]).
-    #[must_use]
-    pub fn tool_result(id: Option<Value>, result: &ToolCallResult) -> Self {
-        match tool_result_value(result) {
-            Ok(v) => Self::success(id, v),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to serialize response");
-                Self::error(
-                    id,
-                    JsonRpcError::internal_error(format!("Serialization error: {e}")),
-                )
-            }
-        }
-    }
-}
 /// URL of the server icon advertised in `ServerInfo` (SEP-973). Points at the
 /// committed `dxt/icon.svg`, served raw from GitHub `main`.
 ///
@@ -1819,318 +1130,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ============== resultType discriminator (2026-07-28) ==============
-
-    /// The literal `success` stamps and the enum the rest of the server emits
-    /// must be the same string. They are declared separately — a `const` on
-    /// [`JsonRpcResponse`] and a serde rename on [`ResultType`] — so nothing but
-    /// this test stops them drifting apart.
-    #[test]
-    fn test_stamped_result_type_matches_the_enum() {
-        assert_eq!(
-            serde_json::to_value(ResultType::Complete).unwrap(),
-            json!(JsonRpcResponse::RESULT_TYPE_COMPLETE),
-        );
-    }
-
-    /// *"All results must now include a `resultType` field"* — 2026-07-28.
-    #[test]
-    fn test_success_stamps_result_type_complete() {
-        let r = JsonRpcResponse::success(Some(json!(1)), json!({"tools": []}));
-        let result = r.result.expect("a success carries a result");
-        assert_eq!(result["resultType"], "complete");
-        assert!(result["tools"].is_array(), "the payload survives: {result}");
-    }
-
-    /// A result that discriminates itself keeps its own value. Overwriting a
-    /// task handle with `"complete"` would erase the one field that tells a
-    /// client it received a handle and not an answer.
-    #[test]
-    fn test_success_never_overwrites_an_explicit_result_type() {
-        let r = JsonRpcResponse::success(
-            Some(json!(1)),
-            json!({"resultType": "task", "taskId": "t-1", "status": "working"}),
-        );
-        assert_eq!(r.result.unwrap()["resultType"], "task");
-    }
-
-    /// The stamp is idempotent: re-wrapping an already-stamped result is a
-    /// no-op rather than a duplicate key or an overwrite.
-    #[test]
-    fn test_success_stamp_is_idempotent() {
-        let once = JsonRpcResponse::success(Some(json!(1)), json!({}))
-            .result
-            .unwrap();
-        let twice = JsonRpcResponse::success(Some(json!(1)), once.clone())
-            .result
-            .unwrap();
-        assert_eq!(once, twice);
-        assert_eq!(twice["resultType"], "complete");
-    }
-
-    /// A non-object result cannot carry a member. It passes through untouched
-    /// rather than being silently reshaped.
-    #[test]
-    fn test_success_leaves_a_non_object_result_alone() {
-        let r = JsonRpcResponse::success(Some(json!(1)), json!([1, 2, 3]));
-        assert_eq!(r.result.unwrap(), json!([1, 2, 3]));
-    }
-
-    /// An error response has no `result` member at all, so there is nothing to
-    /// discriminate — `resultType` must not appear on it.
-    #[test]
-    fn test_error_response_carries_no_result_type() {
-        let r = JsonRpcResponse::error(Some(json!(1)), JsonRpcError::internal_error("boom"));
-        assert!(r.result.is_none());
-        let wire = serde_json::to_value(&r).unwrap();
-        assert!(wire.get("result").is_none(), "{wire}");
-        assert!(wire.get("resultType").is_none(), "{wire}");
-    }
-
-    /// `success_or_serialize_error` routes through `success`, so a serialised
-    /// struct is stamped exactly like a hand-built `json!` object.
-    #[test]
-    fn test_success_or_serialize_error_is_stamped_too() {
-        #[derive(Serialize)]
-        struct Payload {
-            ok: bool,
-        }
-        let r = JsonRpcResponse::success_or_serialize_error(Some(json!(1)), &Payload { ok: true });
-        let result = r.result.expect("a serialisable payload succeeds");
-        assert_eq!(result["resultType"], "complete");
-        assert_eq!(result["ok"], true);
-    }
-
-    // ============== JsonRpcRequest Tests ==============
-
-    #[test]
-    fn test_request_deserialization_with_id() {
-        let json = r#"{"jsonrpc":"2.0","id":1,"method":"test","params":{"foo":"bar"}}"#;
-        let req: JsonRpcRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.jsonrpc, "2.0");
-        assert_eq!(req.id, Some(json!(1)));
-        assert_eq!(req.method, "test");
-        assert!(req.params.is_some());
-    }
-
-    #[test]
-    fn test_request_deserialization_without_id() {
-        // Notification (no id)
-        let json = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        let req: JsonRpcRequest = serde_json::from_str(json).unwrap();
-        assert!(req.id.is_none());
-        assert_eq!(req.method, "notifications/initialized");
-        assert!(req.params.is_none());
-    }
-
-    #[test]
-    fn test_request_deserialization_string_id() {
-        let json = r#"{"jsonrpc":"2.0","id":"abc-123","method":"test"}"#;
-        let req: JsonRpcRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.id, Some(json!("abc-123")));
-    }
-
-    #[test]
-    fn test_request_deserialization_null_id() {
-        // In serde_json, "id": null is deserialized as None for Option<Value>
-        // This is correct for JSON-RPC: null id means the request is a notification
-        let json = r#"{"jsonrpc":"2.0","id":null,"method":"test"}"#;
-        let req: JsonRpcRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.id, None);
-    }
-
-    // ============== JsonRpcResponse Tests ==============
-
-    #[test]
-    fn test_response_success_serialization() {
-        let response = JsonRpcResponse::success(Some(json!(1)), json!({"result": "ok"}));
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"jsonrpc\":\"2.0\""));
-        assert!(json.contains("\"id\":1"));
-        assert!(json.contains("\"result\""));
-        assert!(!json.contains("\"error\""));
-    }
-
-    #[test]
-    fn test_response_error_serialization() {
-        let error = JsonRpcError::internal_error("Something went wrong");
-        let response = JsonRpcResponse::error(Some(json!(1)), error);
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"error\""));
-        assert!(json.contains("-32603"));
-        assert!(!json.contains("\"result\""));
-    }
-
-    #[test]
-    fn test_response_success_or_serialize_error_ok() {
-        #[derive(Serialize)]
-        struct TestResult {
-            value: i32,
-        }
-        let result = TestResult { value: 42 };
-        let response = JsonRpcResponse::success_or_serialize_error(Some(json!(1)), &result);
-        assert!(response.result.is_some());
-        assert!(response.error.is_none());
-    }
-
-    // ============== JsonRpcError Tests ==============
-
-    #[test]
-    fn test_error_parse_error_code() {
-        let error = JsonRpcError::parse_error("Invalid JSON");
-        assert_eq!(error.code, -32700);
-        assert_eq!(error.message, "Invalid JSON");
-    }
-
-    #[test]
-    fn test_error_invalid_request_code() {
-        let error = JsonRpcError::invalid_request("Missing jsonrpc");
-        assert_eq!(error.code, -32600);
-    }
-
-    #[test]
-    fn test_error_method_not_found_code() {
-        let error = JsonRpcError::method_not_found("unknown/method");
-        assert_eq!(error.code, -32601);
-        assert!(error.message.contains("unknown/method"));
-    }
-
-    #[test]
-    fn test_error_invalid_params_code() {
-        let error = JsonRpcError::invalid_params("host is required");
-        assert_eq!(error.code, -32602);
-    }
-
-    #[test]
-    fn test_response_always_serializes_an_id_member() {
-        // JSON-RPC 2.0 §5: the `id` member MUST be present on every
-        // Response object, and MUST be Null when the id could not be
-        // determined (e.g. a parse error). Omitting the key produced a
-        // Response no conforming client can match.
-        let response = JsonRpcResponse::error(None, JsonRpcError::parse_error("bad json"));
-        let serialized = serde_json::to_value(&response).unwrap();
-        assert!(
-            serialized.as_object().unwrap().contains_key("id"),
-            "`id` must be present on every JSON-RPC Response, got: {serialized}"
-        );
-        assert!(
-            serialized["id"].is_null(),
-            "absent id must serialize as null"
-        );
-
-        let ok = JsonRpcResponse::success(Some(json!(42)), json!({}));
-        let ok_serialized = serde_json::to_value(&ok).unwrap();
-        assert_eq!(ok_serialized["id"], 42);
-    }
-
-    #[test]
-    fn test_error_internal_error_code() {
-        let error = JsonRpcError::internal_error("Database connection failed");
-        assert_eq!(error.code, -32603);
-    }
-
-    #[test]
-    fn test_error_cancelled_code_default_message() {
-        let error = JsonRpcError::cancelled(None);
-        assert_eq!(error.code, -32800);
-        assert_eq!(error.message, "Request cancelled by client");
-        assert!(error.data.is_none());
-    }
-
-    #[test]
-    fn test_error_cancelled_code_custom_reason() {
-        let error = JsonRpcError::cancelled(Some("User pressed ESC".to_string()));
-        assert_eq!(error.code, -32800);
-        assert_eq!(error.message, "User pressed ESC");
-    }
-
-    /// `-32022 UnsupportedProtocolVersionError`, MCP 2026-07-28
-    /// `/specification/2026-07-28/basic/versioning`. The literal example in
-    /// the spec is:
-    ///
-    /// ```json
-    /// {"code": -32022, "message": "Unsupported protocol version",
-    ///  "data": {"supported": ["2026-07-28", "2025-11-25"],
-    ///           "requested": "1900-01-01"}}
-    /// ```
-    ///
-    /// Clients match on `code`, not `message`, but emitting the spec's exact
-    /// string is free so we do.
-    #[test]
-    fn test_error_unsupported_protocol_version() {
-        let error = JsonRpcError::unsupported_protocol_version("2025-11-25");
-
-        assert_eq!(error.code, -32022);
-        assert_eq!(error.message, "Unsupported protocol version");
-
-        let data = error
-            .data
-            .expect("data payload is load-bearing for clients");
-        assert_eq!(data["supported"], json!(["2026-07-28"]));
-        assert_eq!(data["requested"], json!("2025-11-25"));
-    }
-
-    /// An empty `requested` must still serialize as a string, not be omitted —
-    /// a client that reads `data.requested` unconditionally would otherwise
-    /// panic on a request that carried no `protocolVersion` at all.
-    #[test]
-    fn test_error_unsupported_protocol_version_empty_requested() {
-        let error = JsonRpcError::unsupported_protocol_version("");
-        let data = error.data.expect("data payload");
-        assert_eq!(data["requested"], json!(""));
-    }
-
     // ============== MCP Types Serialization Tests ==============
-
-    #[test]
-    fn test_initialize_params_deserialization() {
-        let json = json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "roots": {"listChanged": true}
-            },
-            "clientInfo": {
-                "name": "TestClient",
-                "version": "1.0.0"
-            }
-        });
-        let params: InitializeParams = serde_json::from_value(json).unwrap();
-        assert_eq!(params.protocol_version, "2024-11-05");
-        assert_eq!(params.client_info.name, "TestClient");
-    }
-
-    #[test]
-    fn test_initialize_result_serialization() {
-        let result = InitializeResult {
-            protocol_version: PROTOCOL_VERSION.to_string(),
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: true }),
-                prompts: Some(PromptsCapability {
-                    list_changed: false,
-                }),
-                resources: None,
-                completions: None,
-                logging: None,
-                extensions: None,
-            },
-            server_info: ServerInfo {
-                name: SERVER_NAME.to_string(),
-                version: SERVER_VERSION.to_string(),
-                description: None,
-                website_url: None,
-                icons: None,
-                meta: None,
-            },
-            instructions: None,
-        };
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("protocolVersion"));
-        assert!(json.contains("serverInfo"));
-        // Optional fields should be omitted when None
-        assert!(!json.contains("description"));
-        assert!(!json.contains("websiteUrl"));
-        assert!(!json.contains("tasks"));
-    }
 
     #[test]
     fn test_tool_call_result_text() {
@@ -2231,9 +1231,9 @@ mod tests {
     ///
     /// The 2025-11-25 / 2025-06-18 / 2024-11-05 ("Legacy") revisions were
     /// dropped deliberately: there is no dual-era maintenance period. The one
-    /// remnant of Legacy is the `initialize` arm that answers `-32022` with
-    /// this very list (see `JsonRpcError::unsupported_protocol_version`),
-    /// because a Legacy client cannot fall forward on its own.
+    /// remnant of Legacy is the `initialize` arm that answers `-32601` with
+    /// this very list (see `refusals::initialize_removed`), because a
+    /// Legacy client cannot fall forward on its own.
     #[test]
     fn test_supported_protocol_versions_is_modern_only() {
         assert_eq!(PROTOCOL_VERSION, "2026-07-28");
@@ -2532,85 +1532,6 @@ mod tests {
         assert!(ann.is_empty());
     }
 
-    // ============== Notification Tests ==============
-
-    #[test]
-    fn test_notification_tools_list_changed() {
-        let n = JsonRpcNotification::tools_list_changed();
-        assert_eq!(n.jsonrpc, "2.0");
-        assert_eq!(n.method, "notifications/tools/list_changed");
-        let json = serde_json::to_string(&n).unwrap();
-        assert!(json.contains("\"method\":\"notifications/tools/list_changed\""));
-        // Notifications MUST NOT have an id field
-        assert!(!json.contains("\"id\""));
-    }
-
-    #[test]
-    fn test_notification_prompts_list_changed() {
-        let n = JsonRpcNotification::prompts_list_changed();
-        assert_eq!(n.method, "notifications/prompts/list_changed");
-    }
-
-    #[test]
-    fn test_notification_resources_list_changed() {
-        let n = JsonRpcNotification::resources_list_changed();
-        assert_eq!(n.method, "notifications/resources/list_changed");
-    }
-
-    #[test]
-    fn test_notification_params_omitted_when_none() {
-        let n = JsonRpcNotification::tools_list_changed();
-        let json = serde_json::to_string(&n).unwrap();
-        assert!(!json.contains("\"params\""));
-    }
-
-    // ============== Subscription Notification Tests (2026-07-28) ==============
-
-    #[test]
-    fn test_notification_for_subscription_stamps_subscription_id() {
-        let n = JsonRpcNotification::for_subscription(
-            "notifications/tools/list_changed",
-            &serde_json::json!(7),
-        );
-        assert_eq!(n.jsonrpc, "2.0");
-        assert_eq!(n.method, "notifications/tools/list_changed");
-        let params = n.params.expect("subscription notifications carry params");
-        assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], serde_json::json!(7));
-    }
-
-    #[test]
-    fn test_notification_resources_updated_shape() {
-        let n = JsonRpcNotification::resources_updated("history://recent", &serde_json::json!(1));
-        assert_eq!(n.method, "notifications/resources/updated");
-        let params = n.params.clone().expect("params present");
-        assert_eq!(params["uri"], "history://recent");
-        assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], serde_json::json!(1));
-
-        let v = serde_json::to_value(&n).expect("serializes");
-        assert!(v.get("id").is_none(), "a notification MUST NOT carry an id");
-    }
-
-    #[test]
-    fn test_notification_subscriptions_acknowledged_echoes_supported_subset() {
-        let notifications = serde_json::json!({
-            "toolsListChanged": true,
-            "resourceSubscriptions": ["history://recent"],
-        });
-        let n =
-            JsonRpcNotification::subscriptions_acknowledged(&serde_json::json!(3), &notifications);
-        assert_eq!(n.method, "notifications/subscriptions/acknowledged");
-        let params = n.params.expect("params present");
-        assert_eq!(params["_meta"][META_SUBSCRIPTION_ID], serde_json::json!(3));
-        assert_eq!(
-            params["notifications"]["toolsListChanged"],
-            serde_json::json!(true)
-        );
-        assert_eq!(
-            params["notifications"]["resourceSubscriptions"][0],
-            "history://recent"
-        );
-    }
-
     // ============== Task Types Tests (MCP 2025-11-25+) ==============
 
     #[test]
@@ -2821,13 +1742,37 @@ mod tests {
             "arguments": {"host": "web1", "command": "uptime"},
             "_meta": {
                 "progressToken": "tok-1",
-                "io.modelcontextprotocol/loggingLevel": "debug"
+                "io.modelcontextprotocol/logLevel": "debug"
             }
         }"#;
         let params: ToolCallParams = serde_json::from_str(json).unwrap();
         let meta = params.meta.expect("_meta must parse");
         assert_eq!(meta.progress_token, Some(serde_json::json!("tok-1")));
         assert_eq!(meta.logging_level, Some(LogLevel::Debug));
+    }
+
+    /// The serde attribute and the shared constant are two spellings of one
+    /// key; this is what keeps them one.
+    #[test]
+    fn tool_call_meta_reads_the_log_level_key() {
+        let params: ToolCallParams = serde_json::from_value(serde_json::json!({
+            "name": "ssh_exec",
+            "_meta": { crate::mcp::request_meta::keys::LOG_LEVEL: "error" },
+        }))
+        .unwrap();
+        assert_eq!(params.meta.unwrap().logging_level, Some(LogLevel::Error));
+    }
+
+    /// Through 8.0.0 the key read here was `…/loggingLevel`, which no client
+    /// sends: the level a client asked for was ignored.
+    #[test]
+    fn tool_call_meta_ignores_the_misspelt_log_level_key() {
+        let params: ToolCallParams = serde_json::from_value(serde_json::json!({
+            "name": "ssh_exec",
+            "_meta": { "io.modelcontextprotocol/loggingLevel": "debug" },
+        }))
+        .unwrap();
+        assert_eq!(params.meta.unwrap().logging_level, None);
     }
 
     #[test]
@@ -2899,45 +1844,6 @@ mod tests {
             "`capabilities.tasks` is the 2025-11-25 shape: {json}"
         );
         assert!(json["extensions"][extensions::TASKS].is_object(), "{json}");
-    }
-
-    #[test]
-    fn task_notification_carries_the_detailed_task_flat() {
-        let info = TaskInfo {
-            task_id: "task-99".to_string(),
-            status: TaskStatus::Completed,
-            status_message: Some("Done".to_string()),
-            created_at: "2025-01-01T00:00:00Z".to_string(),
-            last_updated_at: "2025-01-01T00:01:00Z".to_string(),
-            ttl_ms: Some(60000),
-            poll_interval_ms: Some(5000),
-        };
-        let payload = json!({"content": [{"type": "text", "text": "hi"}], "isError": false});
-        let n = JsonRpcNotification::task_notification(&TaskNotificationParams::new(
-            info,
-            Some(payload),
-        ));
-
-        // The 2025-11-25 name was `notifications/tasks/status`. Asserting the
-        // exact string, not a prefix: both names live under the reserved
-        // `notifications/tasks` prefix, so a substring check would pass for
-        // either and a client subscribed to one would hear nothing from a
-        // server sending the other.
-        assert_eq!(n.method, "notifications/tasks");
-
-        let params = n.params.expect("params");
-        // FLAT, like every other `Task` carrier in this revision.
-        assert_eq!(params["taskId"], "task-99");
-        assert_eq!(params["status"], "completed");
-        assert_eq!(params["ttlMs"], 60000);
-        // The payload is the whole point of subscribing: no poll needed.
-        assert_eq!(params["result"]["content"][0]["text"], "hi");
-        assert!(params.get("error").is_none());
-        // A notification is not a result: no discriminator.
-        assert!(
-            params.get("resultType").is_none(),
-            "resultType discriminates a result shape, not a notification: {params}"
-        );
     }
 
     /// The routing is a MUST both emission sites and `tasks/get` must agree
@@ -3043,8 +1949,7 @@ mod tests {
     #[test]
     fn a_tool_result_carries_its_remote_exit_code_in_meta_and_nowhere_else() {
         let result = ToolCallResult::text("[exit:7]\n").with_remote_exit_code_only(7);
-        let response = JsonRpcResponse::tool_result(Some(serde_json::json!(1)), &result);
-        let wire = response.result.expect("a success response");
+        let wire = tool_result_value(&result).expect("a tool result is JSON");
         assert_eq!(
             wire["_meta"][REMOTE_EXIT_CODE_META_KEY],
             serde_json::json!(7)
@@ -3071,168 +1976,5 @@ mod tests {
         // reverse-DNS namespace we own, matching server.json's package name.
         assert_eq!(BUILD_META_KEY, "io.github.muchiny/build");
         assert!(!BUILD_META_KEY.starts_with("io.modelcontextprotocol/"));
-    }
-
-    // ====== JsonRpcMessage: an object, and only an object (LOT A) ======
-
-    /// The property the hand-written `Deserialize` exists to keep, asserted
-    /// BEFORE the one it was written to add.
-    ///
-    /// A duplicate member is refused by `serde_derive`'s generated
-    /// `visit_map`, not by anything in this file. Every rewrite that reaches
-    /// `JsonRpcMessage` through `serde_json::Map` or `Value` loses it — a
-    /// `Map` keeps the LAST of two members with the same name — and that loss
-    /// is exactly the stdio/HTTP divergence closed in #171: stdio answered
-    /// -32700 while HTTP dispatched `tools/call`, so a proxy, an audit log or
-    /// a policy layer reading the FIRST member disagreed with what the server
-    /// ran. `src/mcp/transport/http.rs` asserts the literal string
-    /// `"duplicate field"`; this test says why that string carries weight.
-    #[test]
-    fn a_duplicate_member_is_still_refused_by_the_generated_visitor() {
-        const SMUGGLED: &str =
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}"#;
-
-        let err = serde_json::from_str::<JsonRpcMessage>(SMUGGLED)
-            .expect_err("two `method` members are not one message");
-        assert!(
-            err.to_string().contains("duplicate field `method`"),
-            "the refusal must still name the duplicate: {err}"
-        );
-
-        // The `Option<Option<T>>` case, which is the one a "simplification"
-        // silently breaks: collapsing the generated `Option<Option<Value>>`
-        // slot to `Option<Value>` still catches every duplicate EXCEPT two
-        // nulls, and a test written only against `method` stays green.
-        let err =
-            serde_json::from_str::<JsonRpcMessage>(r#"{"jsonrpc":"2.0","id":null,"id":null}"#)
-                .expect_err("two `id` members are not one message, null or not");
-        assert!(
-            err.to_string().contains("duplicate field `id`"),
-            "a duplicate that is null twice must be refused too: {err}"
-        );
-    }
-
-    /// A positional array is no longer a message — at the level of the TYPE.
-    ///
-    /// `["2.0",1,"tools/call",{"name":"ssh_exec","arguments":{"command":"id"}}]`
-    /// used to deserialise into a complete, dispatchable `tools/call`, because
-    /// the DERIVED `Deserialize` fills a struct from a JSON sequence by
-    /// position. Only the textual `[` guard in `McpServer::parse_incoming`
-    /// stood between that array and dispatch, so any route to
-    /// `JsonRpcMessage` that did not pass through that one function reopened
-    /// it. Found by `fuzz_jsonrpc_parse`.
-    ///
-    /// Both doors are checked: `from_str` (stdio, the daemon socket and HTTP,
-    /// via `parse_incoming`) and `from_value` (anything that lands on a
-    /// `Value` first — a cache, a logger, a future middleware).
-    #[test]
-    fn a_positional_array_is_not_a_message() {
-        const ARRAY: &str =
-            r#"["2.0",1,"tools/call",{"name":"ssh_exec","arguments":{"command":"id"}}]"#;
-
-        let err = serde_json::from_str::<JsonRpcMessage>(ARRAY)
-            .expect_err("a sequence must not fill this struct by position");
-        // The refusal must SAY what it wanted. `ObjectOnly::expecting` is the
-        // only thing that puts a shape into `invalid type: sequence, expected
-        // …`, and a client told merely "invalid type" has to guess. Asserted
-        // because `cargo mutants` killed nothing here: blanking `expecting`
-        // left every other test in this file green.
-        assert!(
-            err.to_string().contains("a single JSON-RPC message object"),
-            "the refusal must name the shape it wanted: {err}"
-        );
-
-        let as_value: Value = serde_json::from_str(ARRAY).expect("it is valid JSON");
-        let err = serde_json::from_value::<JsonRpcMessage>(as_value)
-            .expect_err("nor may it through a Value");
-        assert!(
-            err.to_string().contains("a single JSON-RPC message object"),
-            "the Value door must name it too: {err}"
-        );
-
-        // The empty array and the wrapped-object array — the two shapes a
-        // client that still believes in batching sends.
-        serde_json::from_str::<JsonRpcMessage>("[]").expect_err("nor an empty sequence");
-        serde_json::from_str::<JsonRpcMessage>(r#"[{"jsonrpc":"2.0","id":1}]"#)
-            .expect_err("nor a batch of one");
-    }
-
-    /// Refusing the sequence must not cost the missing-field diagnostics: they
-    /// are what tells a client WHICH member it forgot, and they come from the
-    /// same generated visitor as the duplicate check.
-    #[test]
-    fn a_message_missing_a_required_member_still_names_it() {
-        let err = serde_json::from_str::<JsonRpcMessage>("{}").expect_err("`jsonrpc` is required");
-        assert!(
-            err.to_string().contains("missing field `jsonrpc`"),
-            "got: {err}"
-        );
-
-        // Nested, through `JsonRpcErrorData` — the inner derive is untouched
-        // and must stay that way.
-        let err = serde_json::from_str::<JsonRpcMessage>(r#"{"jsonrpc":"2.0","error":{"code":1}}"#)
-            .expect_err("an error object without a message is not one");
-        assert!(
-            err.to_string().contains("missing field `message`"),
-            "got: {err}"
-        );
-    }
-
-    /// What the refusal must NOT take with it.
-    ///
-    /// The array is refused at the top level only. A JSON array is a perfectly
-    /// ordinary value for `params` (JSON-RPC 2.0 §4.2 positional parameters)
-    /// and for `id`, and `_meta` at the root is where 2026-07-28 puts the
-    /// protocol revision and the client identity — a `deny_unknown_fields`
-    /// here would reject every conforming request this server receives.
-    #[test]
-    fn arrays_inside_and_unknown_members_at_the_root_stay_legitimate() {
-        let msg: JsonRpcMessage = serde_json::from_str(
-            r#"{"jsonrpc":"2.0","id":[1,2],"method":"tools/list","params":["a","b"],
-                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#,
-        )
-        .expect("arrays in `id`/`params` and a root `_meta` are all legal");
-
-        assert_eq!(msg.jsonrpc, "2.0");
-        assert_eq!(msg.method.as_deref(), Some("tools/list"));
-        assert_eq!(msg.id, Some(json!([1, 2])));
-        assert_eq!(msg.params, Some(json!(["a", "b"])));
-    }
-
-    /// The members are read by NAME, not by position — the whole point of the
-    /// hand-written impl. Order must not matter, and nothing may be invented.
-    #[test]
-    fn members_are_read_by_name_in_any_order() {
-        let msg: JsonRpcMessage =
-            serde_json::from_str(r#"{"result":{"ok":true},"id":7,"jsonrpc":"2.0"}"#)
-                .expect("a response in an unusual member order is still a response");
-
-        assert_eq!(msg.jsonrpc, "2.0");
-        assert_eq!(msg.id, Some(json!(7)));
-        assert_eq!(msg.result, Some(json!({"ok": true})));
-        assert!(msg.method.is_none(), "no `method` was sent");
-        assert!(msg.params.is_none(), "no `params` were sent");
-        assert!(msg.error.is_none(), "no `error` was sent");
-    }
-
-    /// A `null` id is not an id. JSON-RPC 2.0 §5 uses Null for "the id could
-    /// not be determined", and `route_incoming_message` keys on
-    /// `id.is_some()`; `fuzz_jsonrpc_parse` asserts this exact equivalence.
-    #[test]
-    fn a_null_id_deserialises_to_none() {
-        let msg: JsonRpcMessage =
-            serde_json::from_str(r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#).expect("legal");
-        assert!(msg.id.is_none(), "null is absence, not a value");
-    }
-
-    /// Not an object, not a message — whatever the scalar.
-    #[test]
-    fn a_scalar_is_not_a_message() {
-        for text in ["null", "true", "3", r#""tools/call""#] {
-            assert!(
-                serde_json::from_str::<JsonRpcMessage>(text).is_err(),
-                "{text} is not a JSON-RPC message object"
-            );
-        }
     }
 }

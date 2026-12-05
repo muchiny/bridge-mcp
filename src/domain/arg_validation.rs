@@ -15,25 +15,41 @@
 
 use crate::error::{BridgeError, Result};
 
-/// Levenshtein distance between two short strings.
+/// Levenshtein distance between two short strings, counted in characters.
 ///
 /// Written out rather than pulled in: the only edit-distance need in the crate
-/// is suggesting an argument name, over strings a few characters long.
+/// is suggesting an argument name, over strings a few characters long. One of
+/// the two is a name a caller sent, so the computation holds no index and no
+/// arithmetic that can overflow: one row of distances, walked in place.
 #[must_use]
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut cur = vec![0usize; b_chars.len() + 1];
+    // For the characters of `a` read so far, the distance to each prefix of
+    // `b`: before any of them, the length of that prefix.
+    let mut row: Vec<usize> = (0..=b_chars.len()).collect();
 
-    for (i, ca) in a.chars().enumerate() {
-        cur[0] = i + 1;
-        for (j, cb) in b_chars.iter().enumerate() {
-            let cost = usize::from(ca != *cb);
-            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+    for (read, ca) in a.chars().enumerate() {
+        // The distances around the cell being computed: `diagonal` without
+        // this character of either string, `left` without this one of `b`.
+        let mut diagonal = read;
+        let mut left = read.saturating_add(1);
+        let mut cells = row.iter_mut();
+        if let Some(first) = cells.next() {
+            *first = left;
         }
-        std::mem::swap(&mut prev, &mut cur);
+        for (cell, cb) in cells.zip(&b_chars) {
+            // What the cell still holds is the distance without this
+            // character of `a`.
+            let above = *cell;
+            let substituted = diagonal.saturating_add(usize::from(ca != *cb));
+            left = substituted
+                .min(above.saturating_add(1))
+                .min(left.saturating_add(1));
+            diagonal = above;
+            *cell = left;
+        }
     }
-    prev[b_chars.len()]
+    row.last().copied().unwrap_or(0)
 }
 
 /// The closest declared argument name to `key`, if one is close enough to be
@@ -63,8 +79,7 @@ pub fn declared_keys(schema: &serde_json::Value) -> Vec<String> {
     schema
         .get("properties")
         .and_then(serde_json::Value::as_object)
-        .map(|props| props.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|props| props.keys().cloned().collect())
 }
 
 /// Reject any key in `provided` that `known` does not declare.
@@ -155,6 +170,66 @@ mod tests {
         assert_eq!(edit_distance("hoat", "host"), 1);
         assert_eq!(edit_distance("", "host"), 4);
         assert_eq!(edit_distance("host", ""), 4);
+    }
+
+    /// The distance as its definition gives it, one edit at a time: what
+    /// `edit_distance` computes row by row.
+    fn distance_by_definition(a: &[char], b: &[char]) -> usize {
+        match (a.split_last(), b.split_last()) {
+            (None, _) => b.len(),
+            (_, None) => a.len(),
+            (Some((last_a, rest_a)), Some((last_b, rest_b))) => {
+                let substituted =
+                    distance_by_definition(rest_a, rest_b) + usize::from(last_a != last_b);
+                let deleted = distance_by_definition(rest_a, b) + 1;
+                let inserted = distance_by_definition(a, rest_b) + 1;
+                substituted.min(deleted).min(inserted)
+            }
+        }
+    }
+
+    /// Every pair of strings of at most four characters over three letters,
+    /// one of them several bytes long: 121 strings, 14 641 pairs.
+    #[test]
+    fn edit_distance_is_the_definition_for_every_pair_of_short_strings() {
+        const LETTERS: [char; 3] = ['a', 'b', '→'];
+        let mut words: Vec<Vec<char>> = vec![Vec::new()];
+        let mut longest: Vec<Vec<char>> = vec![Vec::new()];
+        for _ in 0..4 {
+            longest = longest
+                .iter()
+                .flat_map(|word| {
+                    LETTERS.iter().map(move |letter| {
+                        let mut longer = word.clone();
+                        longer.push(*letter);
+                        longer
+                    })
+                })
+                .collect();
+            words.extend(longest.iter().cloned());
+        }
+        assert_eq!(words.len(), 121, "1 + 3 + 9 + 27 + 81 strings");
+
+        for a in &words {
+            for b in &words {
+                let (text_a, text_b): (String, String) = (a.iter().collect(), b.iter().collect());
+                assert_eq!(
+                    edit_distance(&text_a, &text_b),
+                    distance_by_definition(a, b),
+                    "{text_a:?} / {text_b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edit_distance_counts_characters_and_is_the_same_both_ways() {
+        assert_eq!(edit_distance("é", "e"), 1);
+        assert_eq!(edit_distance("→→", "→"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("sitting", "kitten"), 3);
+        // Two characters that swap places are two edits, not one.
+        assert_eq!(edit_distance("on", "no"), 2);
     }
 
     #[test]

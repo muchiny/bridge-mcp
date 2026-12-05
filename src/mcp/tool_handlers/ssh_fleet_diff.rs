@@ -34,7 +34,7 @@ impl_common_args!(SshFleetDiffArgs);
 #[mcp_standard_tool(
     name = "ssh_fleet_diff",
     group = "orchestration",
-    annotation = "mutating"
+    annotation = "destructive"
 )]
 pub struct FleetDiffTool;
 

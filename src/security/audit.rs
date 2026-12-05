@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::config::AuditConfig;
+use crate::kernel::convert::elapsed_ms;
 
 /// Host value for an audited operation that has no target host at all.
 ///
@@ -207,7 +208,7 @@ pub enum CommandResult {
     /// **`duration_ms` means two different things on these lines, and the
     /// field cannot tell you which.** On a tool's line it is how long the
     /// operation took, timed by the handler
-    /// (`mcp::tool_handlers::utils::elapsed_ms`). On a reaped line it is the
+    /// (`kernel::convert::elapsed_ms`). On a reaped line it is the
     /// **lifetime of the session or tunnel that was destroyed** — nobody
     /// timed the teardown, and the lifetime is the number that makes the
     /// field worth carrying at all. `tool_name` is what disambiguates: a
@@ -1247,10 +1248,6 @@ impl ReapReason {
 /// until the final review found the cost — the tunnel caller, which could not
 /// see the enum from its own module, passed the bare literal `"shutdown"`,
 /// putting one wire value in two places. A type cannot be spelled wrong.
-///
-/// The `u64::try_from(..).unwrap_or(u64::MAX)` is the same saturation
-/// `mcp::tool_handlers::utils::elapsed_ms` applies, open-coded rather than
-/// imported: `src/security/` must not depend on `src/mcp/`.
 pub(crate) fn reaped_event(
     reason: ReapReason,
     id_key: &'static str,
@@ -1268,7 +1265,7 @@ pub(crate) fn reaped_event(
         &audited_host(host),
         &command,
         CommandResult::StateChanged {
-            duration_ms: u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX),
+            duration_ms: elapsed_ms(lifetime),
         },
     )
 }
@@ -1378,15 +1375,16 @@ impl InFlightCall {
 
 /// The tool calls this server has dispatched and not yet seen finish.
 ///
-/// **Why a new registry and not one of the four that already exist**, each
+/// **Why a new registry and not one of those that already exist**, each
 /// measured before this was written:
 ///
-/// - [`ActiveRequests`] is the closest skeleton and the wrong one twice over.
-///   It maps a request id to a `CancellationToken` and carries no tool name,
-///   no host and no arguments; and it is **per session** by a deliberate
-///   security fix (FIND-038, see its own doc), so it is unreachable from
-///   [`McpServer::serve`] and must not be promoted to a singleton to make it
-///   reachable.
+/// - The cancellation tokens of the requests in flight are the closest
+///   skeleton and the wrong one twice over. They map a request id to a
+///   `CancellationToken` and carry no tool name, no host and no arguments;
+///   and they are **per connection** by a deliberate security fix (FIND-038;
+///   the SDK keeps them inside the loop serving each connection), so they
+///   are unreachable from [`McpServer::serve`] and must not be promoted to a
+///   singleton to make them reachable.
 /// - `TaskStore` is global and reachable, but covers only the calls promoted
 ///   to `io.modelcontextprotocol/tasks`, and `create_task` takes no arguments
 ///   at all, so it stores neither a tool nor a host.
@@ -1401,14 +1399,13 @@ impl InFlightCall {
 /// `std::sync::Mutex`, not tokio's, for that last reason stated positively:
 /// the lock is held for a hashmap insert, remove or drain and nothing else, no
 /// `.await` is taken inside the critical section, and therefore the shutdown
-/// snapshot **cannot park**. Same choice and same justification as
-/// [`ActiveRequests`].
+/// snapshot **cannot park**.
 #[derive(Clone, Default)]
 pub(crate) struct InFlightCalls {
     calls: Arc<std::sync::Mutex<std::collections::HashMap<u64, InFlightCall>>>,
     /// Source of the keys. A counter and not the JSON-RPC `id`, which is
-    /// caller-chosen, not unique across sessions (`ActiveRequests`' doc says
-    /// so) and absent entirely from the tasks worker.
+    /// caller-chosen, not unique across sessions and absent entirely from the
+    /// tasks worker.
     next_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1449,9 +1446,7 @@ impl InFlightCalls {
     ///
     /// This **is** the claim: `HashMap::remove` returns the entry, so of the
     /// two racers — the handler finishing and the shutdown snapshot — exactly
-    /// one can be handed it, and the other gets `None`. The pattern is
-    /// `ActiveRequests::cancel`'s, whose doc states the same property ("the
-    /// map entry is removed atomically with the cancel signal").
+    /// one can be handed it, and the other gets `None`.
     fn take(&self, id: u64) -> Option<InFlightCall> {
         self.lock().remove(&id)
     }
@@ -1473,9 +1468,8 @@ impl InFlightCalls {
 
     /// The map, with a poisoned lock recovered rather than tolerated.
     ///
-    /// [`ActiveRequests`] answers a poisoned lock with `if let Ok(..)`, which
-    /// silently does nothing. That is right for a cancellation — losing one
-    /// is not worth a panic — and wrong here: a `PoisonError` would retire
+    /// Answering a poisoned lock with `if let Ok(..)`, which silently does
+    /// nothing, would be wrong here: a `PoisonError` would retire
     /// this registry permanently, and a registry that is permanently empty
     /// writes no shutdown lines and reports success by writing nothing. So
     /// the guard is taken back out of the poison, which is also what
@@ -1486,7 +1480,7 @@ impl InFlightCalls {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// How many calls are registered. Test helper, like `ActiveRequests::len`.
+    /// How many calls are registered. Test helper.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()
@@ -4318,9 +4312,8 @@ mod tests {
     /// families need the key glued to its delimiter, and the
     /// JSON rendered by `audited_operation` is `{"db_password":"…"}`, which
     /// puts a `"` between `password` and the `:` and a `db_` between the `"`
-    /// and `password`. `ssh_db_query` and `ssh_db_dump` are not destructive,
-    /// so the CLI gate never rendered them: this sink was their first path to
-    /// `audit.log`.
+    /// and `password`. `ssh_db_query` is destructive, so the CLI gate renders
+    /// its arguments, `db_password` among them, into this line.
     ///
     /// Three properties, because dropping any one of them brings the leak
     /// back by another door: the value is gone, the marker says so, and the

@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{HostConfig, LimitsConfig};
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::ssh::CommandOutput;
 
 /// Default serial baud rate.
@@ -113,7 +114,8 @@ impl SerialConnection {
                 match self.port.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        output.extend_from_slice(&buf[..n]);
+                        // A read never reports more than its buffer holds.
+                        output.extend_from_slice(buf.get(..n).unwrap_or(&buf));
                         // Check for common prompt endings
                         let tail = String::from_utf8_lossy(&output);
                         if tail.ends_with("# ")
@@ -131,8 +133,7 @@ impl SerialConnection {
         })
         .await;
 
-        #[expect(clippy::cast_possible_truncation)]
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = elapsed_ms(start.elapsed());
 
         match read_result {
             Ok(Ok(())) | Err(_) => {

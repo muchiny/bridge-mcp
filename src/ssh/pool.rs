@@ -188,8 +188,7 @@ impl ConnectionPool {
             let mut connections = self.connections.lock().await;
             connections
                 .get_mut(host_name)
-                .map(std::mem::take)
-                .unwrap_or_default()
+                .map_or_default(std::mem::take)
         }; // Lock released here
 
         let mut to_return = Vec::new();
@@ -250,13 +249,13 @@ impl ConnectionPool {
 
         for (host_name, host_connections) in connections.iter_mut() {
             let before = host_connections.len();
-            let mut i = 0;
-            while i < host_connections.len() {
-                if host_connections[i].idle_time() > max_idle || host_connections[i].age() > max_age
-                {
+            let mut i: usize = 0;
+            while let Some(conn) = host_connections.get(i) {
+                if conn.idle_time() > max_idle || conn.age() > max_age {
                     expired.push((host_name.clone(), host_connections.swap_remove(i)));
                 } else {
-                    i += 1;
+                    // `get(i)` succeeded, so `i < len` and the sum cannot overflow.
+                    i = i.saturating_add(1);
                 }
             }
 
@@ -264,7 +263,7 @@ impl ConnectionPool {
             if before != after {
                 info!(
                     host = %host_name,
-                    closed = before - after,
+                    closed = before.saturating_sub(after),
                     remaining = after,
                     "Cleaned up idle connections"
                 );
@@ -296,7 +295,7 @@ impl ConnectionPool {
         };
 
         let mut healthy: HashMap<String, Vec<PooledConnection>> = HashMap::new();
-        let mut dead_count = 0;
+        let mut dead_count: usize = 0;
 
         for (host_name, host_connections) in to_check {
             for conn in host_connections {
@@ -304,7 +303,7 @@ impl ConnectionPool {
                     healthy.entry(host_name.clone()).or_default().push(conn);
                 } else {
                     warn!(host = %host_name, "Dead connection removed during health check");
-                    dead_count += 1;
+                    dead_count = dead_count.saturating_add(1);
                     // Connection is dropped, triggering cleanup
                 }
             }
@@ -332,12 +331,12 @@ impl ConnectionPool {
     #[must_use = "pool stats should be used for monitoring or logging"]
     pub async fn stats(&self) -> PoolStats {
         let connections = self.connections.lock().await;
-        let mut total = 0;
+        let mut total: usize = 0;
         let mut by_host = HashMap::new();
 
         for (host, conns) in connections.iter() {
             let count = conns.len();
-            total += count;
+            total = total.saturating_add(count);
             by_host.insert(host.clone(), count);
         }
 

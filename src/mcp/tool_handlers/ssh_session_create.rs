@@ -10,8 +10,8 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::mcp::protocol::ToolCallResult;
-use crate::mcp::tool_handlers::utils::elapsed_ms;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 
@@ -141,7 +141,7 @@ impl ToolHandler for SshSessionCreateHandler {
             self.name(),
             &args.host,
             &format!("{} session_id={}", self.name(), session_info.id),
-            elapsed_ms(started),
+            elapsed_ms(started.elapsed()),
         );
 
         let json = serde_json::to_string(&session_info)

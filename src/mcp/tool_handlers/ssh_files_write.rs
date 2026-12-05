@@ -12,6 +12,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::usize_to_u64;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -198,20 +199,22 @@ impl ToolHandler for SshFilesWriteHandler {
 
         // Step 5: Process each file. Per-entry `notifications/progress`
         // when the client supplied a progressToken — no-op otherwise.
-        let progress = ctx.progress_reporter(Some(args.files.len() as u64));
+        let progress = ctx.progress_reporter(Some(usize_to_u64(args.files.len())));
         let mut output = String::new();
         let mut success_count: u32 = 0;
         let mut error_count: u32 = 0;
         let mut total_bytes: u64 = 0;
 
         for (i, entry) in args.files.iter().enumerate() {
+            // 1-based rank of this entry; `i < files.len()`, so it never saturates.
+            let position = i.saturating_add(1);
             if let Some(reporter) = progress.as_ref() {
                 reporter.report(
-                    (i + 1) as u64,
+                    usize_to_u64(position),
                     Some(&format!(
                         "{} ({}/{})",
                         entry.remote_path,
-                        i + 1,
+                        position,
                         args.files.len()
                     )),
                 );
@@ -271,12 +274,12 @@ impl ToolHandler for SshFilesWriteHandler {
                             },
                         ),
                     );
-                    success_count += 1;
-                    total_bytes += tr.bytes_transferred;
+                    success_count = success_count.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(tr.bytes_transferred);
                     let _ = writeln!(
                         output,
                         "[{}/{}] OK  {} ({} bytes, {}ms)",
-                        i + 1,
+                        position,
                         args.files.len(),
                         entry.remote_path,
                         tr.bytes_transferred,
@@ -301,11 +304,11 @@ impl ToolHandler for SshFilesWriteHandler {
                             },
                         ),
                     );
-                    error_count += 1;
+                    error_count = error_count.saturating_add(1);
                     let _ = writeln!(
                         output,
                         "[{}/{}] ERR {} — {}",
-                        i + 1,
+                        position,
                         args.files.len(),
                         entry.remote_path,
                         e
@@ -314,7 +317,7 @@ impl ToolHandler for SshFilesWriteHandler {
                         let _ = writeln!(
                             output,
                             "Stopped after error (stop_on_error=true). {}/{} files remaining.",
-                            args.files.len() - i - 1,
+                            args.files.len().saturating_sub(position),
                             args.files.len()
                         );
                         break;

@@ -26,7 +26,7 @@
       "io.modelcontextprotocol/clientCapabilities"
     ],
     "notifications": "opt-in via subscriptions/listen; every notification carries _meta[\"io.modelcontextprotocol/subscriptionId\"]",
-    "legacy_initialize": "stdio: -32022 { supported: [\"2026-07-28\"] }. HTTP: 400 + -32020 HeaderMismatch, because the POST carries no Mcp-Method and header validation precedes version support. Pre-Modern clients cannot fall forward on either transport.",
+    "legacy_initialize": "-32601 Method not found, with data.supported: [\"2026-07-28\"] and the revision named in the message (HTTP: 404). An HTTP POST that carries no Mcp-Method is refused before that, 400 + -32020 HeaderMismatch. Pre-Modern clients cannot fall forward on either transport.",
     "http": "POST /mcp only; GET and DELETE return 405 with Allow: POST. MCP-Protocol-Version, Mcp-Method and Mcp-Name are REQUIRED; a missing or contradicting header is 400 + -32020. JSON-RPC batching is refused (400 + -32600). No Mcp-Session-Id, no Last-Event-ID, no stream resumption. subscriptions/listen answers text/event-stream on its own POST body."
   },
   "authentication": [

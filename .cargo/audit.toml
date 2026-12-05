@@ -5,14 +5,26 @@
 # Advisories to ignore (no fix available upstream)
 ignore = [
     # Marvin Attack on RSA - timing sidechannel
-    # Transitive dependency: russh -> rsa 0.10.0-rc.12
-    # Severity: 5.9 (medium) - not critical for CLI tool
-    # No fixed version available
+    # Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
+    # (russh 0.65 uses rsa 0.10.0, which is patched)
+    # jsonwebtoken only verifies; psrp-rs decrypts once with each single-use key
+    # pair, so a PSRP server times one decryption per key (see deny.toml)
+    # No patch on the rsa 0.9 line
     "RUSTSEC-2023-0071",
     # Timing leaks in crypto-bigint 0.5.5, pulled by jsonwebtoken -> p256/p384 0.13
     # (no patch on the 0.5 line). Unreachable: the bridge only verifies JWTs with RSA
     # public keys. Same list as deny.toml ; revue avant 2027-01-24
     "RUSTSEC-2026-0387",
+    # chrono is unmaintained: an informational notice, no known flaw, no patched
+    # version. Direct dependency, also pulled by rmcp, russh-sftp, schemars and
+    # russh-util. Same list as deny.toml ; revue avant 2027-01-27
+    "RUSTSEC-2026-0543",
+    # AVX-512 scalar multiplication bug in curve25519-dalek 4.1.3, pulled by
+    # jsonwebtoken 11.1.0 -> ed25519-dalek 2.2.0 (5.0.0 -> 5.1.0 for russh is
+    # fixed in Cargo.lock; no patch on 4.x). Unaffected on stable builds and
+    # unreachable (oauth.rs only verifies RSA JWTs). Same list as deny.toml ;
+    # revue avant 2027-02-05
+    "RUSTSEC-2026-0620",
     # 2026-10-21: the webpki/rustls 0.21/h2 0.3 entries were removed — aws-sdk-ssm
     # now builds without the legacy rustls connector. Same list as deny.toml.
 ]

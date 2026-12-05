@@ -15,6 +15,7 @@ mod helpers;
 use std::path::Path;
 
 use bridge_mcp::error::BridgeError;
+use bridge_mcp::kernel::convert::usize_to_u64;
 use bridge_mcp::ssh::{SshClient, TransferOptions, TransferProgress};
 use helpers::{MockSshServerBuilder, mock_host_config, mock_limits};
 
@@ -51,7 +52,7 @@ async fn upload_then_download_round_trips_bytes() {
         .upload_file::<fn(TransferProgress)>(&local_path, "/up.txt", &opts, None)
         .await
         .expect("upload");
-    assert_eq!(result.bytes_transferred as usize, payload.len());
+    assert_eq!(result.bytes_transferred, usize_to_u64(payload.len()));
 
     // Verify it actually landed on the server's filesystem.
     let server_path = root.path().join("up.txt");
@@ -70,7 +71,10 @@ async fn upload_then_download_round_trips_bytes() {
         )
         .await
         .expect("download");
-    assert_eq!(download_result.bytes_transferred as usize, payload.len());
+    assert_eq!(
+        download_result.bytes_transferred,
+        usize_to_u64(payload.len())
+    );
     let downloaded = std::fs::read(&download_path).expect("read downloaded");
     assert_eq!(downloaded, payload);
 }

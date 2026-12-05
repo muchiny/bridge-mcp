@@ -7,22 +7,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::Value;
-use tokio::sync::mpsc;
 
-use super::protocol::{JsonRpcNotification, LogLevel, WriterMessage};
+use super::notifications::{self, Outbox};
+use super::protocol::LogLevel;
 
 /// MCP Logger that sends `notifications/message` to the client.
 ///
 /// Fire-and-forget: if the channel is full or closed, messages are silently dropped.
 pub struct McpLogger {
     min_level: Arc<AtomicU8>,
-    tx: mpsc::Sender<WriterMessage>,
+    tx: Outbox,
 }
 
 impl McpLogger {
-    /// Create a new logger with the given minimum level and writer channel.
+    /// Create a new logger with the given minimum level, on the channel of
+    /// the notifications of its request.
     #[must_use]
-    pub fn new(min_level: Arc<AtomicU8>, tx: mpsc::Sender<WriterMessage>) -> Self {
+    pub fn new(min_level: Arc<AtomicU8>, tx: Outbox) -> Self {
         Self { min_level, tx }
     }
 
@@ -36,9 +37,8 @@ impl McpLogger {
         if level.severity() < self.min_level.load(Ordering::Relaxed) {
             return;
         }
-        let data = data.into();
-        let notification = JsonRpcNotification::log_message(level, logger, &data);
-        let _ = self.tx.try_send(WriterMessage::Notification(notification));
+        let notification = notifications::log_message(level, logger, data.into());
+        let _ = self.tx.try_send(notification);
     }
 
     /// Log a debug message.
@@ -64,9 +64,12 @@ impl McpLogger {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use tokio::sync::mpsc;
 
-    fn create_test_logger() -> (McpLogger, mpsc::Receiver<WriterMessage>) {
+    use super::*;
+    use crate::mcp::notifications::Inbox;
+
+    fn create_test_logger() -> (McpLogger, Inbox) {
         let (tx, rx) = mpsc::channel(100);
         let min_level = Arc::new(AtomicU8::new(LogLevel::Warning.severity()));
         (McpLogger::new(min_level, tx), rx)
@@ -128,16 +131,12 @@ mod tests {
         let msg = rx
             .try_recv()
             .expect("debug must emit a notification when min level is Debug");
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/message");
-                let params = n.params.unwrap();
-                assert_eq!(params["level"], "debug");
-                assert_eq!(params["logger"], "ssh");
-                assert_eq!(params["data"], "trace details");
-            }
-            WriterMessage::Response(_) => panic!("Expected notification"),
-        }
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/message");
+        let params = &n["params"];
+        assert_eq!(params["level"], "debug");
+        assert_eq!(params["logger"], "ssh");
+        assert_eq!(params["data"], "trace details");
     }
 
     #[test]
@@ -150,15 +149,11 @@ mod tests {
             serde_json::json!({"host": "web1", "action": "connect"}),
         );
         let msg = rx.try_recv().unwrap();
-        match msg {
-            WriterMessage::Notification(n) => {
-                assert_eq!(n.method, "notifications/message");
-                let params = n.params.unwrap();
-                assert_eq!(params["level"], "info");
-                assert_eq!(params["logger"], "ssh");
-                assert_eq!(params["data"]["host"], "web1");
-            }
-            WriterMessage::Response(_) => panic!("Expected notification"),
-        }
+        let n = notifications::wire(&msg);
+        assert_eq!(n["method"], "notifications/message");
+        let params = &n["params"];
+        assert_eq!(params["level"], "info");
+        assert_eq!(params["logger"], "ssh");
+        assert_eq!(params["data"]["host"], "web1");
     }
 }

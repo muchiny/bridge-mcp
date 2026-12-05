@@ -23,7 +23,7 @@ fn percent_encode(s: &str) -> String {
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char);
+                out.push(char::from(b));
             }
             _ => {
                 let _ = write!(out, "%{b:02X}");
@@ -242,12 +242,12 @@ impl AwxCommandBuilder {
     /// Returns [`BridgeError::AwxApi`] when AWX responded with HTTP `>= 400`,
     /// or when curl never obtained an HTTP status (`status: 0`).
     pub fn parse_checked_response(raw: &str) -> Result<String> {
-        let Some(idx) = raw.rfind(Self::STATUS_MARKER) else {
+        let Some((before, after)) = raw.rsplit_once(Self::STATUS_MARKER) else {
             return Ok(raw.to_string());
         };
         // Body is everything before the marker; drop the newline curl inserted.
-        let body = raw[..idx].trim_end_matches(['\n', '\r']).to_string();
-        let value = raw[idx + Self::STATUS_MARKER.len()..].trim();
+        let body = before.trim_end_matches(['\n', '\r']).to_string();
+        let value = after.trim();
         // `000` parses fine as 0, so parsing alone cannot tell "curl reached no
         // server" from a status: accept only a real HTTP status, and treat
         // everything else as a transport failure instead of defaulting to 0.

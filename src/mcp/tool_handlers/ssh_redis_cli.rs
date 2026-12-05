@@ -25,7 +25,7 @@ pub struct SshRedisCliArgs {
 
 impl_common_args!(SshRedisCliArgs);
 
-#[mcp_standard_tool(name = "ssh_redis_cli", group = "redis", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_redis_cli", group = "redis", annotation = "destructive")]
 pub struct RedisCliTool;
 
 impl StandardTool for RedisCliTool {

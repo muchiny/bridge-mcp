@@ -48,7 +48,7 @@ impl_common_args!(SshCanaryExecArgs);
 #[mcp_standard_tool(
     name = "ssh_canary_exec",
     group = "orchestration",
-    annotation = "mutating"
+    annotation = "destructive"
 )]
 pub struct CanaryExecTool;
 

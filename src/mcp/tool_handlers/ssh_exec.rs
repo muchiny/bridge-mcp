@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use crate::domain::output_truncator::truncate_output_with_cache;
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::u64_to_usize;
 use crate::mcp::protocol::ToolCallResult;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
@@ -309,10 +310,9 @@ impl ToolHandler for SshExecHandler {
         }
 
         // Apply smart truncation (head+tail) with optional caching
-        #[allow(clippy::cast_possible_truncation)]
         let max_chars = args
             .max_output
-            .map_or(ctx.config.limits.max_output_chars, |v| v as usize);
+            .map_or(ctx.config.limits.max_output_chars, u64_to_usize);
         let truncated_stdout = truncate_output_with_cache(
             &response.stdout,
             max_chars,

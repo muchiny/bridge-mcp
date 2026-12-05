@@ -152,8 +152,10 @@ impl StandardTool for K8sTopTool {
         }
 
         let mut refresh_args = json!({"host": &args.host, "resource_type": &args.resource_type});
-        if let Some(ns) = &args.namespace {
-            refresh_args["namespace"] = json!(ns);
+        if let Some(ns) = &args.namespace
+            && let Some(map) = refresh_args.as_object_mut()
+        {
+            map.insert("namespace".to_owned(), json!(ns));
         }
         tbl = tbl.action("refresh", "Refresh", "ssh_k8s_top", Some(refresh_args));
         ToolCallResult::text(parsed.to_tsv()).with_app(tbl.build())

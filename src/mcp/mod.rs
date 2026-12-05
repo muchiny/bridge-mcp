@@ -5,12 +5,15 @@ pub mod history;
 #[cfg(test)]
 mod injection_sweep;
 mod instructions;
+mod local_paths;
 pub mod logger;
 pub mod meta_tools;
+pub mod notifications;
 pub mod progress;
 pub mod prompt_registry;
 pub mod prompts;
 pub mod protocol;
+pub mod refusals;
 pub mod registry;
 pub mod request_meta;
 pub mod request_state;
@@ -30,7 +33,8 @@ pub use prompt_registry::{PromptRegistry, create_default_prompt_registry};
 pub use protocol::*;
 pub use registry::{ToolRegistry, create_default_registry};
 pub use resource_registry::{ResourceRegistry, create_default_resource_registry};
-pub use server::McpServer;
+pub(crate) use server::SDK_LOG_CEILING;
+pub use server::{BridgeHandler, CallerOf, McpServer};
 
 // Re-export utils functions for fuzzing
 #[doc(hidden)]

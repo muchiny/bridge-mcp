@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::protocol::Tool;
 use super::registry::{ToolRegistry, inject_reduction_schema, tool_annotations, tool_group};
 use crate::domain::output_truncator::truncate_chars;
+use crate::kernel::convert::u64_to_usize;
 use crate::ports::{ToolAnnotations, ToolCallResult, ToolContent};
 
 /// Tool name for the group-listing meta-tool.
@@ -214,7 +215,8 @@ pub fn execute(
 fn list_groups(registry: &ToolRegistry) -> ToolCallResult {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for tool in registry.list_tools() {
-        *counts.entry(tool_group(&tool.name)).or_insert(0) += 1;
+        let count = counts.entry(tool_group(&tool.name)).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     let groups: Vec<Value> = counts
@@ -273,7 +275,7 @@ fn search(args: Option<&Value>, registry: &ToolRegistry) -> ToolCallResult {
     let limit = args
         .and_then(|o| o.get("limit"))
         .and_then(Value::as_u64)
-        .map_or(20_usize, |n| n.min(200) as usize)
+        .map_or(20_usize, |n| u64_to_usize(n.min(200)))
         .max(1);
 
     let query_lower = query.to_lowercase();

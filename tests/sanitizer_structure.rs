@@ -4,6 +4,11 @@
 //! keys in kubectl YAML, `summary_fields.credentials` in AWX, `Credentials`
 //! in `aws sts`).
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code computes in the open, and the test profile fails a test that overflows"
+)]
+
 use std::path::Path;
 
 use bridge_mcp::config::SanitizeConfig;

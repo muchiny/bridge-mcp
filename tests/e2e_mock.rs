@@ -233,8 +233,8 @@ async fn expect_soft_error(
         .await
         .expect("Expected Ok result");
     assert_eq!(result.is_error, Some(true), "Expected is_error=true");
-    match &result.content[0] {
-        ToolContent::Text { text } => text.clone(),
+    match result.content.first() {
+        Some(ToolContent::Text { text }) => text.clone(),
         _ => panic!("Expected Text content"),
     }
 }

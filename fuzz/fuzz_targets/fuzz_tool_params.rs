@@ -75,10 +75,8 @@ fuzz_target!(|data: &[u8]| {
     let Some(name_bytes) = take(&mut rest, name_len) else {
         return;
     };
-    let (Ok(name), Ok(payload)) = (
-        std::str::from_utf8(name_bytes),
-        std::str::from_utf8(rest),
-    ) else {
+    let (Ok(name), Ok(payload)) = (std::str::from_utf8(name_bytes), std::str::from_utf8(rest))
+    else {
         return;
     };
 
@@ -137,7 +135,7 @@ fuzz_target!(|data: &[u8]| {
             //
             // Except one shape the fuzzer will find and which is not a defect:
             // `_meta` deserializes into `ToolCallMeta`, whose
-            // `io.modelcontextprotocol/loggingLevel` is a `LogLevel` enum. This
+            // `io.modelcontextprotocol/logLevel` is a `LogLevel` enum. This
             // target never writes that key, but `progressToken` is a free-form
             // `Value` and cannot fail — so in practice only a missing `name`
             // gets here. Assert exactly that, and name the document, so a

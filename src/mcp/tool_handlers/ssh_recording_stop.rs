@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::mcp::protocol::ToolCallResult;
-use crate::mcp::tool_handlers::utils::elapsed_ms;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::security::NO_HOST;
@@ -92,7 +92,7 @@ impl ToolHandler for SshRecordingStopHandler {
             self.name(),
             &info.host,
             &operation,
-            elapsed_ms(started),
+            elapsed_ms(started.elapsed()),
         );
 
         Ok(ToolCallResult::text(format!(

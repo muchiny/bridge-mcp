@@ -1,0 +1,118 @@
+# Expected failures of the official suite `@modelcontextprotocol/conformance` against
+# `bridge-mcp serve-http` (`scripts/conformance.sh`, `make conformance`, CI job
+# `conformance-http`). Read by the suite's `--expected-failures` option.
+#
+# Format, as read from the pinned version of the suite (0.2.0-alpha.12): a YAML list of strings
+# under the key `server`, each either `<scenario>` (the scenario as a whole is expected to fail)
+# or `<scenario>:<check-id>` (that one check; the other checks of the scenario stay required).
+# The format has no field for a reason. It is carried by the comment lines `# reason:` and
+# `# link:` of the block (a run of lines with no blank line) that precedes the entries, and
+# `scripts/conformance.sh` refuses an entry whose block lacks either.
+#
+# Rules of the suite, for whoever edits this file:
+#   - a failure that is not listed here fails the run;
+#   - a listed scenario or check that PASSES fails the run too: the entry is stale, remove it;
+#   - a WARNING counts as a failure;
+#   - the scenarios the suite reports as "Not scored" for the revision (the tasks extension,
+#     `json-schema-2020-12`, `http-custom-header-server-validation`) do not affect the result
+#     and are not listed.
+#
+# What is listed, and what is not. The suite drives a server through fixtures it expects the
+# server to ship: tools and prompts named `test_*`, resources under `test://`. This server ships
+# none of them, on purpose: the run is against the real binary, and production code is not
+# written to satisfy a test fixture. Every entry below is a scenario or a check that cannot run
+# without one of those fixtures, or without a reachable host. None is a known deviation from the
+# revision: a deviation is fixed, not listed.
+#
+# Established on a real run (2026-11-26, suite 0.2.0-alpha.12, revision 2026-07-28): 109 checks
+# passed, and the 28 scenarios below were the only scored failures. Re-read on every upgrade of
+# the suite and on every change of the protocol layer.
+server:
+  # reason: the scenario calls a fixture tool of the suite by name (`test_simple_text`,
+  # `test_image_content`, `test_audio_content`, `test_embedded_resource`,
+  # `test_multiple_content_types`, `test_error_handling`, `test_tool_with_progress`). The server
+  # answers "Unknown tool", which is the correct answer for a tool it does not have. The shape of
+  # its own tool results is covered by tests/mcp_conformance.rs and tests/mcp_protocol.rs.
+  # link: src/mcp/registry.rs (`create_filtered_registry`: the tools come from the handlers
+  # compiled in, nothing else) ; tests/mcp_conformance.rs
+  - tools-call-simple-text
+  - tools-call-image
+  - tools-call-audio
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  - tools-call-error
+  - tools-call-with-progress
+
+  # reason: the scenario gets a fixture prompt of the suite by name (`test_simple_prompt`,
+  # `test_prompt_with_arguments`, `test_prompt_with_embedded_resource`,
+  # `test_prompt_with_image`). The server has seven prompts of its own and answers "Unknown
+  # prompt" for any other name. `prompts-list` passes.
+  # link: src/mcp/prompt_registry.rs (`create_default_prompt_registry`)
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+
+  # reason: the scenario reads a fixture resource of the suite (`test://static-text`,
+  # `test://static-binary`, `test://template/{id}/data`). The server serves no `test` scheme and
+  # refuses it with `-32602` and `data.uri`, which the scenario `sep-2164-resource-not-found`
+  # checks and which passes. `resources-list` passes.
+  # link: src/mcp/resource_registry.rs (`ResourceRegistry::read`: one handler per scheme)
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+
+  # reason: the check reads the first resource of `resources/list` and looks for the caching
+  # hints on the result. Here that resource is `metrics://conformance-null`, which needs an SSH
+  # connection to the placeholder host of tests/conformance-config.yaml; none can be made, and
+  # the suite gives up after 10 s. The seven other checks of the scenario (the hints on the four
+  # list methods and their values) pass. The hints of a successful `resources/read` are
+  # `CacheHints::LIVE_REMOTE`, set in `handle_resources_read`.
+  # link: tests/conformance-config.yaml ; src/mcp/server.rs (`handle_resources_read`)
+  - caching:sep-2549-resources-read-caching-hints
+
+  # reason: these checks call a diagnostic tool the suite expects the server to list
+  # (`test_missing_capability`, `test_streaming_elicitation`, `test_logging_tool`) and report
+  # "Not testable" without it. What they would observe is covered here by tests on the wire:
+  # `-32021` for a capability the request did not declare, and no server-initiated request on
+  # any stream (a handler can send a client nothing but notifications).
+  # link: src/mcp/server/sdk.rs (`tasks_are_refused_to_a_request_that_does_not_declare_the_extension`) ;
+  # src/mcp/notifications.rs (`Outbox`: the channel of a request carries notifications and nothing else)
+  - server-stateless:sep-2575-server-rejects-undeclared-capability
+  - server-stateless:sep-2575-missing-capability-http-400
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  - server-stateless:sep-2575-server-no-log-without-loglevel
+
+  # reason: a SHOULD, reported as a warning. The check opens a `subscriptions/listen` stream,
+  # then calls a fixture tool of the suite (`test_trigger_prompt_change`,
+  # `test_trigger_tool_change`) to change the list, and waits for the notification. Without the
+  # fixture nothing changes, so nothing is notified. This server does publish
+  # `tools/list_changed` to the streams that asked for it, on a configuration reload; its prompt
+  # list never changes at run time.
+  # link: src/mcp/subscriptions.rs (`SubscriptionRegistry`) ; src/mcp/server.rs (config
+  # hot-reload in `serve`)
+  - server-stateless:sep-2575-server-sends-prompts-list-changed-on-subscription
+  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription
+
+  # reason: SEP-2322 (Multi Round-Trip Requests). Each scenario calls a fixture tool or prompt of
+  # the suite (`test_input_required_result_*`) that answers `resultType: "input_required"` on
+  # demand. This server does implement MRTR on stdio and the daemon socket, for the confirmation
+  # of destructive tools and for roots, and that path is covered by its own tests (over HTTP a
+  # destructive tool is refused outright: README, "Destructive tools and confirmation"). But it
+  # has no tool that asks for input unconditionally, and the fixture names are unknown to it.
+  # The two scenarios of the family that need no fixture
+  # (`input-required-result-unsupported-methods`, `input-required-result-validate-input`) pass.
+  # link: src/mcp/request_state.rs (`RequestStateSigner`) ; src/mcp/server.rs
+  # (`check_destructive_elicitation` and its tests)
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-missing-input-response
+  - input-required-result-non-tool-request
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  - input-required-result-ignore-extra-params

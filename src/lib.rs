@@ -1,6 +1,26 @@
 // No unwrap/expect in production code (tests are exempted via
 // allow-unwrap-in-tests / allow-expect-in-tests in clippy.toml).
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+// Test code is held to no conversion rule: it builds its values the short
+// way. Production code is, by the same lint, when the crate is built without
+// `cfg(test)`, which `make lint` and CI do in the same run.
+#![cfg_attr(
+    test,
+    expect(
+        clippy::as_conversions,
+        reason = "tests build their values with `as`; production code is checked by the non-test build"
+    )
+)]
+// Nor to the arithmetic rule: a test adds and subtracts in the open, and the
+// test profile checks overflow, so a test that overflows fails. Indexing in
+// a test is what `allow-indexing-slicing-in-tests` of `clippy.toml` allows.
+#![cfg_attr(
+    test,
+    expect(
+        clippy::arithmetic_side_effects,
+        reason = "tests compute in the open, and the test profile fails a test that overflows; production code is checked by the non-test build"
+    )
+)]
 
 // Alias the current crate under its own name so the `#[mcp_tool]`
 // proc macro (defined in `bridge-mcp-macros`) can emit fully-
@@ -61,8 +81,12 @@ pub mod config;
 pub mod daemon;
 pub mod domain;
 pub mod error;
+#[cfg(feature = "jq")]
+pub mod filter_process;
+pub mod kernel;
 pub mod mcp;
 pub mod metrics;
+mod os;
 pub mod path_utils;
 pub mod ports;
 pub mod security;
@@ -109,7 +133,7 @@ pub use domain::use_cases::kubernetes::{
 #[doc(hidden)]
 pub use domain::use_cases::parse_metrics::{parse_cpu, parse_disk, parse_load, parse_memory};
 #[doc(hidden)]
-pub use mcp::protocol::{JsonRpcRequest, ToolCallParams};
+pub use mcp::protocol::ToolCallParams;
 #[doc(hidden)]
 pub use security::{AuditEvent, CommandResult, CommandValidator, RateLimiter};
 #[doc(hidden)]
@@ -131,9 +155,9 @@ pub use mcp::resources::{
 // and those are what the fuzz targets need.
 #[doc(hidden)]
 pub use mcp::protocol::{
-    CompletionsCompleteParams, ElicitationCreateParams, ElicitationCreateResult, InitializeParams,
-    PromptsGetParams, ResourcesReadParams, SamplingCreateMessageParams,
-    SamplingCreateMessageResult, TaskCancelParams, TaskGetParams,
+    CompletionsCompleteParams, ElicitationCreateParams, ElicitationCreateResult, PromptsGetParams,
+    ResourcesReadParams, SamplingCreateMessageParams, SamplingCreateMessageResult,
+    TaskCancelParams, TaskGetParams,
 };
 
 #[cfg(all(

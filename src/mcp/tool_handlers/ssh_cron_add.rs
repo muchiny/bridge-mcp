@@ -38,7 +38,7 @@ pub struct SshCronAddArgs {
 
 impl_common_args!(SshCronAddArgs);
 
-#[mcp_standard_tool(name = "ssh_cron_add", group = "cron", annotation = "mutating")]
+#[mcp_standard_tool(name = "ssh_cron_add", group = "cron", annotation = "destructive")]
 pub struct CronAddTool;
 
 impl StandardTool for CronAddTool {

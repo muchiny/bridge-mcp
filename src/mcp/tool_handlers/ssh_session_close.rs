@@ -10,8 +10,8 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::error::{BridgeError, Result};
+use crate::kernel::convert::elapsed_ms;
 use crate::mcp::protocol::ToolCallResult;
-use crate::mcp::tool_handlers::utils::elapsed_ms;
 use crate::mcp_tool;
 use crate::ports::{ToolContext, ToolHandler, ToolSchema};
 use crate::security::NO_HOST;
@@ -99,8 +99,12 @@ impl ToolHandler for SshSessionCloseHandler {
                     .log_failure(self.name(), host, &operation, &e.to_string());
             })?;
 
-        ctx.execute_use_case
-            .log_state_change(self.name(), host, &operation, elapsed_ms(started));
+        ctx.execute_use_case.log_state_change(
+            self.name(),
+            host,
+            &operation,
+            elapsed_ms(started.elapsed()),
+        );
 
         Ok(ToolCallResult::text(
             serde_json::json!({"status": "closed", "session_id": args.session_id}).to_string(),
