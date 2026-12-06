@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [9.0.1] - 2026-12-06
+## [9.0.1] - 2026-12-07
 
 Patch release for the Docker image: the 9.0.0 image was never published.
 The binaries are the 9.0.0 code; nothing else changes.
