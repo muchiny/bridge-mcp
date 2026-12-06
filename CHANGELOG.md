@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.1] - 2026-12-06
+
+Patch release for the Docker image: the 9.0.0 image was never published.
+The binaries are the 9.0.0 code; nothing else changes.
+
 ### Fixed
 
 - **The Docker image passes the Trivy gate again.** The 9.0.0 image stopped
@@ -16,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3.5.10-r0), all reported HIGH. The runtime stage now runs `apk upgrade`
   before it installs its own packages, so it takes the fixes the 3.24 branch
   already ships without waiting for the base image to be rebuilt. There is no
-  9.0.0 image: the image tags go from 8.0.0 to the next release.
+  9.0.0 image: the image tags go from 8.0.0 to 9.0.1.
 
 ## [9.0.0] - 2026-12-05
 
@@ -7738,7 +7743,8 @@ This release marks the first stable version of MCP SSH Bridge with a completely 
 - Hexagonal architecture (ports & adapters)
 - Extensible tool handler registry (Open/Closed principle)
 
-[Unreleased]: https://github.com/muchiny/bridge-mcp/compare/v9.0.0...HEAD
+[Unreleased]: https://github.com/muchiny/bridge-mcp/compare/v9.0.1...HEAD
+[9.0.1]: https://github.com/muchiny/bridge-mcp/compare/v9.0.0...v9.0.1
 [9.0.0]: https://github.com/muchiny/bridge-mcp/compare/v8.0.0...v9.0.0
 [8.0.0]: https://github.com/muchiny/bridge-mcp/compare/v7.0.0...v8.0.0
 [7.0.0]: https://github.com/muchiny/bridge-mcp/compare/v6.0.0...v7.0.0
