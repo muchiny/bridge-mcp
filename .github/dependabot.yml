@@ -1,11 +1,15 @@
 version: 2
 
+# Every entry waits 7 days after a release before proposing it (cooldown).
+# Security updates are not delayed by the cooldown.
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -23,12 +27,36 @@ updates:
           - "minor"
           - "patch"
 
+  # The fuzz crate is outside the workspace and has its own Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    labels:
+      - "dependencies"
+      - "rust"
+    groups:
+      fuzz-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "ci"
       - "dependencies"
+    groups:
+      # One PR for all action bumps; each pin keeps its SHA and version comment.
+      github-actions:
+        patterns:
+          - "*"
