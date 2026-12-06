@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Docker image passes the Trivy gate again.** The 9.0.0 image stopped
+  at the scan, before the push: the `alpine:3.24` base image still held
+  `busybox` 1.37.0-r31 (CVE-2026-140044, fixed in 1.37.0-r32) and `openssl`
+  3.5.9-r0 (CVE-2026-124709, fixed in 3.5.9-r2, and CVE-2026-107494, fixed in
+  3.5.10-r0), all reported HIGH. The runtime stage now runs `apk upgrade`
+  before it installs its own packages, so it takes the fixes the 3.24 branch
+  already ships without waiting for the base image to be rebuilt. There is no
+  9.0.0 image: the image tags go from 8.0.0 to the next release.
+
 ## [9.0.0] - 2026-12-05
 
 **9.0.0 is a major release because of its breaking changes on the wire, in tool
