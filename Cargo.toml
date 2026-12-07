@@ -136,7 +136,7 @@ zeroize = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 
 # File watching for hot-reload
-notify = "8.2"
+notify = "9.0"
 
 # Data parallelism for multi-host metrics parsing
 rayon = "1"
@@ -187,7 +187,7 @@ tracing-opentelemetry = { version = "0.34", optional = true }
 similar = "3"
 inventory = "0.3"
 bridge-mcp-macros = { version = "0.1.0", path = "crates/bridge-mcp-macros" }
-jsonwebtoken = { version = "11", features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto", "use_pem"] }
 
 [dev-dependencies]
 # test-util enables tokio::time::pause/advance for deterministic TTL tests
