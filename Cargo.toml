@@ -127,7 +127,7 @@ dirs = "7"
 # child sets on itself and the signal that ended it (`src/os.rs`, the one file
 # that names this crate). The version russh and tokio-serial already bring, so
 # the lock file gains no crate.
-nix = { version = "0.31.3", default-features = false, features = ["fs", "resource", "signal", "user"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs", "resource", "signal", "user"] }
 tokio-socks = "0.5"
 async-trait = "0.1"
 sha2 = "0.11"
