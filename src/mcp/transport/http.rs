@@ -1412,7 +1412,7 @@ mod tests {
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list",{TAIL}"#
         ))
         .await;
-        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{text}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
         assert!(
             !text.contains("\"result\""),
             "neither method may have run: {text}"
@@ -4412,8 +4412,8 @@ mod tests {
     /// _notification_."*
     ///
     /// The spec enumerates no server-side procedure for an array body. The
-    /// SDK refuses whatever is not one JSON-RPC message with `415` and a
-    /// plain-text reason; what matters, and is asserted, is that neither
+    /// SDK refuses whatever is not one JSON-RPC message with `400` and a
+    /// JSON-RPC error; what matters, and is asserted, is that neither
     /// member of the array is run.
     #[tokio::test]
     async fn test_post_refuses_a_json_array_body() {
@@ -4437,7 +4437,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4911,7 +4911,7 @@ mod tests {
     /// An array is no message, whatever it holds in the place a derived
     /// reader would take for the method, and an object that gives `method`
     /// twice is not well formed: both are the SDK's to judge, which answers
-    /// what is not one JSON-RPC message `415`.
+    /// what is not one JSON-RPC message `400`.
     #[tokio::test]
     async fn a_body_that_is_not_one_object_is_not_taken_for_an_initialize() {
         use axum::body::Body;
@@ -4938,11 +4938,7 @@ mod tests {
                 )
                 .await
                 .expect("an answer");
-            assert_eq!(
-                response.status(),
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "{body}"
-            );
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
         }
     }
 

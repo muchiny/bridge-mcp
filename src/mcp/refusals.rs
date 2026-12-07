@@ -12,9 +12,10 @@
 //! has no type for is built in `server::sdk` (`on_custom_request`), the
 //! `-32600` of a subscription over a bound in `server::sdk` and
 //! `transport::http`, and the `-32600` of the `403` that refuses an
-//! `Origin` or a `Host` in `transport::http`. Nothing answers `-32700`: a
-//! line that is not JSON is ignored, and an HTTP body that is not JSON is a
-//! `415`.
+//! `Origin` or a `Host` in `transport::http`. On stdio, a line that is not
+//! JSON is ignored; over HTTP, the SDK answers an unparsable or malformed
+//! JSON-RPC body with `400` (`-32700` or `-32600`), and a non-JSON
+//! `Content-Type` with `415`.
 
 use rmcp::ErrorData;
 use rmcp::model::ErrorCode;
