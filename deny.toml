@@ -31,36 +31,21 @@ yanked = "deny"
 # diverge from cargo-audit (.cargo/audit.toml). Keep transitive coverage.
 unmaintained = "all"
 # RUSTSEC-2023-0071: Marvin Attack on RSA - no patch on the rsa 0.9 line
-# Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
-# (russh 0.65 uses rsa 0.10.0, which is patched). jsonwebtoken only verifies
-# signatures with a public key. psrp-rs decrypts the EncryptedSessionKey a PSRP
-# server sends (PKCS#1 v1.5) once per key pair it generates, the pair being
-# single use (runspace/pool.rs), so a server times one decryption per key
-# where the attack needs many against one key. Re-check if psrp-rs keeps a key
-# pair longer; remove once psrp-rs and jsonwebtoken are on a patched rsa.
+# Transitive dependency: psrp-rs 4.0.0 -> rsa 0.9.10 (russh 0.65 and
+# jsonwebtoken 12 use rsa 0.10.0, which is patched). psrp-rs decrypts the
+# EncryptedSessionKey a PSRP server sends (PKCS#1 v1.5) once per key pair it
+# generates, the pair being single use (runspace/pool.rs), so a server times
+# one decryption per key where the attack needs many against one key. Re-check
+# if psrp-rs keeps a key pair longer; remove once psrp-rs is on a patched rsa.
 ignore = [
-    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — rsa 0.9.10 via jsonwebtoken (verify) and psrp-rs (one decryption per key), no patch on 0.9 ; revue avant 2027-01-19
-    # Timing leaks in crypto-bigint 0.5.5 (secret-dependent branches). Only 0.5.5 is
-    # concerned: 0.7.5 -> 0.7.6 (russh) is fixed in Cargo.lock. 0.5.5 comes from
-    # jsonwebtoken 11.1.0 -> p256/p384 0.13, and the 0.5 line has no patch (the fix
-    # starts at 0.7.6). Not reachable: src/mcp/transport/oauth.rs only VERIFIES JWTs
-    # with RSA public keys (DecodingKey::from_rsa_*); EncodingKey exists in tests
-    # only, and p256/p384 never handle a secret integer. Remove when jsonwebtoken
-    # moves to p256/p384 0.14 (crypto-bigint 0.7).
-    "RUSTSEC-2026-0387",   # crypto-bigint 0.5.5 via jsonwebtoken, no patch on 0.5, unreachable (verify-only RSA) ; revue avant 2027-01-24
+    "RUSTSEC-2023-0071",   # Marvin Attack on RSA — rsa 0.9.10 via psrp-rs (one decryption per key), no patch on 0.9 ; revue avant 2027-01-19
     # chrono is unmaintained: an informational notice, no known flaw, no patched
-    # version. bridge-mcp uses it directly, and rmcp 3.11, russh-sftp 3.0, schemars
+    # version. bridge-mcp uses it directly, and rmcp 3.12, russh-sftp 3.0, schemars
     # and russh-util (wasm32 only) pull it too, so leaving it takes all of them.
     "RUSTSEC-2026-0543",   # chrono unmaintained, informational, no patched version ; revue avant 2027-01-27
-    # AVX-512 scalar multiplication bug in curve25519-dalek <= 5.0.0. Only 4.1.3
-    # remains: 5.0.0 -> 5.1.0 (russh / ed25519-dalek 3) is fixed in Cargo.lock.
-    # 4.1.3 comes from jsonwebtoken 11.1.0 -> ed25519-dalek 2.2.0, and the 4.x
-    # line has no patch (the fix starts at 5.1.0). Unaffected and unreachable:
-    # 4.0.0-4.1.3 only activates the AVX-512 backend on nightly builds, whereas
-    # bridge-mcp builds on stable, and src/mcp/transport/oauth.rs only verifies
-    # RSA JWTs (DecodingKey::from_rsa_*). Remove when jsonwebtoken moves to
-    # ed25519-dalek 3 (jsonwebtoken 12).
-    "RUSTSEC-2026-0620",   # curve25519-dalek 4.1.3 via jsonwebtoken, no patch on 4.x, nightly-only AVX-512 + unreachable (verify-only RSA) ; revue avant 2027-02-05
+    # 2026-12-07: RUSTSEC-2026-0387 (crypto-bigint 0.5.5) and RUSTSEC-2026-0620
+    # (curve25519-dalek 4.1.3) removed: jsonwebtoken 12.0.0 moved to p256/p384 0.14
+    # and ed25519-dalek 3.0.0.
     # 2026-10-21: the webpki/rustls 0.21/h2 0.3 entries (RUSTSEC-2026-0098, -0099,
     # -0104, -0258, -0346, -0349, -0382) were removed: `aws-sdk-ssm` now builds with
     # `default-features = false` + `default-https-client`, which drops the legacy
@@ -120,51 +105,31 @@ deny = [
 
 # Skip duplicate version checks for these crates
 skip = [
-    { crate = "base16ct@0.2.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "base64@0.22.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "bitflags@1.3.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "block-buffer@0.10.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "const-oid@0.9.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "cpufeatures@0.2.17", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "crypto-bigint@0.5.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "crypto-common@0.1.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "curve25519-dalek@4.1.3", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "der@0.7.10", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "digest@0.10.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "ecdsa@0.16.9", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "ed25519@2.2.3", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "ed25519-dalek@2.2.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "elliptic-curve@0.13.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "ff@0.13.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "fiat-crypto@0.2.9", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "getrandom@0.2.17", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "getrandom@0.3.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "group@0.13.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "hashbrown@0.14.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "hkdf@0.12.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "hmac@0.12.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "jiff@0.2.38", reason = "doublon transitif (jaq-std/kube vs rmcp 3.12), version plus ancienne ; revue avant 2027-02-28" },
     { crate = "jiff-core@0.1.1", reason = "doublon transitif (jiff 0.2 vs 1.1), version plus ancienne ; revue avant 2027-02-28" },
     { crate = "nix@0.26.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "num-bigint@0.4.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "p256@0.13.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "p384@0.13.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "pem@3.0.6", reason = "doublon transitif (jsonwebtoken 11 vs kube-client 5.2), version plus ancienne ; revue avant 2027-02-28" },
-    { crate = "pem-rfc7468@0.7.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "pkcs1@0.7.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "pkcs8@0.10.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "primeorder@0.13.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "r-efi@5.3.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rand@0.8.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rand@0.9.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rand_chacha@0.3.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rand_core@0.6.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rand_core@0.9.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "rfc6979@0.4.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "rsa@0.9.10", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "sec1@0.7.3", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "sha1@0.10.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "sha2@0.10.9", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "signature@2.2.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "spki@0.7.3", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "syn@2.0.119", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
