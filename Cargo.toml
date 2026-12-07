@@ -136,7 +136,7 @@ zeroize = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 
 # File watching for hot-reload
-notify = "8.2"
+notify = "9.0"
 
 # Data parallelism for multi-host metrics parsing
 rayon = "1"
