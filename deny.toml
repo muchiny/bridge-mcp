@@ -140,6 +140,8 @@ skip = [
     { crate = "hashbrown@0.14.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "hkdf@0.12.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "hmac@0.12.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
+    { crate = "jiff@0.2.38", reason = "doublon transitif (jaq-std/kube vs rmcp 3.12), version plus ancienne ; revue avant 2027-02-28" },
+    { crate = "jiff-core@0.1.1", reason = "doublon transitif (jiff 0.2 vs 1.1), version plus ancienne ; revue avant 2027-02-28" },
     { crate = "nix@0.26.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "num-bigint@0.4.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "p256@0.13.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
@@ -167,16 +169,6 @@ skip = [
     { crate = "thiserror-impl@1.0.69", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "tower-http@0.6.11", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "windows-sys@0.52.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows-sys@0.60.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows-targets@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_aarch64_gnullvm@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_aarch64_msvc@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_i686_gnu@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_i686_gnullvm@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_i686_msvc@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_x86_64_gnu@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_x86_64_gnullvm@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows_x86_64_msvc@0.52.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
 ]
 
 # Skip tree (ignore entire dependency subtrees)

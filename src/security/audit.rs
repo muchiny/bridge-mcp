@@ -2425,6 +2425,16 @@ mod tests {
         false
     }
 
+    /// Backdate a test file's mtime using stdlib (`File::set_modified`, stable since 1.75).
+    fn set_file_mtime(path: &Path, time: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
     #[test]
     fn test_has_sanitizer_reports_wiring() {
         // AuditConfig::default() carries the REAL path
@@ -2823,7 +2833,7 @@ mod tests {
         let expired = temp_dir.path().join("audit.log.20200101_000000");
         std::fs::write(&expired, "expired archive").unwrap();
         let old_time = SystemTime::now() - Duration::from_hours(2400);
-        filetime::set_file_mtime(&expired, filetime::FileTime::from_system_time(old_time)).unwrap();
+        set_file_mtime(&expired, old_time);
 
         let mut logger = AuditLogger::disabled();
         logger.config.path = audit_path.clone();
@@ -3653,14 +3663,13 @@ mod tests {
         // Create the main audit file
         std::fs::write(&audit_path, "current log").unwrap();
 
-        // Create an "old" file (we'll set its mtime to the past using filetime)
+        // Create an "old" file (we'll set its mtime to the past)
         let old_file = temp_dir.path().join("audit.log.20200101_000000");
         std::fs::write(&old_file, "old content").unwrap();
 
         // Set modification time to 100 days ago
         let old_time = SystemTime::now() - Duration::from_hours(2400);
-        filetime::set_file_mtime(&old_file, filetime::FileTime::from_system_time(old_time))
-            .unwrap();
+        set_file_mtime(&old_file, old_time);
 
         let config = AuditConfig {
             enabled: true,
@@ -3695,11 +3704,7 @@ mod tests {
         std::fs::write(&boundary_file, "boundary content").unwrap();
 
         let cutoff = fixed_now() - chrono::Duration::days(30);
-        filetime::set_file_mtime(
-            &boundary_file,
-            filetime::FileTime::from_system_time(std::time::SystemTime::from(cutoff)),
-        )
-        .unwrap();
+        set_file_mtime(&boundary_file, std::time::SystemTime::from(cutoff));
 
         let config = AuditConfig {
             enabled: true,
@@ -3761,8 +3766,7 @@ mod tests {
         let old_file = temp_dir.path().join("audit.log.20200101_000000");
         std::fs::write(&old_file, "old content").unwrap();
         let old_time = SystemTime::now() - Duration::from_hours(2400); // 100 days
-        filetime::set_file_mtime(&old_file, filetime::FileTime::from_system_time(old_time))
-            .unwrap();
+        set_file_mtime(&old_file, old_time);
 
         let config = AuditConfig {
             enabled: true,
@@ -3800,21 +3804,13 @@ mod tests {
         let retain_days = 30u32;
         let cutoff_time =
             SystemTime::now() - Duration::from_secs(u64::from(retain_days) * 24 * 60 * 60);
-        filetime::set_file_mtime(
-            &exactly_at_cutoff,
-            filetime::FileTime::from_system_time(cutoff_time),
-        )
-        .unwrap();
+        set_file_mtime(&exactly_at_cutoff, cutoff_time);
 
         // Create file just before cutoff (31 days ago, should definitely be deleted)
         let before_cutoff = temp_dir.path().join("audit.log.20241201_000000");
         std::fs::write(&before_cutoff, "31 days old").unwrap();
         let old_time = SystemTime::now() - Duration::from_hours(744);
-        filetime::set_file_mtime(
-            &before_cutoff,
-            filetime::FileTime::from_system_time(old_time),
-        )
-        .unwrap();
+        set_file_mtime(&before_cutoff, old_time);
 
         let config = AuditConfig {
             enabled: true,
@@ -3872,7 +3868,7 @@ mod tests {
 
         let old_time = SystemTime::now() - Duration::from_hours(2400); // 100 days
         for f in [&own_archive, &foreign_dotfile, &foreign_doc, &lookalike] {
-            filetime::set_file_mtime(f, filetime::FileTime::from_system_time(old_time)).unwrap();
+            set_file_mtime(f, old_time);
         }
 
         let config = AuditConfig {
@@ -3952,7 +3948,7 @@ mod tests {
             &own_archive,
             &own_collision_archive,
         ] {
-            filetime::set_file_mtime(f, filetime::FileTime::from_system_time(old_time)).unwrap();
+            set_file_mtime(f, old_time);
         }
 
         let config = AuditConfig {
@@ -4059,13 +4055,10 @@ mod tests {
         let expired_b = temp_dir.path().join("audit.log.20200102_000000");
         for f in [&expired_a, &expired_b] {
             std::fs::write(f, "old archive").unwrap();
-            filetime::set_file_mtime(
+            set_file_mtime(
                 f,
-                filetime::FileTime::from_system_time(
-                    SystemTime::now() - Duration::from_hours(2400), // 100 days
-                ),
-            )
-            .unwrap();
+                SystemTime::now() - Duration::from_hours(2400), // 100 days
+            );
         }
 
         let config = AuditConfig {
@@ -4272,10 +4265,8 @@ mod tests {
         // never parsed: retention is decided on the file's mtime, set below.
         let old_file = temp_dir.path().join("audit.log.20250701_000000");
         fs::write(&old_file, "old data").unwrap();
-        let old_time = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() - std::time::Duration::from_hours(744),
-        );
-        filetime::set_file_mtime(&old_file, old_time).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_hours(744);
+        set_file_mtime(&old_file, old_time);
 
         // Create a recent rotated archive (today)
         let recent_file = temp_dir.path().join("audit.log.20260801_120000");
