@@ -6019,9 +6019,9 @@ dependencies = [
 
 [[package]]
 name = "winrm-rs"
-version = "2.0.1"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa4e9b6b41cfbb3bcf41b6a6ab4ee157ed4bdd94fdbf9404eda86fb409b70c88"
+checksum = "026e6c42d17619208a43ce543c89f189265efa8e095a6e734a73058f4a50209b"
 dependencies = [
  "base64 0.23.1",
  "http",
