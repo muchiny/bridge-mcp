@@ -139,6 +139,8 @@ skip = [
     { crate = "hashbrown@0.14.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "hkdf@0.12.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "hmac@0.12.1", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
+    { crate = "jiff@0.2.38", reason = "doublon transitif (jaq-std/kube vs rmcp 3.12), version plus ancienne ; revue avant 2027-02-28" },
+    { crate = "jiff-core@0.1.1", reason = "doublon transitif (jiff 0.2 vs 1.1), version plus ancienne ; revue avant 2027-02-28" },
     { crate = "nix@0.26.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "num-bigint@0.4.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
     { crate = "p256@0.13.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
