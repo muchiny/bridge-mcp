@@ -27,9 +27,13 @@ updates:
           - "minor"
           - "patch"
 
-  # The fuzz crate is outside the workspace and has its own Cargo.lock.
+  # The fuzz crate is outside the workspace and has its own Cargo.lock, while
+  # path-depending on `..`. Restrict it to lockfile-only minor/patch sync so
+  # Dependabot never edits root Cargo.toml without updating root Cargo.lock
+  # (which breaks `--locked` jobs and duplicates root major PRs).
   - package-ecosystem: "cargo"
     directory: "/fuzz"
+    versioning-strategy: "lockfile-only"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -38,6 +42,10 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       fuzz-minor-patch:
         update-types:
