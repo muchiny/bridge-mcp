@@ -23,9 +23,16 @@ RUN cargo build --release --features full
 # A supported Alpine branch (3.24: until 2028-06-01). An end-of-life branch
 # stops receiving fixes, and the Trivy gate in docker.yml then fails the
 # release: 5.0.0 was never published because 3.20 still shipped musl 1.2.5-r3.
+#
+# `apk upgrade` comes first: the `alpine:3.24` image is rebuilt less often than
+# the branch receives fixes, so the packages it already holds can lag behind
+# the repository. 9.0.0 was never published because the image still held
+# busybox 1.37.0-r31 and openssl 3.5.9-r0, both fixed in the 3.24 repository,
+# and the Trivy gate refused them.
 FROM alpine:3.24
 
-RUN apk add --no-cache ca-certificates openssh-client \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates openssh-client \
     && adduser -D -h /home/bridge bridge
 
 COPY --from=builder /app/target/release/bridge-mcp /usr/local/bin/
