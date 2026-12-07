@@ -26,6 +26,10 @@ version = 2
 # Audit 2026-05-09 (FIND-026): yanked releases break CI so a maintainer
 # pulling a backdoored release does not silently survive.
 yanked = "deny"
+# cargo-deny 0.22.0 changed the default of `unmaintained` from "all" to
+# "workspace", which would silently drop transitive unmaintained checks and
+# diverge from cargo-audit (.cargo/audit.toml). Keep transitive coverage.
+unmaintained = "all"
 # RUSTSEC-2023-0071: Marvin Attack on RSA - no patch on the rsa 0.9 line
 # Transitive dependency: jsonwebtoken 11.1.0 and psrp-rs 4.0.0 -> rsa 0.9.10
 # (russh 0.65 uses rsa 0.10.0, which is patched). jsonwebtoken only verifies
