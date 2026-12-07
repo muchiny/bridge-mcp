@@ -48,6 +48,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       release_build: ${{ steps.filter.outputs.release_build }}
+      sonar: ${{ steps.filter.outputs.sonar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,15 +59,34 @@ jobs:
           filters: |
             rust:
               - 'src/**'
+              - 'crates/**'
               - 'tests/**'
               - 'benches/**'
+              - 'examples/**'
               - 'fuzz/**'
+              - 'build.rs'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
               - 'config/**'
               - 'docker-compose.test.yml'
               - '.github/workflows/ci.yml'
+            # Every path analysed by SonarQube Cloud (sonar.sources / sonar.tests)
+            # plus its configuration: script-only or workflow-only changes still
+            # trigger a Sonar scan without paying for a Rust coverage run.
+            sonar:
+              - 'src/**'
+              - 'crates/**'
+              - 'tests/**'
+              - 'benches/**'
+              - 'examples/**'
+              - 'fuzz/**'
+              - 'build.rs'
+              - 'scripts/**'
+              - '.github/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'sonar-project.properties'
             # What release.yml's build reads: a change here can break the
             # release build without touching any source file.
             release_build:
@@ -104,7 +124,7 @@ jobs:
           targets: aarch64-unknown-linux-gnu
       - name: Ensure target is installed
         run: rustup target add aarch64-unknown-linux-gnu
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cross
       # No rust-cache, as in release.yml: the point is to build what the
@@ -195,7 +215,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --all-targets --all-features
@@ -226,7 +246,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-vet@0.10.2
       - name: Lints durcis (comptage)
@@ -282,7 +302,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: hack
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-hack
       # Limit to depth 1 (each feature individually) and exclude meta-features.
@@ -311,7 +331,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: mutants-diff
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest,cargo-mutants
       - name: Mutation-test the PR diff
@@ -414,9 +434,9 @@ jobs:
       # cargo-llvm-cov: source-based LLVM instrumentation (precise line and
       # region counts) instead of tarpaulin's ptrace engine; integrates with
       # nextest so the run behaves exactly like the Tests job.
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-llvm-cov,cargo-nextest
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest
 
       # Phase A: start the SSH test container and generate the integration
       # test config so the #[ignore]'d tests are picked up by
@@ -514,20 +534,74 @@ jobs:
           echo "::error::a test failed during coverage collection (report was still produced)"
           exit 1
 
+  # Clippy report for SonarQube Cloud. Runs here, in a job without secrets,
+  # because building runs dependency build scripts and proc-macros (and the
+  # branch's own code on a PR): none of that may share a VM with SONAR_TOKEN.
+  clippy-report:
+    name: Clippy report (SonarQube)
+    runs-on: ubuntu-latest
+    needs: changes
+    permissions:
+      contents: read
+    if: >-
+      needs.changes.outputs.rust == 'true' &&
+      (github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'))
+    timeout-minutes: 30
+    env:
+      # The report must list every warning instead of stopping at the first
+      # one; blocking on lints stays the job of `lint`.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy-report
+      - name: Clippy report (JSON)
+        run: |
+          # shellcheck disable=SC2086 # HARDENING_LINTS is a list of flags
+          cargo clippy --locked --workspace --all-features --message-format=json -- $HARDENING_LINTS > clippy-report.json
+      - name: Keep clippy-report.json for the sonar job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clippy-report
+          path: clippy-report.json
+          if-no-files-found: error
+          retention-days: 1
+
   # SonarQube Cloud (CI-based analysis: Automatic Analysis skips Rust). Imports
-  # the llvm-cov coverage of `coverage` and a Clippy report; settings in
-  # sonar-project.properties. Dependabot and fork PRs get no SONAR_TOKEN, so
-  # the job is skipped for them. This job handles a secret, so every action in
-  # it is pinned to a full commit SHA (Sonar rule S7637) and the checkout does
-  # not persist credentials.
+  # the llvm-cov coverage and the Clippy report of the jobs above; settings in
+  # sonar-project.properties. The scanner only reads these reports: this job
+  # compiles nothing and runs no cargo. Dependabot and fork PRs get no
+  # SONAR_TOKEN, so the job is skipped for them. Third-party actions are pinned
+  # to full commit SHAs (Sonar rule S7637) and the checkout does not persist
+  # credentials.
   sonar:
     name: SonarQube Cloud
     runs-on: ubuntu-latest
-    needs: coverage
+    needs: [changes, coverage, clippy-report]
+    permissions:
+      contents: read
     if: >-
-      github.event_name != 'pull_request' ||
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.sonar == 'true' &&
+      ((needs.changes.outputs.rust == 'true' &&
+        needs.coverage.result == 'success' &&
+        needs.clippy-report.result == 'success') ||
+       (needs.changes.outputs.rust != 'true' &&
+        needs.coverage.result == 'skipped' &&
+        needs.clippy-report.result == 'skipped')) &&
+      (github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]')
+      github.actor != 'dependabot[bot]'))
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -535,29 +609,54 @@ jobs:
           persist-credentials: false
           # Full history: Sonar needs blame data to tell new code from old.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: sonar
-      # `coverage` uploads coverage/ (summary.txt + cobertura.xml) even when it
-      # fails, but `needs` only lets a green coverage job through.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # The artifacts come from jobs that run build scripts: they are extracted
+      # outside the checkout, so nothing in them can replace a checked-out file
+      # such as sonar-project.properties.
+      - name: Download coverage artifact
+        if: needs.coverage.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage-report
-          path: coverage
-      - name: Clippy report (JSON)
+          path: ${{ runner.temp }}/sonar-reports/coverage-report
+      - name: Download Clippy report artifact
+        if: needs.clippy-report.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clippy-report
+          path: ${{ runner.temp }}/sonar-reports/clippy-report
+      # Only the expected regular files reach the paths sonar-project.properties
+      # reads. This step holds no token.
+      - name: Copy reports into the checkout
+        env:
+          REPORTS: ${{ runner.temp }}/sonar-reports
+          HAS_COVERAGE: ${{ needs.coverage.result == 'success' }}
+          HAS_CLIPPY: ${{ needs.clippy-report.result == 'success' }}
         run: |
-          # The report must list every warning instead of stopping at the first
-          # one; blocking on lints stays the job of `lint`.
-          # shellcheck disable=SC2086 # HARDENING_LINTS is a list of flags
-          RUSTFLAGS="" cargo clippy --locked --workspace --all-features --message-format=json -- $HARDENING_LINTS > clippy-report.json
+          set -euo pipefail
+          if [[ "$HAS_COVERAGE" == "true" ]]; then
+            src="$REPORTS/coverage-report/cobertura.xml"
+            dst="coverage/cobertura.xml"
+            [[ -f "$src" && ! -L "$src" ]] \
+              || { echo "::error::coverage-report/cobertura.xml is missing or not a regular file"; exit 1; }
+            [[ ! -e "$dst" && ! -L "$dst" ]] \
+              || { echo "::error::$dst already exists in the checkout"; exit 1; }
+            mkdir -p coverage
+            cp -- "$src" "$dst"
+          fi
+          if [[ "$HAS_CLIPPY" == "true" ]]; then
+            src="$REPORTS/clippy-report/clippy-report.json"
+            dst="clippy-report.json"
+            [[ -f "$src" && ! -L "$src" ]] \
+              || { echo "::error::clippy-report/clippy-report.json is missing or not a regular file"; exit 1; }
+            [[ ! -e "$dst" && ! -L "$dst" ]] \
+              || { echo "::error::$dst already exists in the checkout"; exit 1; }
+            cp -- "$src" "$dst"
+          fi
       - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@4d1dc0c91ee400dcf8a6dddf2f705ac36542e304 # v8.4.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
 
   docs:
     name: Docs
