@@ -1077,11 +1077,11 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.notify]]
-version = "8.2.1"
+version = "9.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.notify-types]]
-version = "2.1.0"
+version = "2.3.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.nu-ansi-term]]
@@ -2222,6 +2222,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.xmlparser]]
 version = "0.13.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.xxhash-rust]]
+version = "0.8.21"
 criteria = "safe-to-deploy"
 
 [[exemptions.yoke]]
